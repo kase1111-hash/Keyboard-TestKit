@@ -7,9 +7,9 @@ use crate::config::{
     WARNING_DURATION_SECS_MIN,
 };
 use crate::keyboard::layout::KeyboardLayout;
-use crate::keyboard::remap::FnKeyMode;
 use crate::keyboard::{
-    key_plan, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse, Legend, SystemKeyboard,
+    key_name, key_plan, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse, Legend,
+    SystemKeyboard,
 };
 use crate::report::{ReportInput, SessionReport};
 use crate::tests::{
@@ -545,6 +545,7 @@ impl App {
         self.rollover_test.set_input_source(source);
         self.shortcut_test.set_input_source(source);
         self.virtual_test.set_input_source(source);
+        self.oem_test.set_input_source(source);
     }
 
     /// Returns mutable references to all 8 test modules for batch operations.
@@ -1178,54 +1179,39 @@ impl App {
         Ok(msg)
     }
 
-    /// Add a mapping for the last detected unknown key
-    /// This allows users to remap OEM keys that are detected but not recognized
+    /// Count the last key without a name as an FN key, for keyboards whose
+    /// FN key sends a code of its own.
     pub fn add_oem_mapping_for_last_unknown(&mut self) {
-        let unknown_keys = self.oem_test.detected_unknown();
-        if unknown_keys.is_empty() {
-            self.set_status("No unknown keys detected yet. Press an OEM key first.".to_string());
-            return;
-        }
-
-        // Get the most recently pressed unknown key
-        if let Some((&scancode, &_count)) = unknown_keys.iter().max_by_key(|(_, &c)| c) {
-            // Map unknown key to itself initially (pass-through, but registered)
-            // User can later configure specific mappings in config file
-            self.oem_test.add_fn_scancode(scancode);
-            self.set_status(format!(
-                "Added scancode 0x{:03X} ({}) as FN key. Edit config for custom mapping.",
-                scancode, scancode
-            ));
-        }
+        let message = match self.oem_test.add_last_unknown_as_fn() {
+            Some(key) => {
+                // Settings > Save writes the config: keep the key in it
+                self.config.oem_keys.add_fn_scancode(key.as_u16());
+                format!("{} is FN now. Save it in Settings", key_name(key))
+            }
+            None if self.input_source != InputSource::Evdev => {
+                "n/a: terminals pass on no FN/vendor keys".to_string()
+            }
+            None => "No unnamed key yet: press your FN key".to_string(),
+        };
+        self.set_status(message);
     }
 
     /// Cycle through FN key modes
     pub fn cycle_fn_mode(&mut self) {
-        let current_mode = self.oem_test.fn_mode();
-        let next_mode = match current_mode {
-            FnKeyMode::Disabled => FnKeyMode::CaptureOnly,
-            FnKeyMode::CaptureOnly => FnKeyMode::MapToFKeys,
-            FnKeyMode::MapToFKeys => FnKeyMode::MapToMedia,
-            FnKeyMode::MapToMedia => FnKeyMode::RestoreWithModifier,
-            FnKeyMode::RestoreWithModifier => FnKeyMode::Disabled,
-        };
+        let next_mode = self.oem_test.fn_mode().next();
         self.oem_test.set_fn_mode(next_mode);
         // Settings > Save writes the config: keep the mode in it
         self.config.oem_keys.fn_mode = next_mode;
-        let mode_name = match next_mode {
-            FnKeyMode::Disabled => "Disabled",
-            FnKeyMode::CaptureOnly => "Capture Only",
-            FnKeyMode::MapToFKeys => "Map to F-Keys",
-            FnKeyMode::MapToMedia => "Map to Media",
-            FnKeyMode::RestoreWithModifier => "Restore as Modifier",
-        };
-        self.set_status(format!("FN mode: {}", mode_name));
+        self.set_status(format!("FN mode: {}", next_mode.name()));
     }
 
-    /// Clear all OEM key mappings
+    /// Clear all OEM key mappings, and the FN keys added in the OEM/FN view
     pub fn clear_oem_mappings(&mut self) {
         self.oem_test.remapper_mut().clear_mappings();
-        self.set_status("OEM key mappings cleared".to_string());
+        let added = self.oem_test.forget_added_fn_keys();
+        let fn_keys = &mut self.config.oem_keys.fn_scancodes;
+        fn_keys.retain(|code| !added.contains(&KeyCode(*code)));
+        self.set_status("Key mappings and added FN keys cleared".to_string());
     }
 
     /// Toggle between dark and light theme
@@ -1276,13 +1262,7 @@ impl App {
             },
             SettingsItem {
                 label: "FN Key Mode".to_string(),
-                value: match self.oem_test.fn_mode() {
-                    FnKeyMode::Disabled => "Disabled".to_string(),
-                    FnKeyMode::CaptureOnly => "Capture Only".to_string(),
-                    FnKeyMode::MapToFKeys => "Map to F-Keys".to_string(),
-                    FnKeyMode::MapToMedia => "Map to Media".to_string(),
-                    FnKeyMode::RestoreWithModifier => "Restore+Modifier".to_string(),
-                },
+                value: self.oem_test.fn_mode().name().to_string(),
                 editable: true,
             },
             SettingsItem {
