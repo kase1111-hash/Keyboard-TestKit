@@ -16,10 +16,13 @@
 //!    listed as not tested. Only keys the input source can report are
 //!    expected, and only evdev can call a key dead (a terminal may simply
 //!    not pass it on).
-//! 3. **Hold** – hold one key for about a second; verifies release reporting.
-//! 4. **Rollover** – hold as many letter keys as possible; measures N-key rollover.
-//!    The step waits for [`GOOD_ROLLOVER`] keys (or its timeout), so a first
-//!    half-hearted attempt is not taken as the keyboard's limit.
+//! 3. **Hold** – hold one key for about a second; verifies release reporting,
+//!    and that the contact stays closed under the finger.
+//! 4. **Rollover** – hold six keys that a keyboard with limited rollover
+//!    cannot all register, then as many as possible; measures N-key rollover.
+//!    The step waits for [`GOOD_ROLLOVER`] keys (or its timeout), and for a
+//!    further attempt after them, so a first half-hearted attempt is not
+//!    taken as the keyboard's limit.
 //! 5. **Rapid tap** – tap one key quickly; switch chatter shows up as bounce
 //!    in [`HoldReleaseTest`] (evdev only), and the taps' key events feed the
 //!    polling-interval estimate from timestamp quantization.
@@ -30,18 +33,18 @@
 //! [`AutoTest::analyze`] can also be run at any time, without the guided
 //! sequence, to get live findings from whatever has been typed so far.
 
-use super::bounce::bounces_are_fault;
+use super::bounce::KeyBounces;
 use super::{
-    EventTimingTest, HoldReleaseTest, OemKeyTest, PollingRateTest, ResultStatus, RolloverTest,
-    ShortcutTest, StickinessTest, TestResult, VirtualKeyboardTest,
+    EventTimingTest, HoldReleaseTest, KeyboardTest, OemKeyTest, PollingRateTest, ResultStatus,
+    RolloverTest, ShortcutTest, StickinessTest, TestResult, VirtualKeyboardTest,
 };
 use crate::keyboard::coverage::{
     key_plan, may_be_absent, reading_order, FormFactor, KeySection, SectionPlan,
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
-    crossterm_to_keycode, key_name, keymap, KeyCode, KeyEvent, KeyEventType, KeyboardState,
-    KeyboardUse,
+    crossterm_to_keycode, key_name, keymap, main_keyboard, KeyCode, KeyEvent, KeyEventType,
+    KeyboardState, KeyboardUse, Link,
 };
 use crate::tests::virtual_detect::DiagnosticResult;
 use std::collections::{HashMap, HashSet};
@@ -270,7 +273,8 @@ impl StepKind {
         }
     }
 
-    /// Instruction shown to the user.
+    /// Instruction shown to the user, for a keyboard with letters (see
+    /// [`AutoTest::instruction`]).
     pub fn instruction(&self) -> &'static str {
         match self {
             Self::Idle => "Hands off the keyboard. Do not press anything.",
@@ -280,8 +284,8 @@ impl StepKind {
             }
             Self::Hold => "Hold a letter key or Space for about one second, then release it.",
             Self::Rollover => {
-                "Press and hold as many letter keys as you can at once (aim for 6+), then \
-                 release all."
+                "Hold Q, W, E, A, S and D down together for a second, then let go. Then \
+                 hold as many keys as you can."
             }
             Self::RapidTap => "Tap one key with one finger as fast as you can for a few seconds.",
         }
@@ -320,6 +324,63 @@ const CAPS_LOCK: KeyCode = KeyCode(58);
 /// Rollover considered good (typical gaming/mechanical keyboards). It is also
 /// the USB boot-protocol limit, so every keyboard should reach it.
 pub const GOOD_ROLLOVER: usize = 6;
+
+/// How long the hold step waits after the key was let go, for one that comes
+/// back by itself (see [`DROPOUT_GAP`]).
+pub const HOLD_SETTLE: Duration = Duration::from_millis(100);
+/// A key held at least this long ([`DROPOUT_HOLD`]) that is down again this
+/// soon after its release was most likely never let go: a finger needs longer
+/// to come off a key it rested on and press it again.
+const DROPOUT_GAP: Duration = Duration::from_millis(80);
+const DROPOUT_HOLD: Duration = Duration::from_millis(250);
+/// How long the rollover step waits for another attempt once enough keys
+/// registered and were let go.
+pub const ROLLOVER_GRACE: Duration = Duration::from_secs(3);
+/// Taps of a key further apart than this are not one run of rapid tapping.
+const RAPID_TAP_PAUSE: Duration = Duration::from_secs(1);
+
+/// A tapped key is down for 50-150 ms. One that stays down this long, and
+/// [`SLOW_RELEASE_FACTOR`] times as long as the user's other taps, came up
+/// slowly or the finger stayed on it.
+const SLOW_RELEASE: Duration = Duration::from_millis(400);
+const SLOW_RELEASE_FACTOR: u32 = 4;
+/// How many other keys it takes to say how long the user's taps are.
+const SLOW_RELEASE_MIN_KEYS: usize = 10;
+
+/// Six keys to hold for the rollover step: ones that block each other on a
+/// keyboard with limited rollover (see
+/// [`super::rollover::can_block_each_other`]). The first group is on every
+/// keyboard with letters, the last one on a numpad.
+const ROLLOVER_KEYS: [[u16; 6]; 3] = [
+    [16, 17, 18, 30, 31, 32],
+    [22, 23, 24, 36, 37, 38],
+    [75, 76, 77, 79, 80, 81],
+];
+
+/// How a key behaved each time it was tapped in the sweep.
+#[derive(Debug, Clone, Copy)]
+struct SweepTaps {
+    count: u32,
+    /// The shortest it was down
+    shortest: Duration,
+}
+
+/// A key that let go in the hold step and was down again at once.
+#[derive(Debug, Clone, Copy)]
+struct Dropouts {
+    count: u32,
+    /// The longest of the gaps
+    gap: Duration,
+}
+
+/// Taps of one key without a pause in the rapid-tap step.
+#[derive(Debug, Clone, Copy)]
+struct TapRun {
+    key: KeyCode,
+    count: u32,
+    first: Instant,
+    last: Instant,
+}
 
 /// Taps per second between the first and last of `presses` taps spanning `span`.
 pub fn tap_rate(presses: u32, span: Duration) -> Option<f64> {
@@ -401,24 +462,33 @@ pub struct AutoTest {
     releases_seen: bool,
     /// When the sweep last verified an expected key it had not seen before
     sweep_progress_at: Option<Instant>,
+    /// Keys down in the sweep, and since when
+    sweep_down: HashMap<KeyCode, Instant>,
+    /// How long keys were down when tapped in the sweep
+    sweep_taps: HashMap<KeyCode, SweepTaps>,
     /// Press timestamps for hold measurement
     press_times: HashMap<KeyCode, Instant>,
     /// Longest completed hold in the hold step
     longest_hold: Option<(KeyCode, Duration)>,
     /// Whether any key was pressed in the hold step
     hold_pressed: bool,
-    /// Keys currently down during the rollover step
-    rollover_pressed: HashSet<KeyCode>,
-    /// Peak simultaneous keys during the rollover step
-    rollover_max: usize,
-    /// When the rollover peak was last raised
-    rollover_peak_at: Option<Instant>,
-    /// First press in the rapid-tap step
-    rapid_started: Option<Instant>,
-    /// Latest press in the rapid-tap step
-    rapid_last: Option<Instant>,
-    /// Presses recorded in the rapid-tap step
-    rapid_presses: u32,
+    /// The latest release in the hold step: key, how long it had been held
+    /// (across dropouts), and when
+    hold_released: Option<(KeyCode, Duration, Instant)>,
+    /// Keys that let go in the hold step and were down again at once
+    hold_dropouts: HashMap<KeyCode, Dropouts>,
+    /// Keys held at once during the rollover step
+    rollover: RolloverTest,
+    /// When the last key but modifiers was let go in the rollover step
+    rollover_released_at: Option<Instant>,
+    /// Keys that were down at some point since none was, and the most of
+    /// them at once
+    rollover_attempt: (HashSet<KeyCode>, Vec<KeyCode>),
+    /// The most keys that registered in an attempt with the keys the step
+    /// asks for and no others
+    rollover_asked_got: Vec<KeyCode>,
+    /// Runs of taps in the rapid-tap step
+    tap_runs: Vec<TapRun>,
     /// Presses that occurred in any step
     presses_during_run: u64,
 }
@@ -442,15 +512,18 @@ impl AutoTest {
             seen_keys: HashSet::new(),
             releases_seen: false,
             sweep_progress_at: None,
+            sweep_down: HashMap::new(),
+            sweep_taps: HashMap::new(),
             press_times: HashMap::new(),
             longest_hold: None,
             hold_pressed: false,
-            rollover_pressed: HashSet::new(),
-            rollover_max: 0,
-            rollover_peak_at: None,
-            rapid_started: None,
-            rapid_last: None,
-            rapid_presses: 0,
+            hold_released: None,
+            hold_dropouts: HashMap::new(),
+            rollover: RolloverTest::new(),
+            rollover_released_at: None,
+            rollover_attempt: Default::default(),
+            rollover_asked_got: Vec::new(),
+            tap_runs: Vec::new(),
             presses_during_run: 0,
         };
         test.filter_expected_keys();
@@ -667,10 +740,14 @@ impl AutoTest {
                     0.0
                 }
             }
-            StepKind::Rollover => (self.rollover_max as f64 / GOOD_ROLLOVER as f64).min(1.0),
+            StepKind::Rollover => {
+                (self.rollover.max_keys() as f64 / self.rollover_target() as f64).min(1.0)
+            }
             StepKind::RapidTap => self
-                .rapid_started
-                .map(|t| (t.elapsed().as_secs_f64() / RAPID_TAP_DURATION.as_secs_f64()).min(1.0))
+                .rapid_taps()
+                .map(|t| {
+                    (t.first.elapsed().as_secs_f64() / RAPID_TAP_DURATION.as_secs_f64()).min(1.0)
+                })
                 .unwrap_or(0.0),
         }
     }
@@ -690,6 +767,105 @@ impl AutoTest {
             .filter(|k| !self.seen_keys.contains(k))
             .copied()
             .collect()
+    }
+
+    /// Whether the sweep ran its course and found keys but no letter among
+    /// them: a numpad, a macro pad.
+    fn is_pad(&self) -> bool {
+        let is_letter = |k: &KeyCode| matches!(k.0, 16..=25 | 30..=38 | 44..=50);
+        matches!(
+            self.outcome_of(StepKind::Sweep),
+            Some(StepOutcome::Passed | StepOutcome::TimedOut)
+        ) && !self.seen_keys.is_empty()
+            && !self.seen_keys.iter().any(is_letter)
+    }
+
+    /// The keys to ask for in the rollover step: the first group the sweep
+    /// found to work, so that a dead key is not taken for a blocked one.
+    /// None on a pad without such a group.
+    fn rollover_keys(&self) -> Vec<KeyCode> {
+        ROLLOVER_KEYS
+            .iter()
+            .map(|group| group.map(KeyCode))
+            .find(|group| group.iter().all(|k| self.seen_keys.contains(k)))
+            .or_else(|| (!self.is_pad()).then(|| ROLLOVER_KEYS[0].map(KeyCode)))
+            .map(Vec::from)
+            .unwrap_or_default()
+    }
+
+    /// How many keys at once the rollover step waits for: all there are on a
+    /// pad with fewer than [`GOOD_ROLLOVER`].
+    fn rollover_target(&self) -> usize {
+        if !self.is_pad() {
+            return GOOD_ROLLOVER;
+        }
+        let keys = self.seen_keys.iter().filter(|k| !keymap::is_modifier(**k));
+        keys.count().clamp(1, GOOD_ROLLOVER)
+    }
+
+    /// The longest run of taps in the rapid-tap step: a key struck by the way
+    /// neither ends the step early nor counts.
+    fn rapid_taps(&self) -> Option<&TapRun> {
+        // (The first of them if there are several)
+        self.tap_runs.iter().rev().max_by_key(|run| run.count)
+    }
+
+    /// Instruction for `step`, for the keys this keyboard turned out to have.
+    pub fn instruction(&self, step: StepKind) -> String {
+        match step {
+            StepKind::Hold if self.is_pad() => {
+                "Hold one key for about one second, then release it.".to_string()
+            }
+            StepKind::Rollover => {
+                let keys = self.rollover_keys();
+                let target = self.rollover_target();
+                if keys.is_empty() && target < GOOD_ROLLOVER {
+                    format!("Hold all {target} keys down together for a second, then let go.")
+                } else if keys.is_empty() {
+                    "Hold as many keys as you can down together for a second, then let go."
+                        .to_string()
+                } else {
+                    format!(
+                        "Hold {} down together for a second, then let go. Then hold as many \
+                         keys as you can.",
+                        key_sentence(&keys)
+                    )
+                }
+            }
+            _ => step.instruction().to_string(),
+        }
+    }
+
+    /// Keys that came up slowly every time they were tapped in the sweep:
+    /// how often that was, and the shortest time they were down. Longest
+    /// first.
+    fn slow_releases(&self) -> Vec<(KeyCode, SweepTaps)> {
+        if !self.input_source.has_release_events() {
+            return Vec::new();
+        }
+        // Modifiers and Caps Lock are pressed with more of a pause
+        let tapped = |k: &KeyCode| !keymap::is_modifier(*k) && *k != CAPS_LOCK;
+        let mut holds: Vec<Duration> = self
+            .sweep_taps
+            .iter()
+            .filter(|(k, _)| tapped(k))
+            .map(|(_, t)| t.shortest)
+            .collect();
+        if holds.len() <= SLOW_RELEASE_MIN_KEYS {
+            return Vec::new();
+        }
+        holds.sort_unstable();
+        let usual = holds[holds.len() / 2];
+        let mut slow: Vec<(KeyCode, SweepTaps)> = self
+            .sweep_taps
+            .iter()
+            .map(|(k, t)| (*k, *t))
+            .filter(|(k, t)| {
+                tapped(k) && t.shortest > SLOW_RELEASE && t.shortest > usual * SLOW_RELEASE_FACTOR
+            })
+            .collect();
+        slow.sort_by_key(|(k, t)| (std::cmp::Reverse(t.shortest), k.0));
+        slow
     }
 
     /// Start (or restart) the guided sequence.
@@ -759,15 +935,18 @@ impl AutoTest {
         self.filter_expected_keys();
         self.releases_seen = false;
         self.sweep_progress_at = None;
+        self.sweep_down.clear();
+        self.sweep_taps.clear();
         self.press_times.clear();
         self.longest_hold = None;
         self.hold_pressed = false;
-        self.rollover_pressed.clear();
-        self.rollover_max = 0;
-        self.rollover_peak_at = None;
-        self.rapid_started = None;
-        self.rapid_last = None;
-        self.rapid_presses = 0;
+        self.hold_released = None;
+        self.hold_dropouts.clear();
+        self.rollover.reset();
+        self.rollover_released_at = None;
+        self.rollover_attempt = Default::default();
+        self.rollover_asked_got.clear();
+        self.tap_runs.clear();
         self.presses_during_run = 0;
     }
 
@@ -787,20 +966,28 @@ impl AutoTest {
         let passed = match step {
             StepKind::Idle => elapsed >= IDLE_DURATION,
             StepKind::Sweep => self.sweep_done(now),
-            StepKind::Hold => self.longest_hold.is_some(),
-            StepKind::Rollover => {
-                // Done once the user has let go after reaching a good peak.
-                // A lower peak keeps the step open (until it times out or is
-                // skipped): the first attempt is often just a few keys.
-                self.rollover_max >= GOOD_ROLLOVER
-                    && self.rollover_pressed.is_empty()
+            // A contact that drops out shows right after a release
+            StepKind::Hold => {
+                self.longest_hold.is_some()
+                    && self.press_times.is_empty()
                     && self
-                        .rollover_peak_at
-                        .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+                        .hold_released
+                        .is_some_and(|(_, _, at)| now.saturating_duration_since(at) >= HOLD_SETTLE)
+            }
+            // Done once the user has let go after reaching a good peak and
+            // does not try again. A lower peak keeps the step open (until it
+            // times out or is skipped): the first attempt is often just a few
+            // keys.
+            StepKind::Rollover => {
+                self.rollover.max_keys() >= self.rollover_target()
+                    && self.rollover.held_keys().is_empty()
+                    && self
+                        .rollover_released_at
+                        .is_some_and(|t| now.saturating_duration_since(t) >= ROLLOVER_GRACE)
             }
             StepKind::RapidTap => self
-                .rapid_started
-                .is_some_and(|t| now.saturating_duration_since(t) >= RAPID_TAP_DURATION),
+                .rapid_taps()
+                .is_some_and(|t| now.saturating_duration_since(t.first) >= RAPID_TAP_DURATION),
         };
 
         if passed {
@@ -912,6 +1099,7 @@ impl AutoTest {
                 self.phantom_events.push((event.key, event.event_type));
             }
             StepKind::Sweep => {
+                self.time_sweep_tap(event);
                 if event.event_type == KeyEventType::Press
                     && self.seen_keys.insert(event.key)
                     && self.plan.iter().any(|s| s.keys.contains(&event.key))
@@ -921,55 +1109,112 @@ impl AutoTest {
                     self.filter_expected_keys();
                 }
             }
-            StepKind::Hold => match event.event_type {
-                KeyEventType::Press => {
-                    self.hold_pressed = true;
-                    self.press_times.insert(event.key, event.timestamp);
-                }
-                KeyEventType::Release => {
-                    if let Some(start) = self.press_times.remove(&event.key) {
-                        let held = event.timestamp.saturating_duration_since(start);
-                        if held >= MIN_HOLD && self.longest_hold.is_none_or(|(_, best)| held > best)
-                        {
-                            self.longest_hold = Some((event.key, held));
-                        }
-                    }
-                }
-            },
-            StepKind::Rollover => {
-                match event.event_type {
-                    KeyEventType::Press => {
-                        self.rollover_pressed.insert(event.key);
-                    }
-                    KeyEventType::Release => {
-                        self.rollover_pressed.remove(&event.key);
-                    }
-                }
-                // As the NKRO view counts: a keyboard's rollover limit does
-                // not include the modifiers
-                let count = self
-                    .rollover_pressed
-                    .iter()
-                    .filter(|k| !keymap::is_modifier(**k))
-                    .count();
-                if count > self.rollover_max {
-                    self.rollover_max = count;
-                    self.rollover_peak_at = Some(event.timestamp);
-                } else if count == self.rollover_max && count > 0 {
-                    self.rollover_peak_at = Some(event.timestamp);
-                }
-            }
+            StepKind::Hold => self.record_hold(event),
+            StepKind::Rollover => self.record_rollover(event),
             StepKind::RapidTap => {
                 if event.event_type == KeyEventType::Press {
-                    if self.rapid_started.is_none() {
-                        self.rapid_started = Some(event.timestamp);
-                        // Timer restarts at the first tap
-                        self.step_started = Some(event.timestamp);
-                    }
-                    self.rapid_presses += 1;
-                    self.rapid_last = Some(event.timestamp);
+                    self.record_tap(event.key, event.timestamp);
                 }
             }
+        }
+    }
+
+    /// Note how long a key was down when tapped in the sweep.
+    fn time_sweep_tap(&mut self, event: &KeyEvent) {
+        match event.event_type {
+            KeyEventType::Press => {
+                self.sweep_down.insert(event.key, event.timestamp);
+            }
+            KeyEventType::Release => {
+                if let Some(start) = self.sweep_down.remove(&event.key) {
+                    let held = event.timestamp.saturating_duration_since(start);
+                    let taps = self.sweep_taps.entry(event.key).or_insert(SweepTaps {
+                        count: 0,
+                        shortest: held,
+                    });
+                    taps.count += 1;
+                    taps.shortest = taps.shortest.min(held);
+                }
+            }
+        }
+    }
+
+    fn record_hold(&mut self, event: &KeyEvent) {
+        let (key, now) = (event.key, event.timestamp);
+        match event.event_type {
+            KeyEventType::Press => {
+                self.hold_pressed = true;
+                let mut start = now;
+                if let Some((last_key, held, released)) = self.hold_released {
+                    let gap = now.saturating_duration_since(released);
+                    // (A terminal's timestamps say when it was read: a busy
+                    // moment makes any gap short)
+                    if self.input_source.has_precise_timestamps()
+                        && last_key == key
+                        && held >= DROPOUT_HOLD
+                        && gap < DROPOUT_GAP
+                    {
+                        let dropouts = self
+                            .hold_dropouts
+                            .entry(key)
+                            .or_insert(Dropouts { count: 0, gap });
+                        dropouts.count += 1;
+                        dropouts.gap = dropouts.gap.max(gap);
+                        // The finger is still on it: one hold
+                        start = released.checked_sub(held).unwrap_or(released);
+                    }
+                }
+                self.press_times.insert(key, start);
+            }
+            KeyEventType::Release => {
+                if let Some(start) = self.press_times.remove(&key) {
+                    let held = now.saturating_duration_since(start);
+                    self.hold_released = Some((key, held, now));
+                    if held >= MIN_HOLD && self.longest_hold.is_none_or(|(_, best)| held > best) {
+                        self.longest_hold = Some((key, held));
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_rollover(&mut self, event: &KeyEvent) {
+        self.rollover.process_event(event);
+        let held = self.rollover.held_keys();
+        if !held.is_empty() {
+            let (keys, most) = &mut self.rollover_attempt;
+            keys.extend(held.iter().copied());
+            if held.len() > most.len() {
+                *most = held;
+            }
+        } else if event.event_type == KeyEventType::Release && !keymap::is_modifier(event.key) {
+            self.rollover_released_at = Some(event.timestamp);
+            let (keys, most) = std::mem::take(&mut self.rollover_attempt);
+            let asked = self.rollover_keys();
+            if keys.iter().all(|k| asked.contains(k)) && most.len() > self.rollover_asked_got.len()
+            {
+                self.rollover_asked_got = most;
+            }
+        }
+    }
+
+    fn record_tap(&mut self, key: KeyCode, now: Instant) {
+        if self.tap_runs.is_empty() {
+            // The time to do it restarts at the first tap
+            self.step_started = Some(now);
+        }
+        let run = self.tap_runs.iter_mut().rev().find(|run| run.key == key);
+        match run {
+            Some(run) if now.saturating_duration_since(run.last) < RAPID_TAP_PAUSE => {
+                run.count += 1;
+                run.last = now;
+            }
+            _ => self.tap_runs.push(TapRun {
+                key,
+                count: 1,
+                first: now,
+                last: now,
+            }),
         }
     }
 
@@ -1000,8 +1245,9 @@ impl AutoTest {
     pub fn analyze(&self, ctx: &AnalysisContext<'_>) -> Vec<Finding> {
         let mut findings = Vec::new();
         let releases = self.input_source.has_release_events();
-        // Whether held modifier keys show up at all (not on the Windows console)
-        let modifiers_reported = self.input_source.can_report(keymap::KEY_LSHIFT);
+        let link = main_keyboard(ctx.keyboards)
+            .map(|k| k.id.link)
+            .unwrap_or_default();
 
         // --- Connection ---------------------------------------------------
         findings.extend(disconnect_finding(
@@ -1170,17 +1416,28 @@ impl AutoTest {
             }
         }
 
+        // --- Sweep step: keys slow to come up -------------------------------
+        if self.step_was_run(StepKind::Sweep) {
+            let held_long: Vec<KeyCode> = ctx
+                .stickiness
+                .flagged_keys()
+                .into_iter()
+                .map(|(k, _, _)| k)
+                .collect();
+            let mut slow = self.slow_releases();
+            slow.retain(|(k, _)| !held_long.contains(k));
+            findings.extend(slow_release_finding(&slow));
+        }
+
         // --- Bounce / chatter (continuous) --------------------------------
         // Both need kernel timestamps: a terminal stamps events when the app
         // reads them, so a press and release read in one burst look like a
         // bounce (e.g. over SSH or while the app is busy drawing).
         if self.input_source.has_precise_timestamps() {
-            let hold_release = ctx.hold_release;
-            findings.extend(bounce_finding(&hold_release.bouncy_keys(), |key| {
-                hold_release.wireless_bounces(key)
-            }));
+            findings.extend(bounce_finding(&ctx.hold_release.bounces(), link));
+            findings.extend(short_tap_finding(&ctx.hold_release.short_taps()));
         } else {
-            if self.step_was_run(StepKind::RapidTap) && self.rapid_presses > 0 {
+            if self.step_was_run(StepKind::RapidTap) && !self.tap_runs.is_empty() {
                 findings.push(Finding::new(
                     Severity::Info,
                     "Key chatter",
@@ -1198,34 +1455,52 @@ impl AutoTest {
         }
 
         // --- Hold step ----------------------------------------------------
-        match self.outcome_of(StepKind::Hold) {
-            Some(StepOutcome::Passed) => {
-                if let Some((key, held)) = self.longest_hold {
-                    findings.push(Finding::new(
-                        Severity::Info,
-                        "Hold/release",
-                        "Key hold and release reported correctly",
-                        format!("{} held for {:.2}s", key_name(key), held.as_secs_f64()),
-                        "",
-                    ));
+        // A dropout of a few ms is among the bounces above
+        let bounced = ctx.hold_release.bouncy_keys();
+        let bounced = |key: &KeyCode| {
+            self.input_source.has_precise_timestamps() && bounced.iter().any(|(k, _)| k == key)
+        };
+        let dropouts: Vec<(KeyCode, Dropouts)> = self
+            .hold_dropouts
+            .iter()
+            .filter(|(k, _)| !bounced(k))
+            .map(|(k, d)| (*k, *d))
+            .collect();
+        if let Some(finding) = dropout_finding(dropouts, link) {
+            findings.push(finding);
+        } else {
+            match (self.outcome_of(StepKind::Hold), self.longest_hold) {
+                (Some(StepOutcome::Passed | StepOutcome::TimedOut), Some((key, held))) => {
+                    if !self.hold_dropouts.contains_key(&key) {
+                        findings.push(Finding::new(
+                            Severity::Info,
+                            "Hold/release",
+                            "Key hold and release reported correctly",
+                            format!("{} held for {:.2}s", key_name(key), held.as_secs_f64()),
+                            "",
+                        ));
+                    }
                 }
+                (Some(StepOutcome::TimedOut), None) => findings.push(hold_timeout_finding(
+                    self.input_source,
+                    self.hold_pressed,
+                    self.releases_seen,
+                )),
+                _ => {}
             }
-            Some(StepOutcome::TimedOut) => findings.push(hold_timeout_finding(
-                self.input_source,
-                self.hold_pressed,
-                self.releases_seen,
-            )),
-            _ => {}
         }
 
         // --- Rollover -----------------------------------------------------
-        if let Some(finding) = rollover_finding(
+        findings.extend(rollover_finding(
             self.outcome_of(StepKind::Rollover),
-            self.rollover_max,
-            modifiers_reported,
-        ) {
-            findings.push(finding);
-        }
+            &RolloverAttempts {
+                step: &self.rollover,
+                asked: self.rollover_keys(),
+                asked_got: &self.rollover_asked_got,
+                target: self.rollover_target(),
+                pad: self.is_pad(),
+            },
+        ));
         if ctx.rollover.ghost_count() > 0 {
             findings.push(Finding::new(
                 Severity::Critical,
@@ -1251,43 +1526,17 @@ impl AutoTest {
 
         // --- Polling / timing --------------------------------------------
         if self.input_source.has_precise_timestamps() {
-            let samples = ctx.polling.quantization_samples();
-            if samples >= super::polling::MIN_QUANTIZATION_SAMPLES {
-                match ctx.polling.estimated_poll_interval_us() {
-                    Some(step_us) => {
-                        let hz = 1_000_000.0 / step_us as f64;
-                        findings.push(Finding::new(
-                            Severity::Info,
-                            "Polling rate",
-                            format!(
-                                "Keyboard reports every {} ms (~{:.0} Hz)",
-                                step_us / 1000,
-                                hz
-                            ),
-                            format!(
-                                "Inferred from the timing of {} gaps between key events.",
-                                samples
-                            ),
-                            if hz < 200.0 {
-                                "125 Hz is the USB default and fine for typing; gaming \
-                                 keyboards usually offer 500-1000 Hz in their software."
-                            } else {
-                                ""
-                            },
-                        ));
-                    }
-                    // Same wording as the Polling view: Bluetooth keyboards
-                    // show no grid either, so no rate is claimed
-                    None => findings.push(Finding::new(
-                        Severity::Info,
-                        "Polling rate",
-                        "No 125/250/500 Hz report grid visible (1000+ Hz, or Bluetooth)",
-                        format!("{} gaps between key events analysed.", samples),
-                        "",
-                    )),
-                }
+            // (The Polling view words it the same way)
+            if let Some(timing) = ctx.polling.report_timing() {
+                findings.push(Finding::new(
+                    Severity::Info,
+                    "Polling rate",
+                    timing.title,
+                    timing.detail,
+                    timing.advice,
+                ));
             }
-        } else if self.step_was_run(StepKind::RapidTap) && self.rapid_presses > 0 {
+        } else if self.step_was_run(StepKind::RapidTap) && !self.tap_runs.is_empty() {
             findings.push(Finding::new(
                 Severity::Info,
                 "Polling rate",
@@ -1296,45 +1545,52 @@ impl AutoTest {
                 "Use the evdev input path (Linux) for a polling-rate estimate.",
             ));
         }
-        if self.step_was_run(StepKind::RapidTap) && self.rapid_presses > 0 {
-            let span = match (self.rapid_started, self.rapid_last) {
-                (Some(first), Some(last)) => last.saturating_duration_since(first),
-                _ => Duration::ZERO,
-            };
-            let title = match tap_rate(self.rapid_presses, span) {
+        let taps = self
+            .rapid_taps()
+            .filter(|_| self.step_was_run(StepKind::RapidTap));
+        if let Some(taps) = taps {
+            let span = taps.last.saturating_duration_since(taps.first);
+            let title = match tap_rate(taps.count, span) {
                 Some(rate) => format!(
                     "{} presses in {:.1}s ({:.1} per second)",
-                    self.rapid_presses,
+                    taps.count,
                     span.as_secs_f64(),
                     rate
                 ),
-                None => format!(
-                    "{} press(es), too few to measure a rate",
-                    self.rapid_presses
-                ),
+                None => format!("{} press(es), too few to measure a rate", taps.count),
             };
+            let tapped = format!("Key tapped: {}.", key_name(taps.key));
             findings.push(Finding::new(
                 Severity::Info,
                 "Rapid tap",
                 title,
                 if self.input_source.has_precise_timestamps() {
-                    ""
+                    tapped
                 } else if self.input_source.has_release_events() {
                     // Every tap is counted (each has its release), but each
                     // is stamped when it was read.
-                    "Timed from when the terminal delivered the taps, so the rate is \
-                     approximate."
+                    format!(
+                        "{tapped} Timed from when the terminal delivered the taps, so the \
+                         rate is approximate."
+                    )
                 } else {
                     // Without releases the terminal listener tells taps from
                     // autorepeat by their timing alone: taps resuming faster
                     // than ~8 per second after a 0.2-2 s pause read as a held
                     // key's autorepeat (as fast as some repeat rates) and are
                     // not counted.
-                    "Without key releases taps are told from a held key's autorepeat by \
-                     their timing: fast taps after a pause can be missed, so the count \
-                     and the rate are approximate."
+                    format!(
+                        "{tapped} Without key releases taps are told from a held key's \
+                         autorepeat by their timing: fast taps after a pause can be missed, \
+                         so the count and the rate are approximate."
+                    )
                 },
-                "",
+                if self.input_source.has_release_events() {
+                    "If you are sure you tapped it more often than that, the switch misses \
+                     presses: clean or replace it."
+                } else {
+                    ""
+                },
             ));
         }
 
@@ -1458,6 +1714,16 @@ impl AutoTest {
                 },
             ));
         }
+        if let Some((key, taps)) = self.slow_releases().first() {
+            rows.push(TestResult::info(
+                "Came up slowly",
+                format!(
+                    "{} ({:.1} s): tap it again to check",
+                    key_name(*key),
+                    taps.shortest.as_secs_f64()
+                ),
+            ));
+        }
         rows.push(TestResult::info(
             "Ends",
             match self.sweep_settles_at() {
@@ -1520,7 +1786,7 @@ impl AutoTest {
                 ));
                 rows.push(TestResult::new(
                     "Do this",
-                    step.instruction(),
+                    self.instruction(step),
                     ResultStatus::Warning,
                 ));
                 let remaining = self
@@ -1552,24 +1818,45 @@ impl AutoTest {
                             None => format!("none yet (need {} ms)", MIN_HOLD.as_millis()),
                         },
                     )),
-                    StepKind::Rollover => rows.push(TestResult::info(
-                        "Keys held",
-                        format!(
-                            "{} now, peak {} (step ends at {}+ once all are released)",
-                            self.rollover_pressed.len(),
-                            self.rollover_max,
-                            GOOD_ROLLOVER
-                        ),
-                    )),
+                    StepKind::Rollover => {
+                        let most = self.rollover.max_keys();
+                        rows.push(TestResult::info(
+                            "Keys held",
+                            format!(
+                                "{} now, most {most} ({})",
+                                self.rollover.held_keys().len(),
+                                if most < self.rollover_target() {
+                                    format!("hold {} or more", self.rollover_target())
+                                } else {
+                                    format!(
+                                        "try again with more, or let go for {} s",
+                                        ROLLOVER_GRACE.as_secs()
+                                    )
+                                }
+                            ),
+                        ));
+                        if most > 0 {
+                            rows.push(TestResult::info(
+                                "Registered",
+                                key_list(self.rollover.peak_keys().iter().copied()),
+                            ));
+                        }
+                        if self.rollover.peak_modifiers() > 0 {
+                            rows.push(TestResult::info(
+                                "Not counted",
+                                format!("{} modifier(s)", self.rollover.peak_modifiers()),
+                            ));
+                        }
+                    }
                     StepKind::RapidTap => rows.push(TestResult::info(
                         "Presses",
-                        if self.rapid_started.is_none() {
-                            "waiting for first tap".to_string()
-                        } else if self.input_source.has_release_events() {
-                            format!("{}", self.rapid_presses)
-                        } else {
+                        match self.rapid_taps() {
+                            None => "waiting for first tap".to_string(),
+                            Some(t) if self.input_source.has_release_events() => {
+                                format!("{} of {}", t.count, key_name(t.key))
+                            }
                             // Taps told from autorepeat by timing alone
-                            format!("{} (approximate: no key releases)", self.rapid_presses)
+                            Some(t) => format!("{} (approximate: no key releases)", t.count),
                         },
                     )),
                 }
@@ -2079,40 +2366,32 @@ fn phantom_finding(events: &[(KeyCode, KeyEventType)]) -> Option<Finding> {
     })
 }
 
-/// The finding for keys that bounced (see [`HoldReleaseTest::bouncy_keys`]);
-/// `over_wireless` says how many of a key's bounces came from a wireless
-/// keyboard.
+/// The finding for keys that bounced (see [`HoldReleaseTest::bounces`]) on a
+/// keyboard connected over `link`.
 ///
 /// Only re-presses with a contact no finger makes are counted, so a radio
 /// report delivered late (a fast double letter arriving with no gap) is not
 /// a bounce. A key that bounces again is a fault, a single bounce a Warning
-/// worded as a condition (see [`bounces_are_fault`]). Over a wireless link a
-/// stall that delivers a whole keystroke at once has the shape of a bounce,
-/// so there it stays a Warning that says so.
-fn bounce_finding(
-    bouncy: &[(KeyCode, u32)],
-    over_wireless: impl Fn(KeyCode) -> u32,
-) -> Option<Finding> {
+/// worded as a condition (see [`super::bounce::bounces_are_fault`]). Over a
+/// wireless link a stall that delivers a whole keystroke at once has the
+/// shape of a bounce, and rapid trigger lets a held key go by design, so
+/// those stay a Warning that says so.
+fn bounce_finding(bouncy: &[KeyBounces], link: Link) -> Option<Finding> {
     if bouncy.is_empty() {
         return None;
     }
-    let mut bouncy: Vec<(KeyCode, u32, u32)> = bouncy
-        .iter()
-        .map(|(k, n)| (*k, *n, over_wireless(*k)))
-        .collect();
-    bouncy.sort_by_key(|(k, n, _)| (std::cmp::Reverse(*n), k.0));
-    let total: u32 = bouncy.iter().map(|(_, n, _)| n).sum();
+    let mut bouncy = bouncy.to_vec();
+    bouncy.sort_by_key(|b| (std::cmp::Reverse(b.total), b.key.0));
+    let total: u32 = bouncy.iter().map(|b| b.total).sum();
     let detail = bouncy
         .iter()
         .take(6)
-        .map(|(k, n, wireless)| {
-            let plural = if *n == 1 { "" } else { "s" };
-            let link = match *wireless {
-                0 => String::new(),
-                w if w == *n => ", wireless".to_string(),
-                w => format!(", {} wireless", w),
+        .map(|b| {
+            let share = match b.explained() {
+                none if none.is_empty() => none,
+                share => format!(", {share}"),
             };
-            format!("{} ({} bounce{}{})", key_name(*k), n, plural, link)
+            format!("{} ({}{share})", key_name(b.key), b.count())
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -2122,7 +2401,8 @@ fn bounce_finding(
     const RADIO_RETEST: &str = "reset (R) and retest on the cable or next to the receiver; \
          if the key still bounces there, or the keyboard already was on its cable, it is \
          the switch.";
-    let wireless_note = if bouncy.iter().any(|(_, _, wireless)| *wireless > 0) {
+    let wireless = bouncy.iter().any(|b| b.wireless > 0);
+    let wireless_note = if wireless {
         format!(
             " Keys marked wireless came from a keyboard recognized as wireless: over a \
              wireless link a radio stall that delivers a whole keystroke at once looks \
@@ -2132,22 +2412,52 @@ fn bounce_finding(
     } else {
         String::new()
     };
-    let advice = |text: &str| format!("{}{}", text, wireless_note);
-    let finding = if bouncy.iter().any(|(_, n, w)| bounces_are_fault(*n, *w)) {
+    let held = bouncy.iter().any(|b| b.while_held > 0);
+    let all_held = bouncy.iter().all(|b| b.while_held == b.total);
+    let held_note = if held {
+        " Keys marked while held let go for a moment under the finger: if the keyboard has \
+         rapid trigger (magnetic switches), its release distance is set too small; if not, \
+         the contact drops out."
+    } else {
+        ""
+    };
+    let advice = |text: &str| format!("{text}{held_note}{wireless_note}");
+    let finding = if bouncy.iter().any(KeyBounces::is_fault) {
+        // Nobody builds rapid trigger into a laptop
+        let rapid_trigger = if held || link == Link::Internal {
+            ""
+        } else {
+            " If the keyboard has rapid trigger (magnetic switches), first set that less \
+             sensitive."
+        };
         Finding::new(
             Severity::Critical,
             "Switch bounce",
             format!("{} bounce(s) on {} key(s)", total, bouncy.len()),
             detail,
-            advice(
+            advice(&format!(
                 "Contact bounce causes doubled characters. Clean the switch or increase \
-                 firmware debounce; replace the switch if it continues.",
-            ),
+                 firmware debounce; replace the switch if it continues.{rapid_trigger}"
+            )),
         )
-    } else if bouncy.iter().all(|(_, n, _)| *n == 1) {
+    } else if all_held {
+        Finding::new(
+            Severity::Warning,
+            "Switch bounce",
+            format!(
+                "{} key(s) let go for a moment while held down",
+                bouncy.len()
+            ),
+            detail,
+            "If the keyboard has rapid trigger (magnetic switches), its release distance is \
+             set too small: raise it, or calibrate the keyboard in its software. On any \
+             other keyboard its contact closed or opened for a moment, usually a worn or \
+             dirty switch: hold the key again, and clean or replace the switch if it repeats.",
+        )
+    } else if bouncy.iter().all(|b| b.total == 1) {
         // Nothing came over a cable: the radio is as likely as the switch,
         // and a second stall would be no verdict either
-        let advice = if bouncy.iter().all(|(_, n, w)| w == n) {
+        let advice = if bouncy.iter().all(|b| b.wireless == b.total) {
             format!(
                 "A keystroke arrived doubled from a keyboard recognized as wireless: over a \
                  wireless link a radio stall that delivers a whole keystroke at once looks \
@@ -2169,19 +2479,144 @@ fn bounce_finding(
             advice,
         )
     } else {
-        // Repeated, but no key bounced twice in events from a cable
+        // Repeated, but on no key twice without another explanation
         Finding::new(
             Severity::Warning,
             "Switch bounce",
             format!("{} bounce(s) on {} key(s)", total, bouncy.len()),
             detail,
-            advice(
+            advice(if wireless {
                 "Contact bounce causes doubled characters, but on the keys marked \
-                 wireless it cannot be told from the radio link.",
-            ),
+                 wireless it cannot be told from the radio link."
+            } else {
+                "Contact bounce causes doubled characters. Press the keys several times: if \
+                 they bounce again, clean or replace the switches."
+            }),
         )
     };
-    Some(finding)
+    Some(finding.about(bouncy.iter().map(|b| b.key)))
+}
+
+/// The note on keys that only sent very short taps, one right after the other
+/// (see [`HoldReleaseTest::short_taps`]): what knobs, macros and security keys
+/// do, so no fault, but nothing to pass over either.
+fn short_tap_finding(keys: &[(KeyCode, u32)]) -> Option<Finding> {
+    // One or two may be anything
+    let keys: Vec<(KeyCode, u32)> = keys.iter().copied().filter(|(_, n)| *n >= 3).collect();
+    let names: Vec<String> = keys
+        .iter()
+        .take(6)
+        .map(|(k, n)| format!("{} ({n} times)", key_name(*k)))
+        .collect();
+    (!keys.is_empty()).then(|| {
+        Finding::new(
+            Severity::Info,
+            "Key chatter",
+            format!(
+                "{} key(s) only sent very short taps close together (not judged)",
+                keys.len()
+            ),
+            names.join(", "),
+            "Normal for a volume knob, a macro key or a security key. If you pressed the \
+             key yourself with a finger, its contact chatters: clean or replace the switch.",
+        )
+        .about(keys.iter().map(|(k, _)| *k))
+    })
+}
+
+/// The finding for keys that stayed down much longer than the others when
+/// tapped in the sweep. Once may be a finger that rested on the key.
+fn slow_release_finding(slow: &[(KeyCode, SweepTaps)]) -> Option<Finding> {
+    if slow.is_empty() {
+        return None;
+    }
+    let repeated = slow.iter().any(|(_, t)| t.count >= 2);
+    let detail: Vec<String> = slow
+        .iter()
+        .take(6)
+        .map(|(k, t)| {
+            let times = match t.count {
+                1 => String::new(),
+                n => format!(", all {n} times"),
+            };
+            format!(
+                "{} ({:.1} s{times})",
+                key_name(*k),
+                t.shortest.as_secs_f64()
+            )
+        })
+        .collect();
+    Some(
+        Finding::new(
+            if repeated {
+                Severity::Warning
+            } else {
+                Severity::Info
+            },
+            "Slow release",
+            format!(
+                "{} key(s) stayed down much longer than the others",
+                slow.len()
+            ),
+            detail.join(", "),
+            "Normal if your finger stayed on it. If you tapped it like the others, it comes \
+             up slowly: clean under the keycap, and check the switch or its spring.",
+        )
+        .about(slow.iter().map(|(k, _)| *k)),
+    )
+}
+
+/// The finding for keys that let go in the hold step and were down again
+/// before a finger could be.
+fn dropout_finding(mut dropouts: Vec<(KeyCode, Dropouts)>, link: Link) -> Option<Finding> {
+    dropouts.sort_by_key(|(k, d)| (std::cmp::Reverse(d.count), k.0));
+    let keys: Vec<KeyCode> = dropouts.iter().map(|(k, _)| *k).collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let detail: Vec<String> = dropouts
+        .iter()
+        .take(6)
+        .map(|(k, d)| {
+            let times = if d.count == 1 {
+                "once".to_string()
+            } else {
+                format!("{} times", d.count)
+            };
+            format!(
+                "{} ({times}, for up to {} ms)",
+                key_name(*k),
+                d.gap.as_millis()
+            )
+        })
+        .collect();
+    let other_cause = match link {
+        Link::Internal => "",
+        Link::Bluetooth | Link::Receiver => {
+            " Over a wireless link, check again on the cable or closer to the receiver first."
+        }
+        _ => {
+            " If the keyboard has rapid trigger (magnetic switches), first set its release \
+             distance larger."
+        }
+    };
+    Some(
+        Finding::new(
+            Severity::Warning,
+            "Hold/release",
+            format!(
+                "{} let go and came back while held down",
+                key_sentence(&keys)
+            ),
+            detail.join(", "),
+            format!(
+                "If you kept the key down the whole time, its contact drops out: clean or \
+                 replace the switch.{other_cause} If you let go and pressed again, this is \
+                 not a fault."
+            ),
+        )
+        .about(keys),
+    )
 }
 
 /// The finding for a hold step that timed out.
@@ -2263,67 +2698,156 @@ pub fn issues_status(findings: &[Finding]) -> ResultStatus {
         .map_or(ResultStatus::Ok, Severity::to_status)
 }
 
-/// Judge the rollover step from how it ended and its peak.
+/// What was tried in the rollover step.
+struct RolloverAttempts<'a> {
+    /// The keys that were held at once
+    step: &'a RolloverTest,
+    /// The keys the step asked for (none on a pad without such a group)
+    asked: Vec<KeyCode>,
+    /// The most that registered in an attempt with those keys only
+    asked_got: &'a [KeyCode],
+    /// How many keys the step waited for
+    target: usize,
+    /// The keyboard has no letters
+    pad: bool,
+}
+
+/// Judge the rollover step from how it ended and which keys registered.
 ///
-/// The step only passes at [`GOOD_ROLLOVER`] keys. A lower peak at the timeout
+/// The step passes once enough keys registered at once. Fewer at the timeout
 /// may be the keyboard's limit or just fewer keys pressed, which the app
-/// cannot tell apart, so it is worded as a condition, never as a verdict.
-/// Without `modifiers_reported` held modifier keys were not counted.
-fn rollover_finding(
-    outcome: Option<StepOutcome>,
-    max: usize,
-    modifiers_reported: bool,
-) -> Option<Finding> {
-    let peak = format!(
-        "Peak of {} simultaneous keys during the rollover step.",
-        max
-    );
-    match outcome {
-        Some(StepOutcome::Passed) | Some(StepOutcome::TimedOut) if max >= GOOD_ROLLOVER => {
-            Some(Finding::new(
+/// cannot tell apart, so it is worded as a condition, never as a verdict. And
+/// enough keys only show that nothing is blocked if they are keys that can
+/// block each other (see [`RolloverTest::is_proven_good`]).
+fn rollover_finding(outcome: Option<StepOutcome>, tried: &RolloverAttempts) -> Option<Finding> {
+    let max = tried.step.max_keys();
+    let finding = |severity, title: String, detail: String, advice: String| {
+        Some(Finding::new(severity, "Rollover", title, detail, advice))
+    };
+    match outcome? {
+        StepOutcome::Unsupported => return None,
+        StepOutcome::Skipped | StepOutcome::Aborted if max == 0 => return None,
+        StepOutcome::Skipped | StepOutcome::Aborted if max < tried.target => {
+            return finding(
                 Severity::Info,
-                "Rollover",
-                format!("Rollover OK: {} keys at once", max),
-                peak,
-                "",
-            ))
+                format!("Peak of {max} key(s) at once (step not finished)"),
+                "Rollover is only judged when the step runs to the end.".to_string(),
+                String::new(),
+            );
         }
-        Some(StepOutcome::TimedOut) if max == 0 => Some(Finding::new(
-            Severity::Info,
-            "Rollover",
-            "Rollover step produced no key presses",
-            "",
-            "Run the auto test again to measure rollover.",
-        )),
-        Some(StepOutcome::TimedOut) => Some(Finding::new(
-            Severity::Warning,
-            "Rollover",
-            format!("No more than {} key(s) registered at once", max),
-            if modifiers_reported {
-                peak
+        _ if max == 0 => {
+            return finding(
+                Severity::Info,
+                "Rollover step produced no key presses".to_string(),
+                String::new(),
+                "Run the auto test again to measure rollover.".to_string(),
+            );
+        }
+        _ => {}
+    }
+    let modifiers = match tried.step.peak_modifiers() {
+        0 => String::new(),
+        n => format!(", plus {n} modifier key(s), which do not count"),
+    };
+    let mut detail = format!(
+        "Registered together: {}{modifiers}.",
+        key_list(tried.step.peak_keys().iter().copied())
+    );
+    // Said to an instruction the user may not have followed
+    let missing: Vec<KeyCode> = tried
+        .asked
+        .iter()
+        .copied()
+        .filter(|k| !tried.asked_got.contains(k))
+        .collect();
+    let some_missing = tried.asked_got.len() >= 3 && !missing.is_empty();
+
+    if max < tried.target {
+        if modifiers.is_empty() {
+            detail.push_str(" Shift, Ctrl, Alt and the Windows key do not count.");
+        }
+        finding(
+            if tried.pad {
+                Severity::Info
             } else {
-                format!(
-                    "{} Shift, Ctrl, Alt and the Windows key are not reported by this \
-                     console and were not counted.",
-                    peak
-                )
+                Severity::Warning
             },
+            format!("No more than {max} key(s) registered at once"),
+            detail,
             format!(
                 "If you held more keys than that, the keyboard limits rollover, which \
-                 blocks key combinations in games and shortcuts (some keyboards only \
-                 reach full rollover over USB). If you held fewer, this is not a fault: \
-                 run again and hold {} or more keys.",
-                GOOD_ROLLOVER
+                 blocks key combinations in games and shortcuts. That is how most office and \
+                 laptop keyboards are built, not a defect (some keyboards only reach full \
+                 rollover over USB). If you held fewer, this is not a fault: run again and \
+                 hold {} or more keys.",
+                tried.target
             ),
-        )),
-        Some(StepOutcome::Skipped | StepOutcome::Aborted) if max > 0 => Some(Finding::new(
+        )
+    } else if max < GOOD_ROLLOVER {
+        finding(
             Severity::Info,
-            "Rollover",
-            format!("Peak of {} key(s) at once (step not finished)", max),
-            "Rollover is only judged when the step runs to the end.",
-            "",
-        )),
-        _ => None,
+            format!("Rollover OK: all {max} key(s) register at once"),
+            detail,
+            String::new(),
+        )
+    } else if tried.step.is_proven_good() {
+        let limit = if max == GOOD_ROLLOVER {
+            "If you held more than 6, this is the 6-key limit of ordinary USB keyboards: \
+             plenty for typing and nearly all games. Some keyboards have an NKRO mode that \
+             lifts it; see the manual."
+        } else {
+            ""
+        };
+        finding(
+            Severity::Info,
+            format!("Rollover OK: {max} keys at once"),
+            detail,
+            limit.to_string(),
+        )
+    } else if some_missing {
+        finding(
+            Severity::Warning,
+            format!(
+                "{} did not register together with {}",
+                key_list(missing.iter().copied()),
+                key_list(tried.asked_got.iter().copied())
+            ),
+            format!("{max} keys registered at once in another attempt, but those rarely block each other."),
+            format!(
+                "If you held {} all together, the keyboard blocks some key combinations, \
+                 which matters in games. That is how most office and laptop keyboards are \
+                 built, not a defect. If you held only some of them, this is not a fault: \
+                 run again and hold all of them.",
+                key_sentence(&tried.asked)
+            ),
+        )
+    } else {
+        let advice = if tried.asked.is_empty() {
+            "Whether it does so with every combination was not shown: try keys next to and \
+             above one another."
+                .to_string()
+        } else {
+            format!(
+                "Keys side by side in one row register together on nearly every keyboard. To \
+                 see whether yours blocks other combinations, run again and hold {} together.",
+                key_sentence(&tried.asked)
+            )
+        };
+        finding(
+            Severity::Info,
+            format!("{max} keys at once, but none that usually block each other"),
+            detail,
+            advice,
+        )
+    }
+}
+
+/// "Q, W and E", in the order given.
+fn key_sentence(keys: &[KeyCode]) -> String {
+    let names: Vec<_> = keys.iter().map(|k| key_name(*k)).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => names.join(""),
     }
 }
 
@@ -2892,10 +3416,10 @@ mod tests {
         let (mut t, t0) = run_at_step(InputSource::Evdev, StepKind::Rollover);
         let s = t0 + Duration::from_secs(4);
         chord(&mut t, &[30, 31, 32, 33, 34, 35, 36], s);
-        // Not yet: needs 1s after the peak
-        assert!(!t.tick_at(s + Duration::from_millis(600)));
+        // Not yet: the user may be about to try with more keys
+        assert!(!t.tick_at(s + Duration::from_millis(2600)));
         assert_eq!(t.current_step(), Some(StepKind::Rollover));
-        assert!(!t.tick_at(s + Duration::from_millis(1600)));
+        assert!(!t.tick_at(s + ROLLOVER_GRACE + Duration::from_secs(1)));
         assert_eq!(t.current_step(), Some(StepKind::RapidTap));
 
         let parts = ctx_parts();
@@ -2919,7 +3443,7 @@ mod tests {
         // The real attempt
         let s = s + Duration::from_secs(4);
         chord(&mut t, &[30, 31, 32, 33, 34, 35], s);
-        assert!(!t.tick_at(s + Duration::from_secs(2)));
+        assert!(!t.tick_at(s + ROLLOVER_GRACE + Duration::from_secs(1)));
         assert_eq!(t.current_step(), Some(StepKind::RapidTap));
         let parts = ctx_parts();
         let findings = t.analyze(&ctx!(parts));
@@ -2946,14 +3470,106 @@ mod tests {
     }
 
     #[test]
-    fn rollover_low_peak_says_when_modifiers_were_not_counted() {
-        // The Windows console never reports Shift/Ctrl/Alt/Win, so a user
-        // holding them with letters sees a lower count than they pressed
-        let r = rollover_finding(Some(StepOutcome::TimedOut), 3, false).unwrap();
-        assert_eq!(r.severity, Severity::Warning);
-        assert!(r.detail.contains("were not counted"), "{}", r.detail);
-        let r = rollover_finding(Some(StepOutcome::TimedOut), 3, true).unwrap();
-        assert!(!r.detail.contains("not counted"), "{}", r.detail);
+    fn rollover_low_peak_says_that_modifiers_were_not_counted() {
+        // A user who held Shift, Ctrl and three letters sees a lower count
+        // than they pressed, whether or not (Windows console) the input
+        // source reports modifiers at all
+        for keys in [&[30u16, 31, 32][..], &[42, 29, 30, 31, 32]] {
+            let (mut t, t0) = run_at_step(InputSource::Evdev, StepKind::Rollover);
+            chord(&mut t, keys, t0 + Duration::from_secs(4));
+            t.tick_at(t0 + StepKind::Rollover.timeout());
+            let parts = ctx_parts();
+            let findings = t.analyze(&ctx!(parts));
+            let r = findings.iter().find(|f| f.category == "Rollover").unwrap();
+            assert_eq!(r.severity, Severity::Warning);
+            assert!(r.title.contains("3 key(s)"), "{}", r.title);
+            assert!(r.detail.contains("do not count"), "{}", r.detail);
+            assert_eq!(r.detail.contains("plus 2 modifier"), keys.len() == 5);
+        }
+    }
+
+    #[test]
+    fn the_rollover_step_does_not_ask_for_a_key_the_sweep_missed() {
+        let mut t = AutoTest::new(InputSource::Evdev);
+        assert_eq!(key_sentence(&t.rollover_keys()), "Q, W, E, A, S and D");
+        // S is dead: held with the others it would look blocked
+        t.seen_keys = (16..=25).chain(32..=38).chain([30]).map(KeyCode).collect();
+        assert_eq!(key_sentence(&t.rollover_keys()), "U, I, O, J, K and L");
+        // Neither group works in full, but there are letters
+        t.seen_keys.remove(&KeyCode(36));
+        assert_eq!(key_sentence(&t.rollover_keys()), "Q, W, E, A, S and D");
+        assert_eq!(t.rollover_target(), GOOD_ROLLOVER);
+        assert!(StepKind::Rollover
+            .instruction()
+            .contains("Q, W, E, A, S and D"));
+        assert_eq!(key_sentence(&[KeyCode(57)]), "Space");
+        assert_eq!(key_sentence(&[]), "");
+    }
+
+    #[test]
+    fn a_pad_is_only_asked_for_the_keys_it_showed() {
+        let mut t = AutoTest::new(InputSource::Evdev);
+        t.seen_keys = [183, 184, 185, 186].map(KeyCode).into();
+        // The sweep may still be going on, or have been cut short
+        assert_eq!(t.rollover_target(), GOOD_ROLLOVER);
+        t.outcomes.push((StepKind::Sweep, StepOutcome::Skipped));
+        assert_eq!(t.rollover_target(), GOOD_ROLLOVER);
+        t.outcomes = vec![(StepKind::Sweep, StepOutcome::Passed)];
+        assert_eq!(t.rollover_target(), 4);
+        assert!(t.instruction(StepKind::Rollover).contains("all 4 keys"));
+        // A single letter means a keyboard
+        t.seen_keys.insert(KeyCode(30));
+        assert_eq!(t.rollover_target(), GOOD_ROLLOVER);
+    }
+
+    #[test]
+    fn rapid_taps_are_counted_for_the_key_that_was_tapped() {
+        let (mut t, t0) = run_at_step(InputSource::Evdev, StepKind::RapidTap);
+        let ms = |ms| t0 + Duration::from_millis(ms);
+        // Enter brushed, J tapped a few times, a pause, then 30 taps
+        let taps = [(28u16, 1000u64)]
+            .into_iter()
+            .chain((0..4).map(|i| (36, 2000 + i * 150)))
+            .chain((0..30).map(|i| (36, 4000 + i * 150)));
+        for (key, at) in taps {
+            t.process_event(&evt(key, KeyEventType::Press, ms(at), 0));
+            t.process_event(&evt(key, KeyEventType::Release, ms(at + 60), 0));
+        }
+        // Five seconds from the first of the 30, not from the Enter
+        t.tick_at(ms(8900));
+        assert_eq!(t.current_step(), Some(StepKind::RapidTap));
+        t.tick_at(ms(9000));
+        assert!(t.is_complete());
+        let parts = ctx_parts();
+        let findings = t.analyze(&ctx!(parts));
+        let f = findings.iter().find(|f| f.category == "Rapid tap").unwrap();
+        // 29 gaps in 4.35 s
+        assert!(
+            f.title.contains("30 presses in 4.3s (6.7 per second)"),
+            "{f:?}"
+        );
+        assert!(f.detail.contains("Key tapped: J"), "{f:?}");
+    }
+
+    #[test]
+    fn terminal_timestamps_do_not_show_a_dropout() {
+        // Let go and pressed again, both read in one go after a busy moment
+        for (source, dropouts) in [
+            (InputSource::TerminalWithRelease, 0),
+            (InputSource::Evdev, 1),
+        ] {
+            let (mut t, t0) = run_at_step(source, StepKind::Hold);
+            let s = t0 + Duration::from_secs(1);
+            for (at, kind) in [
+                (0, KeyEventType::Press),
+                (1000, KeyEventType::Release),
+                (1030, KeyEventType::Press),
+                (1500, KeyEventType::Release),
+            ] {
+                t.process_event(&evt(30, kind, s + Duration::from_millis(at), 0));
+            }
+            assert_eq!(t.hold_dropouts.len(), dropouts, "{source:?}");
+        }
     }
 
     #[test]
@@ -3201,7 +3817,7 @@ mod tests {
             .find(|f| f.category == "Switch bounce")
             .expect("bounce finding");
         assert_eq!(bounce.severity, Severity::Warning);
-        assert_eq!(bounce.detail, "Space (1 bounce)");
+        assert_eq!(bounce.detail, "Space (1 bounce, while held)");
         // The contact opened under the finger: the advice does not say it
         // closed for less time than a finger holds a key
         assert!(
@@ -3476,7 +4092,7 @@ mod tests {
             s + Duration::from_secs(2),
             0,
         ));
-        t.tick_at(s + Duration::from_secs(2)); // -> Rollover
+        t.tick_at(s + Duration::from_secs(2) + HOLD_SETTLE); // -> Rollover
         let r = s + Duration::from_secs(3);
         for (i, k) in (30u16..37).enumerate() {
             t.process_event(&evt(
@@ -3494,8 +4110,8 @@ mod tests {
                 0,
             ));
         }
-        t.tick_at(r + Duration::from_secs(2)); // -> RapidTap
-        let q = r + Duration::from_secs(3);
+        t.tick_at(r + ROLLOVER_GRACE + Duration::from_secs(1)); // -> RapidTap
+        let q = r + Duration::from_secs(5);
         for i in 0..20u64 {
             t.process_event(&evt(
                 30,
@@ -3544,6 +4160,14 @@ mod tests {
             30,
             KeyEventType::Press,
             t0 + Duration::from_millis(2),
+            0,
+        ));
+        // (Nothing is said about it before the finger's own contact ends: a
+        // macro starts the same way)
+        parts.1.process_event(&evt(
+            30,
+            KeyEventType::Release,
+            t0 + Duration::from_millis(82),
             0,
         ));
         let t = AutoTest::new(InputSource::Evdev);

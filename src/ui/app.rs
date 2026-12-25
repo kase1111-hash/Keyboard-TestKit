@@ -709,6 +709,10 @@ impl App {
 
     /// Recompute the diagnostic findings now.
     pub fn refresh_findings(&mut self) {
+        // What a report interval means depends on the connection
+        let main = crate::keyboard::main_keyboard(&self.keyboards);
+        self.polling_test
+            .set_link(main.map(|k| k.id.link).unwrap_or_default());
         self.findings = self.auto_test.analyze(&self.analysis_context());
         self.findings_updated = Some(Instant::now());
     }
@@ -1085,7 +1089,10 @@ impl App {
             ));
         }
         if let Some(hz) = self.polling_test.estimated_poll_rate_hz() {
-            results.push(TestResult::info("Est. Poll Rate", format!("{:.0} Hz", hz)));
+            results.push(TestResult::info(
+                "Est. Poll Rate",
+                crate::tests::polling::rate_label(hz),
+            ));
         }
 
         results.push(TestResult::info("Layout", self.layout_summary()));
