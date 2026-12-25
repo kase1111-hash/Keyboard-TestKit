@@ -4,7 +4,7 @@
 //! system-registered hotkeys (desktop environment shortcuts on Linux).
 
 use super::{InputSource, KeyboardTest, ResultStatus, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, keymap, KeyCode, KeyEvent, KeyEventType};
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
@@ -274,8 +274,7 @@ impl ShortcutTest {
 
     /// Get key name for display
     fn get_key_name(key: KeyCode) -> String {
-        let info = keymap::get_key_info(key);
-        info.name.to_string()
+        key_name(key).into_owned()
     }
 
     /// Check if a combo is a known conflict

@@ -1,7 +1,7 @@
 //! Hold down and release test with bounce detection
 
 use super::{InputSource, KeyboardTest, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, KeyCode, KeyEvent, KeyEventType};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -597,8 +597,8 @@ impl KeyboardTest for HoldReleaseTest {
         if !bouncy.is_empty() {
             results.push(TestResult::warning("--- Bouncy Keys ---", ""));
             for (key, stats) in bouncy.iter().take(5) {
-                let key_info = keymap::get_key_info(**key);
-                let label = format!("  {}", key_info.name);
+                let key_name = key_name(**key);
+                let label = format!("  {}", key_name);
                 results.push(if stats.bounce_is_fault() {
                     TestResult::error(label, stats.bounce_summary())
                 } else {
@@ -612,9 +612,9 @@ impl KeyboardTest for HoldReleaseTest {
         if !held.is_empty() {
             results.push(TestResult::info("--- Held Keys ---", ""));
             for (key, duration) in held.iter().take(5) {
-                let key_info = keymap::get_key_info(*key);
+                let key_name = key_name(*key);
                 results.push(TestResult::info(
-                    format!("  {}", key_info.name),
+                    format!("  {}", key_name),
                     format!("{:.2}s", duration.as_secs_f64()),
                 ));
             }
@@ -687,7 +687,7 @@ mod tests {
             row(&results, "Bounces Detected").status,
             ResultStatus::Warning
         );
-        let key_row = row(&results, &format!("  {}", keymap::get_key_info(KEY).name));
+        let key_row = row(&results, &format!("  {}", key_name(KEY)));
         assert_eq!(key_row.status, ResultStatus::Warning);
         assert_eq!(key_row.value, "1 bounce");
         assert!(!results.iter().any(|r| r.status == ResultStatus::Error));
@@ -704,7 +704,7 @@ mod tests {
             row(&results, "Bounces Detected").status,
             ResultStatus::Error
         );
-        let key_row = row(&results, &format!("  {}", keymap::get_key_info(KEY).name));
+        let key_row = row(&results, &format!("  {}", key_name(KEY)));
         assert_eq!(key_row.status, ResultStatus::Error);
         assert_eq!(key_row.value, "2 bounces");
     }
@@ -1105,7 +1105,7 @@ mod tests {
         // Later polls bring events of the laptop keyboard only
         test.note_wireless_keys(&[]);
         let chatter = [(0, true), (80, false), (82, true), (85, false)];
-        let key_label = format!("  {}", keymap::get_key_info(KEY).name);
+        let key_label = format!("  {}", key_name(KEY));
         feed(&mut test, KEY, t0 + ms(1000), &chatter);
         assert!(!bounces_are_fault(2, test.wireless_bounces(KEY)));
         // One on each link: the view says what the finding says
@@ -1157,10 +1157,7 @@ mod tests {
             .take_while(|r| r.label.starts_with("  "))
             .collect();
         assert_eq!(listed.len(), 5, "{:?}", listed);
-        assert_eq!(
-            listed[0].label,
-            format!("  {}", keymap::get_key_info(KeyCode(22)).name)
-        );
+        assert_eq!(listed[0].label, format!("  {}", key_name(KeyCode(22))));
         assert_eq!(listed[0].status, ResultStatus::Error);
         assert!(listed[1..]
             .iter()

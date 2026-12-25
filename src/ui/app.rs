@@ -8,12 +8,14 @@ use crate::config::{
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::remap::FnKeyMode;
-use crate::keyboard::{KeyCode, KeyEvent, KeyEventType, KeyboardState};
+use crate::keyboard::{
+    key_plan, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse, Legend, SystemKeyboard,
+};
 use crate::report::{ReportInput, SessionReport};
 use crate::tests::{
-    expected_keys_for_layout, issues_status, AnalysisContext, AutoTest, EventTimingTest, Finding,
-    HoldReleaseTest, InputSource, KeyboardTest, OemKeyTest, PollingRateTest, RolloverTest,
-    ShortcutTest, StepKind, StickinessTest, TestResult, VirtualKeyboardTest,
+    issues_status, AnalysisContext, AutoTest, EventTimingTest, Finding, HoldReleaseTest,
+    InputSource, KeyboardTest, OemKeyTest, PollingRateTest, RolloverTest, ShortcutTest, StepKind,
+    StickinessTest, TestResult, VirtualKeyboardTest,
 };
 use crate::ui::theme::ThemeColors;
 use crate::ui::widgets::SettingsItem;
@@ -306,8 +308,13 @@ pub struct App {
     pub last_shortcut_desc: Option<String>,
     /// When the last shortcut was detected (for overlay timeout)
     pub last_shortcut_time: Option<Instant>,
-    /// Detected keyboard layout
+    /// Physical layout of the keyboard: the one set, or the best guess
     pub keyboard_layout: KeyboardLayout,
+    /// What the system is configured for
+    system_keyboard: SystemKeyboard,
+    /// The keyboards the input came from since the tests were last reset
+    /// (evdev only)
+    pub keyboards: Vec<KeyboardUse>,
     /// Guided automatic diagnostic
     pub auto_test: AutoTest,
     /// Where key events come from (affects what the diagnostics can judge)
@@ -359,13 +366,12 @@ impl App {
         }
 
         let theme_colors = ThemeColors::from_theme(config.ui.theme);
-        let keyboard_layout = KeyboardLayout::detect();
+        let system_keyboard = SystemKeyboard::detect();
 
         // Assume the least capable source until `set_input_source` says
         // otherwise; every test is told the same thing (below)
         let input_source = InputSource::TerminalPressOnly;
-        let mut auto_test = AutoTest::new(input_source);
-        auto_test.set_expected_keys(expected_keys_for_layout(keyboard_layout));
+        let auto_test = AutoTest::new(input_source);
 
         let mut app = Self {
             view: AppView::Dashboard,
@@ -393,7 +399,9 @@ impl App {
             last_shortcut_combo: None,
             last_shortcut_desc: None,
             last_shortcut_time: None,
-            keyboard_layout,
+            keyboard_layout: KeyboardLayout::default(),
+            system_keyboard,
+            keyboards: Vec::new(),
             auto_test,
             input_source,
             findings: Vec::new(),
@@ -408,7 +416,61 @@ impl App {
             config_notes: Vec::new(),
         };
         app.set_input_source(input_source);
+        app.apply_keyboard_config();
         app
+    }
+
+    /// Take over the `keyboard` settings: which keys the auto test expects
+    /// and the drawing shows, and what key names follow.
+    fn apply_keyboard_config(&mut self) {
+        self.keyboard_layout = self
+            .config
+            .keyboard
+            .layout
+            .layout()
+            .unwrap_or(self.system_keyboard.layout);
+        self.legend().activate();
+        self.update_key_plan();
+    }
+
+    /// The legend key names follow: the one set, or the system's.
+    pub fn legend(&self) -> &'static Legend {
+        Legend::for_xkb(&self.config.keyboard.legends).unwrap_or(self.system_keyboard.legends[0])
+    }
+
+    fn update_key_plan(&mut self) {
+        let keyboard = &self.config.keyboard;
+        self.auto_test.set_key_plan(key_plan(
+            self.keyboard_layout,
+            keyboard.layout.layout().is_some(),
+            keyboard.size,
+        ));
+    }
+
+    /// Correct the guessed layout when a key is pressed that a keyboard with
+    /// it does not have.
+    fn learn_layout(&mut self, key: KeyCode) {
+        if self.config.keyboard.layout.layout().is_some() {
+            return;
+        }
+        if let Some(layout) = self.keyboard_layout.shown_by(key) {
+            self.keyboard_layout = layout;
+            self.update_key_plan();
+        }
+    }
+
+    /// The layout for display: where it is from, unless it was set.
+    pub fn layout_summary(&self) -> String {
+        let name = self.keyboard_layout.name();
+        if self.config.keyboard.layout.layout().is_some() {
+            name.to_string()
+        } else if self.keyboard_layout != self.system_keyboard.layout {
+            format!("{name}, from the keys pressed")
+        } else if self.system_keyboard.configured {
+            format!("{name}, guessed from the system language (change it in Settings)")
+        } else {
+            format!("{name} assumed (change it in Settings)")
+        }
     }
 
     /// Tell the app how loading its config went (`App::new` got the
@@ -547,6 +609,9 @@ impl App {
                     .map_or(event.timestamp, |t| t.max(event.timestamp)),
             );
         }
+        if event.event_type == KeyEventType::Press {
+            self.learn_layout(event.key);
+        }
         self.keyboard_state.process_event(event);
 
         // Dispatch to all tests, but not the keystroke that reset them
@@ -659,6 +724,7 @@ impl App {
             virtual_detect: &self.virtual_test,
             oem_keys: &self.oem_test,
             keyboard_state: &self.keyboard_state,
+            keyboards: &self.keyboards,
             keyboard_disconnects: self.disconnects.count,
             disconnected_devices: &self.disconnects.devices,
         }
@@ -1022,10 +1088,7 @@ impl App {
             results.push(TestResult::info("Est. Poll Rate", format!("{:.0} Hz", hz)));
         }
 
-        results.push(TestResult::info(
-            "Layout",
-            self.keyboard_layout.name().to_string(),
-        ));
+        results.push(TestResult::info("Layout", self.layout_summary()));
 
         results.push(TestResult::info("Input", self.input_source.name()));
 
@@ -1227,6 +1290,28 @@ impl App {
                 value: format!("{}", self.config.ui.warning_duration_secs),
                 editable: true,
             },
+            SettingsItem {
+                label: "Keyboard Size".to_string(),
+                value: self.config.keyboard.size.name().to_string(),
+                editable: true,
+            },
+            SettingsItem {
+                label: "Keyboard Layout".to_string(),
+                value: match self.config.keyboard.layout.layout() {
+                    Some(layout) => layout.name().to_string(),
+                    None => format!("Auto: {}", self.keyboard_layout.name()),
+                },
+                editable: true,
+            },
+            SettingsItem {
+                label: "Key Labels".to_string(),
+                value: if self.config.keyboard.legends.is_empty() {
+                    format!("Auto: {}", self.legend().name)
+                } else {
+                    self.legend().name.to_string()
+                },
+                editable: true,
+            },
         ]
     }
 
@@ -1330,6 +1415,25 @@ impl App {
                         .saturating_sub(1)
                         .max(WARNING_DURATION_SECS_MIN);
                 }
+            }
+            7 => {
+                self.config.keyboard.size = self.config.keyboard.size.step(increase);
+                self.apply_keyboard_config();
+            }
+            8 => {
+                self.config.keyboard.layout = self.config.keyboard.layout.step(increase);
+                self.apply_keyboard_config();
+            }
+            9 => {
+                // Auto (no id), then every legend keyboards are sold with
+                let ids: Vec<&str> = std::iter::once("")
+                    .chain(Legend::printed().map(|l| l.id()))
+                    .collect();
+                let current = self.config.keyboard.legends.as_str();
+                let i = ids.iter().position(|id| *id == current).unwrap_or(0);
+                let next = (i + if increase { 1 } else { ids.len() - 1 }) % ids.len();
+                self.config.keyboard.legends = ids[next].to_string();
+                self.apply_keyboard_config();
             }
             _ => {}
         }

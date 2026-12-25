@@ -48,9 +48,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keyboard_testkit::{
-    config::Config,
-    keyboard::{crossterm_to_keycode, keymap, KeyCode, KeyEvent, KeyboardListener},
-    tests::{Finding, InputSource},
+    config::{Config, KeyboardConfig},
+    keyboard::{
+        crossterm_to_keycode, keymap, FormFactor, KeyCode, KeyEvent, KeyboardListener,
+        LayoutChoice, Legend,
+    },
+    tests::{AutoTest, Finding, InputSource},
     ui::{
         App, AppState, AppView, HelpPanel, KeyboardVisual, ResultsPanel, SettingsPanel,
         ShortcutOverlay, StatusBar, TabBar,
@@ -204,6 +207,46 @@ fn config_arg() -> Option<std::path::PathBuf> {
         .map(|w| std::path::PathBuf::from(&w[1]))
 }
 
+/// Override the keyboard settings with `--size`, `--layout` and `--legends`.
+fn keyboard_args(config: &mut KeyboardConfig, args: &[String]) -> std::result::Result<(), String> {
+    let option = |name: &str| {
+        args.iter().position(|a| a == name).map(|i| {
+            args.get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .unwrap_or_default()
+        })
+    };
+    let unknown = |name: &str, value: &str, known: String| {
+        Err(format!("{name}: '{value}' is not one of: {known}"))
+    };
+    if let Some(size) = option("--size") {
+        let ids = FormFactor::ALL.map(|f| f.id()).join(", ");
+        match FormFactor::from_id(&size) {
+            Some(f) => config.size = f,
+            None => return unknown("--size", &size, ids),
+        }
+    }
+    if let Some(layout) = option("--layout") {
+        let ids = LayoutChoice::ALL.map(|l| l.id()).join(", ");
+        match LayoutChoice::from_id(&layout) {
+            Some(l) => config.layout = l,
+            None => return unknown("--layout", &layout, ids),
+        }
+    }
+    if let Some(id) = option("--legends") {
+        if id == "auto" {
+            config.legends.clear();
+        } else if let Some(legend) = Legend::for_xkb(&id) {
+            config.legends = legend.id().to_string();
+        } else {
+            let ids: Vec<&str> = Legend::printed().map(|l| l.id()).collect();
+            return unknown("--legends", &id, format!("auto, {}", ids.join(", ")));
+        }
+    }
+    Ok(())
+}
+
 /// CLI operating mode
 enum CliMode {
     /// Normal TUI mode; `auto_start` launches straight into the auto test
@@ -326,6 +369,13 @@ fn main() -> Result<()> {
         CliMode::Tui { auto_start } => auto_start,
     };
 
+    // A mistyped option is told before the screen is taken over
+    let args: Vec<String> = std::env::args().collect();
+    if let Err(message) = keyboard_args(&mut KeyboardConfig::default(), &args) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+
     // Normal TUI mode
     info!("Keyboard TestKit v{}", env!("CARGO_PKG_VERSION"));
 
@@ -405,6 +455,11 @@ fn print_help() {
     println!("  -V, --version                 Show the version");
     println!("  --auto                        Start the guided auto test immediately");
     println!("  --config <path>               Use this config file (TUI and mapper)");
+    println!("  --size <size>                 Keyboard size: full, 96, tkl, 75, 65, 60, laptop,");
+    println!("                                numpad, or auto (from the keys you press)");
+    println!("  --layout <layout>             Physical layout: ansi, iso, jis, abnt2, ks or auto");
+    println!("  --legends <language>          What is printed on the keys, for key names: us, gb,");
+    println!("                                de, fr, es, jp, br, ... or auto (system setting)");
     println!();
     println!("MAPPER OPTIONS (Linux only):");
     println!("  --mapper                      Run as a key mapping daemon");
@@ -459,7 +514,11 @@ fn run_app(
         Some(path) => Config::load_reporting_from(&path),
         None => Config::load_reporting(),
     };
-    let mut app = App::new(config_load.config.clone());
+    let mut config = config_load.config.clone();
+    let args: Vec<String> = std::env::args().collect();
+    // Checked before the screen was taken over
+    let _ = keyboard_args(&mut config.keyboard, &args);
+    let mut app = App::new(config);
 
     // Create keyboard event channel
     let (event_tx, event_rx) = mpsc::channel::<KeyEvent>();
@@ -561,7 +620,7 @@ fn run_app(
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1), // Tab bar
-                    Constraint::Length(7), // Keyboard visual
+                    Constraint::Length(8), // Keyboard visual
                     Constraint::Min(10),   // Main content
                     Constraint::Length(1), // Status bar
                 ])
@@ -582,9 +641,13 @@ fn run_app(
             frame.render_widget(kb_block, chunks[1]);
             let mut kb_visual = KeyboardVisual::new(&app.keyboard_state)
                 .theme(colors)
-                .layout(app.keyboard_layout);
+                .layout(app.keyboard_layout)
+                .sections(app.auto_test.key_sections());
+            let failed = AutoTest::failed_keys(&app.findings);
             if app.auto_test.is_running() || app.auto_test.is_complete() {
-                kb_visual = kb_visual.verified(app.auto_test.verified_keys());
+                kb_visual = kb_visual
+                    .verified(app.auto_test.verified_keys())
+                    .missing(&failed);
             }
             frame.render_widget(kb_visual, kb_inner);
 

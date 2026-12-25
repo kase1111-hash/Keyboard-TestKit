@@ -31,6 +31,7 @@
 //! ```
 
 use crate::keyboard::remap::FnKeyMode;
+use crate::keyboard::{FormFactor, LayoutChoice};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -285,6 +286,8 @@ mod saturating {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
+    /// Which keyboard is being tested
+    pub keyboard: KeyboardConfig,
     /// Polling rate test settings
     pub polling: PollingConfig,
     /// Stickiness detection settings
@@ -296,6 +299,22 @@ pub struct Config {
     /// OEM key and remapping settings
     #[serde(default)]
     pub oem_keys: OemKeyConfig,
+}
+
+/// The keyboard being tested: which keys to expect, and what is on them
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyboardConfig {
+    /// Size, which decides which key sections the auto test expects: `auto`
+    /// (the ones a key is pressed of), `full`, `96`, `tkl`, `75`, `65`, `60`,
+    /// `laptop` or `numpad`
+    pub size: FormFactor,
+    /// Physical layout: `auto` (from the system's settings and the keys
+    /// pressed), `ansi`, `iso`, `jis`, `abnt2` or `ks`
+    pub layout: LayoutChoice,
+    /// What is printed on the keys, as an xkb layout (`us`, `gb`, `de`, `fr`,
+    /// ...); empty to go by the system's settings
+    pub legends: String,
 }
 
 /// Polling rate test configuration

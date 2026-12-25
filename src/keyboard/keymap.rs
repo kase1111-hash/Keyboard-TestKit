@@ -3,6 +3,7 @@
 //! This module provides key code definitions using Linux evdev scancodes,
 //! as well as key metadata like display names and labels.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -52,8 +53,9 @@ pub fn is_modifier(key: KeyCode) -> bool {
 /// as it's typically handled in keyboard firmware. These are fallback codes.
 pub const KEY_FN: KeyCode = KeyCode(464); // KEY_FN in Linux input.h
 
-/// Alternative Fn key scancode (some vendors use this)
-pub const KEY_FN_ALT: KeyCode = KeyCode(480); // Alternate FN key code
+/// Fn+D combination (evdev KEY_FN_D). Not an Fn key of its own, but old
+/// configurations treat it as one, so it is still recognised as such.
+pub const KEY_FN_ALT: KeyCode = KeyCode(480);
 
 /// Fn + Esc combination key (some keyboards)
 pub const KEY_FN_ESC: KeyCode = KeyCode(465);
@@ -152,8 +154,8 @@ pub const KEY_BATTERY: KeyCode = KeyCode(236);
 pub const KEY_SUSPEND: KeyCode = KeyCode(205);
 /// Config/Settings key (evdev scancode 171)
 pub const KEY_CONFIG: KeyCode = KeyCode(171);
-/// Screenshot/Snipping key (evdev scancode 212 variant or 0x19e = 414)
-pub const KEY_SELECTIVE_SCREENSHOT: KeyCode = KeyCode(414);
+/// Screenshot/Snipping key (evdev scancode 0x27a = 634)
+pub const KEY_SELECTIVE_SCREENSHOT: KeyCode = KeyCode(634);
 /// Calculator key (evdev scancode 140)
 pub const KEY_CALC: KeyCode = KeyCode(140);
 /// File manager/explorer key (evdev scancode 144)
@@ -416,7 +418,7 @@ pub static KEYMAP: LazyLock<HashMap<KeyCode, KeyInfo>> = LazyLock::new(|| {
 
     // OEM / Special keys
     map.insert(KeyCode(464), KeyInfo::new("Fn", "Fn", 5, 8, 1.0));
-    map.insert(KeyCode(480), KeyInfo::new("Fn", "Fn", 5, 8, 1.0));
+    map.insert(KeyCode(480), KeyInfo::new("Fn+D", "FnD", 5, 8, 1.0));
     map.insert(KeyCode(465), KeyInfo::new("Fn+Esc", "FnEsc", 0, 0, 1.0));
     map.insert(KeyCode(466), KeyInfo::new("Fn+F1", "FnF1", 0, 2, 1.0));
     map.insert(KeyCode(467), KeyInfo::new("Fn+F2", "FnF2", 0, 3, 1.0));
@@ -494,8 +496,11 @@ pub static KEYMAP: LazyLock<HashMap<KeyCode, KeyInfo>> = LazyLock::new(|| {
 
     // Numlock and numpad enter (missing from original)
     map.insert(KeyCode(69), KeyInfo::new("NumLock", "NumLk", 1, 21, 1.0));
-    map.insert(KeyCode(96), KeyInfo::new("NumpadEnter", "Ent", 4, 18, 1.0));
-    map.insert(KeyCode(83), KeyInfo::new("NumpadDelete", "Del", 6, 17, 1.0));
+    map.insert(
+        KeyCode(96),
+        KeyInfo::new("NumpadEnter", "KpEnt", 4, 18, 1.0),
+    );
+    map.insert(KeyCode(83), KeyInfo::new("NumpadDot", "Kp.", 6, 17, 1.0));
 
     // ASUS / ROG laptop keys
     map.insert(KeyCode(248), KeyInfo::new("MicMute", "Mic", 0, 36, 1.0));
@@ -514,7 +519,7 @@ pub static KEYMAP: LazyLock<HashMap<KeyCode, KeyInfo>> = LazyLock::new(|| {
     map.insert(KeyCode(236), KeyInfo::new("Battery", "Batt", 0, 43, 1.0));
     map.insert(KeyCode(205), KeyInfo::new("Suspend", "Susp", 0, 44, 1.0));
     map.insert(KeyCode(171), KeyInfo::new("Config", "Conf", 0, 45, 1.0));
-    map.insert(KeyCode(414), KeyInfo::new("Screenshot", "Snip", 0, 46, 1.0));
+    map.insert(KeyCode(634), KeyInfo::new("Screenshot", "Snip", 0, 46, 1.0));
     map.insert(KeyCode(140), KeyInfo::new("Calculator", "Calc", 0, 47, 1.0));
     map.insert(
         KeyCode(144),
@@ -523,8 +528,214 @@ pub static KEYMAP: LazyLock<HashMap<KeyCode, KeyInfo>> = LazyLock::new(|| {
     map.insert(KeyCode(155), KeyInfo::new("Mail", "Mail", 0, 49, 1.0));
     map.insert(KeyCode(150), KeyInfo::new("Browser", "Web", 0, 50, 1.0));
 
+    for &(code, name, label) in MORE_KEYS {
+        map.insert(KeyCode(code), KeyInfo::new(name, label, 0, 0, 1.0));
+    }
+    for (code, (name, label)) in (FIRST_MACRO_KEY..).zip(MACRO_KEYS) {
+        map.insert(KeyCode(code), KeyInfo::new(name, label, 0, 0, 1.0));
+    }
+
     map
 });
+
+/// The rest of the keys real keyboards send, by section: `(code, name,
+/// label)`. Codes and names follow `linux/input-event-codes.h`.
+const MORE_KEYS: &[(u16, &str, &str)] = &[
+    // Numpad (NumLock, Enter and the decimal point are in the map above)
+    (55, "Numpad*", "Kp*"),
+    (71, "Numpad7", "Kp7"),
+    (72, "Numpad8", "Kp8"),
+    (73, "Numpad9", "Kp9"),
+    (74, "Numpad-", "Kp-"),
+    (75, "Numpad4", "Kp4"),
+    (76, "Numpad5", "Kp5"),
+    (77, "Numpad6", "Kp6"),
+    (78, "Numpad+", "Kp+"),
+    (79, "Numpad1", "Kp1"),
+    (80, "Numpad2", "Kp2"),
+    (81, "Numpad3", "Kp3"),
+    (82, "Numpad0", "Kp0"),
+    (98, "Numpad/", "Kp/"),
+    (117, "Numpad=", "Kp="),        // Apple keyboards
+    (118, "Numpad+/-", "Kp\u{b1}"), // calculator pads
+    (121, "NumpadComma", "Kp,"),    // ABNT2, PC-98 (thousands separator)
+    (95, "NumpadJpComma", "Kp,"),   // Japanese pads
+    (179, "Numpad(", "Kp("),        // programmer pads
+    (180, "Numpad)", "Kp)"),
+    // Japanese (JIS), Korean and Brazilian (ABNT2) keys
+    (85, "ZenkakuHankaku", "Zen"),
+    (89, "Ro", "Ro"), // JIS: \\ and _, ABNT2: / and ?
+    (90, "Katakana", "Kata"),
+    (91, "Hiragana", "Hira"),
+    (122, "Hangul", "Han"), // Apple JIS: Kana
+    (123, "Hanja", "Hnj"),  // Apple JIS: Eisu
+    (124, "Yen", "\u{a5}"),
+    // F13-F24: Apple full-size keyboards, macro pads, the Copilot key (F23)
+    (183, "F13", "F13"),
+    (184, "F14", "F14"),
+    (185, "F15", "F15"),
+    (186, "F16", "F16"),
+    (187, "F17", "F17"),
+    (188, "F18", "F18"),
+    (189, "F19", "F19"),
+    (190, "F20", "F20"),
+    (191, "F21", "F21"),
+    (192, "F22", "F22"),
+    (193, "F23", "F23"),
+    (194, "F24", "F24"),
+    // Editing keys of Sun and terminal-style keyboards
+    (101, "LineFeed", "LF"),
+    (128, "StopKey", "Stop"),
+    (129, "Again", "Again"),
+    (130, "Props", "Props"),
+    (131, "Undo", "Undo"),
+    (132, "Front", "Front"),
+    (133, "Copy", "Copy"),
+    (134, "Open", "Open"),
+    (135, "Paste", "Paste"),
+    (136, "Find", "Find"),
+    (137, "Cut", "Cut"),
+    (138, "HelpKey", "Help"),
+    (139, "MenuKey", "Menu"),
+    (182, "Redo", "Redo"),
+    (355, "Clear", "Clear"),
+    // Media, browser and application keys
+    (112, "Macro", "Macro"),
+    (120, "Scale", "Scale"), // Mission Control, Chromebook overview
+    (141, "Setup", "Setup"),
+    (143, "WakeUp", "Wake"),
+    (147, "Transfer", "Xfer"),
+    (151, "MSDOS", "DOS"),
+    (153, "RotateDisplay", "Rot"),
+    (154, "CycleWindows", "CycW"),
+    (156, "Bookmarks", "Bkmk"),
+    (157, "Computer", "Comp"),
+    (158, "Back", "Back"),
+    (159, "Forward", "Fwd"),
+    (161, "Eject", "Eject"),
+    (162, "EjectClose", "Eject"),
+    (167, "Record", "Rec"),
+    (168, "Rewind", "Rew"),
+    (169, "Phone", "Phone"),
+    (172, "HomePage", "HomeP"),
+    (173, "Refresh", "Refr"),
+    (174, "Exit", "Exit"),
+    (176, "Edit", "Edit"),
+    (177, "ScrollUp", "ScrU"),
+    (178, "ScrollDown", "ScrD"),
+    (181, "New", "New"),
+    (200, "PlayCD", "Play"),
+    (201, "PauseCD", "PauCD"),
+    (204, "AllApplications", "Apps"), // Launchpad, Chromebook launcher
+    (206, "Close", "Close"),
+    (207, "Play", "Play"),
+    (208, "FastForward", "FFwd"),
+    (209, "BassBoost", "Bass"),
+    (210, "Print", "Print"),
+    (213, "Sound", "Sound"),
+    (215, "Email", "Email"),
+    (216, "Chat", "Chat"),
+    (217, "Search", "Srch"),
+    (218, "Connect", "Conn"),
+    (219, "Finance", "Fin"),
+    (221, "Shop", "Shop"),
+    (223, "Cancel", "Cncl"),
+    (226, "Media", "Media"),
+    (231, "Send", "Send"),
+    (232, "Reply", "Reply"),
+    (233, "ForwardMail", "FwdM"),
+    (234, "Save", "Save"),
+    (235, "Documents", "Docs"),
+    // Laptop and convertible keys
+    (239, "UWBToggle", "UWB"),
+    (240, "UnidentifiedKey", "?"), // KEY_UNKNOWN: the driver knows no code
+    (241, "NextVideoMode", "Vid+"),
+    (242, "PrevVideoMode", "Vid-"),
+    (243, "BrightnessCycle", "Bri"),
+    (244, "BrightnessAuto", "BriA"),
+    (245, "DisplayOff", "DOff"),
+    (246, "WWANToggle", "WWAN"),
+    (372, "FullScreen", "Full"),
+    (374, "KeyboardSelect", "Kbd"),
+    (397, "Calendar", "Cal"),
+    (418, "ZoomIn", "Zm+"),
+    (419, "ZoomOut", "Zm-"),
+    (420, "ZoomReset", "Zm0"),
+    (431, "DisplayToggle", "DTog"),
+    (433, "LogOff", "LogO"),
+    (438, "ContextMenu", "Menu"),
+    (444, "NotificationCenter", "Ntfy"),
+    (445, "PickUpPhone", "PkUp"),
+    (446, "HangUpPhone", "HgUp"),
+    (478, "Fn+1", "Fn1"),
+    (479, "Fn+2", "Fn2"),
+    (481, "Fn+E", "FnE"),
+    (482, "Fn+F", "FnF"),
+    (483, "Fn+S", "FnS"),
+    (484, "Fn+B", "FnB"),
+    (485, "Fn+RightShift", "FnRSh"),
+    (531, "TouchpadOn", "TPOn"),
+    (532, "TouchpadOff", "TPOff"),
+    (560, "AmbientLightToggle", "ALS"),
+    (561, "RotateLock", "RotL"),
+    (562, "RefreshRateToggle", "Hz"),
+    (577, "TaskManager", "Task"),
+    (579, "ControlPanel", "CtlP"),
+    (580, "AppSelect", "AppS"),
+    (581, "ScreenSaver", "SSav"),
+    (582, "VoiceCommand", "Voice"),
+    (583, "Assistant", "Asst"),         // Copilot / Google Assistant key
+    (584, "NextKeyboardLayout", "KbL"), // Apple Globe key
+    (585, "EmojiPicker", "Emoji"),
+    (586, "Dictate", "Dict"),
+    (587, "CameraEnable", "CamOn"),
+    (588, "CameraDisable", "CamOff"),
+    (589, "CameraToggle", "Cam"),
+    (590, "Accessibility", "A11y"),
+    (591, "DoNotDisturb", "DND"),
+    (592, "BrightnessMin", "BriMn"),
+    (593, "BrightnessMax", "BriMx"),
+    (632, "OnScreenKeyboard", "OSK"),
+    (633, "PrivacyScreen", "Priv"),
+];
+
+/// Names of the macro keys KEY_MACRO1-KEY_MACRO30 (codes 656-685): the G, M
+/// and P keys of gaming keyboards.
+const MACRO_KEYS: [(&str, &str); 30] = [
+    ("Macro1", "M1"),
+    ("Macro2", "M2"),
+    ("Macro3", "M3"),
+    ("Macro4", "M4"),
+    ("Macro5", "M5"),
+    ("Macro6", "M6"),
+    ("Macro7", "M7"),
+    ("Macro8", "M8"),
+    ("Macro9", "M9"),
+    ("Macro10", "M10"),
+    ("Macro11", "M11"),
+    ("Macro12", "M12"),
+    ("Macro13", "M13"),
+    ("Macro14", "M14"),
+    ("Macro15", "M15"),
+    ("Macro16", "M16"),
+    ("Macro17", "M17"),
+    ("Macro18", "M18"),
+    ("Macro19", "M19"),
+    ("Macro20", "M20"),
+    ("Macro21", "M21"),
+    ("Macro22", "M22"),
+    ("Macro23", "M23"),
+    ("Macro24", "M24"),
+    ("Macro25", "M25"),
+    ("Macro26", "M26"),
+    ("Macro27", "M27"),
+    ("Macro28", "M28"),
+    ("Macro29", "M29"),
+    ("Macro30", "M30"),
+];
+
+/// Code of the first macro key (KEY_MACRO1).
+const FIRST_MACRO_KEY: u16 = 656;
 
 /// Get key info by code, returns a default if not found
 pub fn get_key_info(code: KeyCode) -> KeyInfo {
@@ -532,6 +743,23 @@ pub fn get_key_info(code: KeyCode) -> KeyInfo {
         .get(&code)
         .cloned()
         .unwrap_or_else(|| KeyInfo::new("Unknown", "?", 0, 0, 1.0))
+}
+
+/// Name of a key, for display: what is printed on it, going by the active
+/// [`Legend`](super::legends::Legend).
+///
+/// A key without a known name is shown by its scancode, so that every key can
+/// be told apart in the results.
+pub fn key_name(code: KeyCode) -> Cow<'static, str> {
+    super::legends::Legend::active().key_name(code)
+}
+
+/// Name of the key at this position on a US keyboard.
+pub fn position_name(code: KeyCode) -> Cow<'static, str> {
+    match KEYMAP.get(&code) {
+        Some(info) => Cow::Borrowed(info.name),
+        None => Cow::Owned(format!("Key 0x{:03X}", code.0)),
+    }
 }
 
 #[cfg(test)]

@@ -523,7 +523,7 @@ fn read_raw_events(
         match reader.read(buffer) {
             Ok(bytes_read) if bytes_read >= INPUT_EVENT_SIZE => {
                 // Process all complete events in the buffer
-                for chunk in buffer[..bytes_read].chunks_exact(INPUT_EVENT_SIZE) {
+                for chunk in buffer[..bytes_read].as_chunks::<INPUT_EVENT_SIZE>().0 {
                     // SAFETY: This is safe because:
                     // 1. chunk is guaranteed to have exactly INPUT_EVENT_SIZE bytes
                     // 2. InputEvent is #[repr(C)] and matches the kernel's input_event struct layout

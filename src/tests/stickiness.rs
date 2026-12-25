@@ -1,7 +1,7 @@
 //! Stickiness detection test module
 
 use super::{InputSource, KeyboardTest, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, KeyCode, KeyEvent, KeyEventType};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -166,9 +166,9 @@ impl StickinessTest {
         if !held.is_empty() {
             results.push(TestResult::info("--- Held Keys ---", ""));
             for (key, duration) in held {
-                let key_info = keymap::get_key_info(key);
+                let key_name = key_name(key);
                 results.push(TestResult::info(
-                    format!("  {}", key_info.name),
+                    format!("  {}", key_name),
                     format!("{:.1}s", duration.as_secs_f64()),
                 ));
             }
@@ -278,9 +278,9 @@ impl KeyboardTest for StickinessTest {
                 format!("{} still down", stuck.len()),
             ));
             for (key, held) in &stuck {
-                let key_info = keymap::get_key_info(*key);
+                let key_name = key_name(*key);
                 results.push(TestResult::error(
-                    format!("  {}", key_info.name),
+                    format!("  {}", key_name),
                     format!("down {:.1}s", held.as_secs_f64()),
                 ));
             }
@@ -297,9 +297,9 @@ impl KeyboardTest for StickinessTest {
                 format!("{} key(s), then released", long_holds.len()),
             ));
             for (key, longest, count) in &long_holds {
-                let key_info = keymap::get_key_info(*key);
+                let key_name = key_name(*key);
                 results.push(TestResult::info(
-                    format!("  {}", key_info.name),
+                    format!("  {}", key_name),
                     format!("{}x, longest {:.1}s", count, longest.as_secs_f64()),
                 ));
             }

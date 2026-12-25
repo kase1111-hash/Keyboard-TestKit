@@ -8,7 +8,7 @@
 
 use super::{KeyboardTest, ResultStatus, TestResult};
 use crate::keyboard::remap::{FnKeyMode, KeyRemapper, RemapResult, RemapStats};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, keymap, KeyCode, KeyEvent, KeyEventType};
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
@@ -153,7 +153,7 @@ impl OemKeyTest {
     fn record_event(&mut self, key: KeyCode, event_type: KeyEventType, result: &RemapResult) {
         let scancode = key.as_u16();
         let is_oem = keymap::is_oem_key(key);
-        let key_info = keymap::get_key_info(key);
+        let unknown = !keymap::KEYMAP.contains_key(&key);
 
         // Track OEM keys
         if is_oem && event_type == KeyEventType::Press {
@@ -161,7 +161,7 @@ impl OemKeyTest {
         }
 
         // Track unknown keys
-        if key_info.name == "Unknown" && event_type == KeyEventType::Press {
+        if unknown && event_type == KeyEventType::Press {
             *self.detected_unknown.entry(scancode).or_insert(0) += 1;
         }
 
@@ -190,10 +190,10 @@ impl OemKeyTest {
         };
 
         // Create and store OEM event if relevant
-        if is_oem || was_remapped || key_info.name == "Unknown" {
+        if is_oem || was_remapped || unknown {
             let oem_event = OemKeyEvent {
                 key,
-                name: key_info.name.to_string(),
+                name: key_name(key).into_owned(),
                 event_type,
                 timestamp: Instant::now(),
                 is_oem,
@@ -301,11 +301,11 @@ impl KeyboardTest for OemKeyTest {
 
         // Last FN combo
         if let Some((from, to)) = &self.last_fn_combo {
-            let from_info = keymap::get_key_info(*from);
-            let to_info = keymap::get_key_info(*to);
+            let from_name = key_name(*from);
+            let to_name = key_name(*to);
             results.push(TestResult::ok(
                 "Last FN Combo",
-                format!("FN+{} -> {}", from_info.name, to_info.name),
+                format!("FN+{} -> {}", from_name, to_name),
             ));
         }
 
@@ -341,8 +341,8 @@ impl KeyboardTest for OemKeyTest {
 
             let mut desc = last.name.clone();
             if let Some(target) = last.remapped_to {
-                let target_info = keymap::get_key_info(target);
-                desc = format!("{} -> {}", desc, target_info.name);
+                let target_name = key_name(target);
+                desc = format!("{} -> {}", desc, target_name);
             }
 
             results.push(TestResult::new("Last OEM Key", desc, status));
@@ -370,8 +370,8 @@ impl KeyboardTest for OemKeyTest {
 
                 let mut desc = format!("{} ({})", evt.name, action);
                 if let Some(target) = evt.remapped_to {
-                    let target_info = keymap::get_key_info(target);
-                    desc = format!("{} -> {}", desc, target_info.name);
+                    let target_name = key_name(target);
+                    desc = format!("{} -> {}", desc, target_name);
                 }
 
                 results.push(TestResult::new(
@@ -408,11 +408,11 @@ impl KeyboardTest for OemKeyTest {
             results.push(TestResult::info("--- Active Mappings ---", ""));
 
             for (from, to) in mappings.iter().take(5) {
-                let from_info = keymap::get_key_info(KeyCode::new(*from));
-                let to_info = keymap::get_key_info(KeyCode::new(*to));
+                let from_name = key_name(KeyCode::new(*from));
+                let to_name = key_name(KeyCode::new(*to));
                 results.push(TestResult::info(
-                    format!("  {}", from_info.name),
-                    format!("-> {}", to_info.name),
+                    format!("  {}", from_name),
+                    format!("-> {}", to_name),
                 ));
             }
 

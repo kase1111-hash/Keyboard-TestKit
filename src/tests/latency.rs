@@ -8,7 +8,7 @@
 //! end-to-end input latency requires external hardware measurement.
 
 use super::{KeyboardTest, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, KeyCode, KeyEvent, KeyEventType};
 use crate::utils::MinMaxExt;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -234,17 +234,17 @@ impl KeyboardTest for EventTimingTest {
 
         // Per-key averages show which keys you reach quickly, not slow keys
         if let Some((key, timing)) = self.fastest_key() {
-            let key_info = keymap::get_key_info(key);
+            let key_name = key_name(key);
             results.push(TestResult::info(
                 "Shortest Avg Gap",
-                format!("{}: {:.2} ms", key_info.name, timing / 1000.0),
+                format!("{}: {:.2} ms", key_name, timing / 1000.0),
             ));
         }
         if let Some((key, timing)) = self.slowest_key() {
-            let key_info = keymap::get_key_info(key);
+            let key_name = key_name(key);
             results.push(TestResult::info(
                 "Longest Avg Gap",
-                format!("{}: {:.2} ms", key_info.name, timing / 1000.0),
+                format!("{}: {:.2} ms", key_name, timing / 1000.0),
             ));
         }
 

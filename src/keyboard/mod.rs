@@ -11,6 +11,10 @@
 //! - [`KeyState`] - Per-key metrics (press count, durations, polling intervals)
 //! - [`KeyCode`] - Platform-independent key identifier (Linux evdev scancodes)
 //! - [`KeyInfo`] - Key metadata including name, label, and position
+//! - [`coverage`] - Which keys a keyboard of a given size and layout has
+//! - [`device`] - Which keyboard is being tested and how it is connected
+//! - [`detect`] - The layout and language the system is configured for
+//! - [`legends`] - What is printed on the keys, by keyboard language
 //! - [`remap`] - Key remapping and OEM/FN key restoration
 //!
 //! ## Usage
@@ -35,20 +39,28 @@
 //! }
 //! ```
 
+pub mod coverage;
+pub mod detect;
+pub mod device;
 mod event;
 pub mod keymap;
 pub mod layout;
+pub mod legends;
 pub mod remap;
 mod state;
 
 #[cfg(target_os = "linux")]
 pub mod evdev_listener;
 
+pub use coverage::{key_plan, FormFactor, KeySection, SectionPlan};
+pub use detect::SystemKeyboard;
+pub use device::{main_keyboard, KeyboardId, KeyboardUse, Link};
 pub use event::{
     crossterm_to_keycode, KeyEvent, KeyEventType, KeyboardListener, AUTO_RELEASE_TIMEOUT,
 };
-pub use keymap::{get_key_info, KeyCode, KeyInfo, KEYMAP};
-pub use layout::KeyboardLayout;
+pub use keymap::{get_key_info, key_name, KeyCode, KeyInfo, KEYMAP};
+pub use layout::{KeyboardLayout, LayoutChoice};
+pub use legends::Legend;
 pub use state::{KeyState, KeyboardState};
 
 #[cfg(target_os = "linux")]

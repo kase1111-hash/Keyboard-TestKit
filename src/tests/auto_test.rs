@@ -8,10 +8,14 @@
 //!
 //! 1. **Idle** – hands off the keyboard; any event is a phantom key press,
 //!    and a key already held down when the run started shows up as stuck.
-//! 2. **Sweep** – press every key of the main block once; keys that never
-//!    register are reported as dead, keys that stay down as stuck. Only
-//!    keys the input source can report are expected, and only evdev can call
-//!    a key dead (a terminal may simply not pass it on).
+//! 2. **Sweep** – press every key once; keys that never register are
+//!    reported as dead, keys that stay down as stuck. What counts as every
+//!    key follows the keyboard (see [`crate::keyboard::coverage`]): the main
+//!    block, and each other section (function row, navigation, arrows,
+//!    numpad) the keyboard turns out to have. Sections nobody touched are
+//!    listed as not tested. Only keys the input source can report are
+//!    expected, and only evdev can call a key dead (a terminal may simply
+//!    not pass it on).
 //! 3. **Hold** – hold one key for about a second; verifies release reporting.
 //! 4. **Rollover** – hold as many letter keys as possible; measures N-key rollover.
 //!    The step waits for [`GOOD_ROLLOVER`] keys (or its timeout), so a first
@@ -31,9 +35,13 @@ use super::{
     EventTimingTest, HoldReleaseTest, OemKeyTest, PollingRateTest, ResultStatus, RolloverTest,
     ShortcutTest, StickinessTest, TestResult, VirtualKeyboardTest,
 };
-use crate::keyboard::layout::{layout_rows, KeyboardLayout};
+use crate::keyboard::coverage::{
+    key_plan, may_be_absent, reading_order, FormFactor, KeySection, SectionPlan,
+};
+use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
-    crossterm_to_keycode, keymap, KeyCode, KeyEvent, KeyEventType, KeyboardState,
+    crossterm_to_keycode, key_name, keymap, KeyCode, KeyEvent, KeyEventType, KeyboardState,
+    KeyboardUse,
 };
 use crate::tests::virtual_detect::DiagnosticResult;
 use std::collections::{HashMap, HashSet};
@@ -189,6 +197,8 @@ pub struct Finding {
     pub detail: String,
     /// What the user can do about it
     pub advice: String,
+    /// The keys it is about, if it is about particular keys
+    pub keys: Vec<KeyCode>,
 }
 
 impl Finding {
@@ -205,7 +215,14 @@ impl Finding {
             title: title.into(),
             detail: detail.into(),
             advice: advice.into(),
+            keys: Vec::new(),
         }
+    }
+
+    /// Name the keys the finding is about.
+    fn about(mut self, keys: impl IntoIterator<Item = KeyCode>) -> Self {
+        self.keys = keys.into_iter().collect();
+        self
     }
 
     /// Whether this finding counts as an issue (warning or critical).
@@ -257,7 +274,10 @@ impl StepKind {
     pub fn instruction(&self) -> &'static str {
         match self {
             Self::Idle => "Hands off the keyboard. Do not press anything.",
-            Self::Sweep => "Press every key on the main block once (any order).",
+            Self::Sweep => {
+                "Press every key once, in any order: letters, function row, arrows, numpad - \
+                 all your keyboard has."
+            }
             Self::Hold => "Hold a letter key or Space for about one second, then release it.",
             Self::Rollover => {
                 "Press and hold as many letter keys as you can at once (aim for 6+), then \
@@ -290,23 +310,16 @@ pub const RAPID_TAP_DURATION: Duration = Duration::from_secs(5);
 /// long after the latest one, so a slow but steady user is not cut off and
 /// told the keys they had not reached yet are dead.
 pub const SWEEP_GRACE: Duration = Duration::from_secs(30);
+/// How long the sweep waits for more keys once every key it knows the
+/// keyboard to have is verified: the time to move on to a section it does not
+/// know of yet (a numpad), or to notice there is nothing left to press.
+pub const SWEEP_SETTLE: Duration = Duration::from_secs(10);
+const GRAVE: KeyCode = KeyCode(41);
+const CAPS_LOCK: KeyCode = KeyCode(58);
+
 /// Rollover considered good (typical gaming/mechanical keyboards). It is also
 /// the USB boot-protocol limit, so every keyboard should reach it.
 pub const GOOD_ROLLOVER: usize = 6;
-
-/// Keys a healthy keyboard may simply not have or not send: the ISO and JIS
-/// extra keys (expected from the configured layout, not the hardware), Right
-/// Ctrl (missing on MacBooks and on laptops where the Copilot key replaced it)
-/// and the Windows key (missing on some keyboards, and switched off by the
-/// game-mode lock of many gaming keyboards).
-const KEYS_NOT_ON_EVERY_KEYBOARD: &[KeyCode] = &[
-    KeyCode(86), // ISO key left of Z
-    KeyCode(92), // Henkan
-    KeyCode(93), // Katakana/Hiragana
-    KeyCode(94), // Muhenkan
-    keymap::KEY_RCTRL,
-    keymap::KEY_LSUPER,
-];
 
 /// Taps per second between the first and last of `presses` taps spanning `span`.
 pub fn tap_rate(presses: u32, span: Duration) -> Option<f64> {
@@ -352,6 +365,8 @@ pub struct AnalysisContext<'a> {
     pub virtual_detect: &'a VirtualKeyboardTest,
     pub oem_keys: &'a OemKeyTest,
     pub keyboard_state: &'a KeyboardState,
+    /// The keyboards the input came from (evdev only)
+    pub keyboards: &'a [KeyboardUse],
     /// Times the keyboard dropped off (evdev saw its device go away)
     pub keyboard_disconnects: u32,
     /// Names of the devices that went away
@@ -375,9 +390,10 @@ pub struct AutoTest {
     /// Keys pressed during the idle step (releases of other keys are the tail
     /// of the gesture that started the test, not phantom input)
     idle_pressed: HashSet<KeyCode>,
-    /// Keys the caller asked the sweep to check
-    requested_keys: Vec<KeyCode>,
-    /// The requested keys the input source can report: what the sweep waits for
+    /// The keys the keyboard may have, by section
+    plan: Vec<SectionPlan>,
+    /// Keys of the sections the keyboard is known to have that the input
+    /// source can report: what the sweep waits for
     expected_keys: Vec<KeyCode>,
     /// Keys pressed during the sweep
     seen_keys: HashSet<KeyCode>,
@@ -421,7 +437,7 @@ impl AutoTest {
             outcomes: Vec::new(),
             phantom_events: Vec::new(),
             idle_pressed: HashSet::new(),
-            requested_keys: expected_keys_for_layout(KeyboardLayout::Ansi),
+            plan: key_plan(KeyboardLayout::Ansi, false, FormFactor::Auto),
             expected_keys: Vec::new(),
             seen_keys: HashSet::new(),
             releases_seen: false,
@@ -452,35 +468,114 @@ impl AutoTest {
         self.input_source
     }
 
-    /// Set the keys the sweep step should check. Keys the input source cannot
-    /// report are left out of the sweep (see [`AutoTest::unreportable_keys`]).
-    pub fn set_expected_keys(&mut self, keys: Vec<KeyCode>) {
-        self.requested_keys = keys;
+    /// Set the keys the sweep step should check, by section (see
+    /// [`key_plan`]). Keys the input source cannot report are left out of the
+    /// sweep (see [`AutoTest::unreportable_keys`]).
+    pub fn set_key_plan(&mut self, plan: Vec<SectionPlan>) {
+        self.plan = plan;
         self.filter_expected_keys();
     }
 
+    /// Set a plain list of keys to check, all on a keyboard known to have
+    /// them but for those not every keyboard has.
+    pub fn set_expected_keys(&mut self, keys: Vec<KeyCode>) {
+        let may_lack = keys.iter().copied().filter(|k| may_be_absent(*k)).collect();
+        self.set_key_plan(vec![SectionPlan {
+            section: KeySection::Main,
+            keys,
+            may_lack,
+            expected: true,
+        }]);
+    }
+
     fn filter_expected_keys(&mut self) {
-        let source = self.input_source;
         self.expected_keys = self
-            .requested_keys
+            .plan
             .iter()
-            .copied()
-            .filter(|k| source.can_report(*k))
+            .filter(|s| s.expected || self.section_started(s))
+            .flat_map(|s| self.reportable(s))
             .collect();
     }
 
-    /// Keys the sweep step expects: the requested keys the input source can report.
+    /// The keys of `section` the input source can report.
+    fn reportable(&self, section: &SectionPlan) -> Vec<KeyCode> {
+        section
+            .keys
+            .iter()
+            .copied()
+            .filter(|k| self.input_source.can_report(*k))
+            .collect()
+    }
+
+    /// Whether a key of `section` registered in the sweep.
+    fn section_started(&self, section: &SectionPlan) -> bool {
+        section.keys.iter().any(|k| self.seen_keys.contains(k))
+    }
+
+    /// Keys the sweep step expects: the keys the input source can report of
+    /// every section the keyboard is known to have so far.
     pub fn expected_keys(&self) -> &[KeyCode] {
         &self.expected_keys
     }
 
-    /// Requested keys the sweep cannot check because the input source never
-    /// reports them (e.g. modifiers through a plain terminal).
+    /// Every key the sweep would check, whether or not the keyboard has shown
+    /// to have its section.
+    pub fn plan_keys(&self) -> Vec<KeyCode> {
+        self.plan.iter().flat_map(|s| self.reportable(s)).collect()
+    }
+
+    /// The sections of the key plan, in order.
+    pub fn key_sections(&self) -> Vec<KeySection> {
+        self.plan.iter().map(|s| s.section).collect()
+    }
+
+    /// Keys the sweep cannot check because the input source never reports
+    /// them (e.g. modifiers through a plain terminal).
     pub fn unreportable_keys(&self) -> Vec<KeyCode> {
-        self.requested_keys
+        self.plan
             .iter()
-            .filter(|k| !self.expected_keys.contains(k))
-            .copied()
+            .flat_map(|s| s.keys.iter().copied())
+            .filter(|k| !self.input_source.can_report(*k))
+            .collect()
+    }
+
+    /// How much of each section the sweep has verified.
+    pub fn coverage(&self) -> Vec<SectionCoverage> {
+        // Without a function row, Esc usually sits where the grave key is
+        let no_function_row = self.plan.iter().any(|s| {
+            s.section == KeySection::FunctionRow && !s.expected && !self.section_started(s)
+        });
+        self.plan
+            .iter()
+            .map(|plan| {
+                let checkable = self.reportable(plan);
+                let missing: Vec<KeyCode> = checkable
+                    .iter()
+                    .copied()
+                    .filter(|k| !self.seen_keys.contains(k))
+                    .collect();
+                let (may_lack, required) = missing
+                    .iter()
+                    .partition(|k| plan.may_lack.contains(k) || (no_function_row && **k == GRAVE));
+                SectionCoverage {
+                    section: plan.section,
+                    expected: plan.expected,
+                    checkable: checkable.len(),
+                    verified: checkable.len() - missing.len(),
+                    required,
+                    may_lack,
+                }
+            })
+            .collect()
+    }
+
+    /// Keys the finished (or stopped) sweep says do not work: those a
+    /// "Dead keys" or "Not registered" issue names.
+    pub fn failed_keys(findings: &[Finding]) -> HashSet<KeyCode> {
+        findings
+            .iter()
+            .filter(|f| f.is_issue() && matches!(f.category, "Dead keys" | "Not registered"))
+            .flat_map(|f| f.keys.iter().copied())
             .collect()
     }
 
@@ -660,6 +755,8 @@ impl AutoTest {
         self.phantom_events.clear();
         self.idle_pressed.clear();
         self.seen_keys.clear();
+        // Which sections the keyboard has is worked out anew
+        self.filter_expected_keys();
         self.releases_seen = false;
         self.sweep_progress_at = None;
         self.press_times.clear();
@@ -689,7 +786,7 @@ impl AutoTest {
 
         let passed = match step {
             StepKind::Idle => elapsed >= IDLE_DURATION,
-            StepKind::Sweep => self.sweep_missing().is_empty(),
+            StepKind::Sweep => self.sweep_done(now),
             StepKind::Hold => self.longest_hold.is_some(),
             StepKind::Rollover => {
                 // Done once the user has let go after reaching a good peak.
@@ -716,6 +813,37 @@ impl AutoTest {
             return false;
         }
         self.state == AutoTestState::Complete
+    }
+
+    /// Whether the sweep has nothing left to wait for (see
+    /// [`AutoTest::sweep_settles_at`]).
+    fn sweep_done(&self, now: Instant) -> bool {
+        self.coverage().iter().all(|c| c.verified == c.checkable)
+            || self.sweep_settles_at().is_some_and(|at| now >= at)
+    }
+
+    /// When the sweep ends by itself unless another key is verified first;
+    /// `None` while keys are missing that the keyboard is known to have (the
+    /// step then runs until its timeout).
+    ///
+    /// A section nobody touched, or only brushed, may not exist: those get
+    /// [`SWEEP_GRACE`] if there is reason to expect them (a numpad's user has
+    /// not touched the main block), else just [`SWEEP_SETTLE`].
+    fn sweep_settles_at(&self) -> Option<Instant> {
+        let latest = self.sweep_progress_at?;
+        let mut wait = SWEEP_SETTLE;
+        for section in self.coverage() {
+            if section.required.is_empty() {
+                continue;
+            }
+            if section.verified > 0 && (section.expected || section.swept()) {
+                return None;
+            }
+            if section.verified > 0 || section.expected {
+                wait = SWEEP_GRACE;
+            }
+        }
+        Some(latest + wait)
     }
 
     /// When the current step times out. The sweep is extended while keys
@@ -786,9 +914,11 @@ impl AutoTest {
             StepKind::Sweep => {
                 if event.event_type == KeyEventType::Press
                     && self.seen_keys.insert(event.key)
-                    && self.expected_keys.contains(&event.key)
+                    && self.plan.iter().any(|s| s.keys.contains(&event.key))
                 {
                     self.sweep_progress_at = Some(event.timestamp);
+                    // The key may show that the keyboard has its section
+                    self.filter_expected_keys();
                 }
             }
             StepKind::Hold => match event.event_type {
@@ -815,7 +945,13 @@ impl AutoTest {
                         self.rollover_pressed.remove(&event.key);
                     }
                 }
-                let count = self.rollover_pressed.len();
+                // As the NKRO view counts: a keyboard's rollover limit does
+                // not include the modifiers
+                let count = self
+                    .rollover_pressed
+                    .iter()
+                    .filter(|k| !keymap::is_modifier(**k))
+                    .count();
                 if count > self.rollover_max {
                     self.rollover_max = count;
                     self.rollover_peak_at = Some(event.timestamp);
@@ -919,10 +1055,7 @@ impl AutoTest {
                             "{} event(s) before the idle check was stopped (not judged)",
                             earlier.len()
                         ),
-                        format!(
-                            "Keys: {}",
-                            key_list(earlier.into_iter().collect::<HashSet<_>>().into_iter(), 8)
-                        ),
+                        format!("Keys: {}", key_list(earlier.into_iter())),
                         "Run the auto test again with hands off the keyboard for the idle check.",
                     ));
                 }
@@ -930,53 +1063,39 @@ impl AutoTest {
             _ => {}
         }
 
-        // --- Sweep step: dead keys ----------------------------------------
-        match self.outcome_of(StepKind::Sweep) {
-            Some(StepOutcome::TimedOut) => {
-                // A key held down through the sweep (jammed, or down since
-                // before the run) cannot send a new press, but it did
-                // register: it is a stuck key or a long hold, not dead.
-                let held_down: HashSet<KeyCode> = ctx
-                    .stickiness
-                    .flagged_keys()
-                    .into_iter()
-                    .map(|(k, _, _)| k)
-                    .collect();
-                let missing: Vec<KeyCode> = self
-                    .sweep_missing()
-                    .into_iter()
-                    .filter(|k| !held_down.contains(k))
-                    .collect();
-                findings.extend(missing_key_findings(self.input_source, &missing));
-            }
-            Some(StepOutcome::Skipped | StepOutcome::Aborted) => {
-                let missing = self.sweep_missing();
-                if !missing.is_empty() {
-                    findings.push(Finding::new(
-                        Severity::Info,
-                        "Not tested",
-                        format!("{} key(s) were not pressed in the sweep", missing.len()),
-                        format!("Keys: {}", key_list(missing.iter().copied(), 12)),
-                        "Run the auto test again without skipping to verify every key.",
-                    ));
-                }
-            }
-            _ => {}
-        }
-        if self.outcome_of(StepKind::Sweep).is_some() {
+        // --- Sweep step: dead and untested keys ----------------------------
+        if let Some(outcome) = self.outcome_of(StepKind::Sweep) {
+            // A key held down through the sweep (jammed, or down since
+            // before the run) cannot send a new press, but it did register:
+            // it is a stuck key or a long hold, not dead.
+            let held_down: HashSet<KeyCode> = ctx
+                .stickiness
+                .flagged_keys()
+                .into_iter()
+                .map(|(k, _, _)| k)
+                .collect();
+            findings.extend(sweep_findings(
+                self.input_source,
+                outcome,
+                &self.coverage(),
+                &held_down,
+            ));
             let unreportable = self.unreportable_keys();
             if !unreportable.is_empty() {
-                findings.push(Finding::new(
-                    Severity::Info,
-                    "Not checked",
-                    format!(
-                        "{} key(s) cannot be checked via {}",
-                        unreportable.len(),
-                        self.input_source.name()
-                    ),
-                    format!("Keys: {}", key_list(unreportable.iter().copied(), 12)),
-                    unreportable_advice(self.input_source),
-                ));
+                findings.push(
+                    Finding::new(
+                        Severity::Info,
+                        "Not checked",
+                        format!(
+                            "{} key(s) cannot be checked via {}",
+                            unreportable.len(),
+                            self.input_source.name()
+                        ),
+                        format!("Keys: {}", key_list(unreportable.iter().copied())),
+                        unreportable_advice(self.input_source),
+                    )
+                    .about(unreportable),
+                );
             }
         }
         // --- Stuck keys (continuous) --------------------------------------
@@ -998,13 +1117,7 @@ impl AutoTest {
                 let detail = stuck
                     .iter()
                     .take(6)
-                    .map(|(k, held)| {
-                        format!(
-                            "{} ({:.1}s)",
-                            keymap::get_key_info(*k).name,
-                            held.as_secs_f64()
-                        )
-                    })
+                    .map(|(k, held)| format!("{} ({:.1}s)", key_name(*k), held.as_secs_f64()))
                     .collect::<Vec<_>>()
                     .join(", ");
                 findings.push(Finding::new(
@@ -1036,7 +1149,7 @@ impl AutoTest {
                     .map(|(k, longest, n)| {
                         format!(
                             "{} ({}x, longest {:.1}s)",
-                            keymap::get_key_info(*k).name,
+                            key_name(*k),
                             n,
                             longest.as_secs_f64()
                         )
@@ -1092,11 +1205,7 @@ impl AutoTest {
                         Severity::Info,
                         "Hold/release",
                         "Key hold and release reported correctly",
-                        format!(
-                            "{} held for {:.2}s",
-                            keymap::get_key_info(key).name,
-                            held.as_secs_f64()
-                        ),
+                        format!("{} held for {:.2}s", key_name(key), held.as_secs_f64()),
                         "",
                     ));
                 }
@@ -1281,11 +1390,11 @@ impl AutoTest {
         // --- Nothing wrong? -----------------------------------------------
         if !findings.iter().any(Finding::is_issue) {
             let scope = if self.state == AutoTestState::Complete {
-                "Auto test complete: no issues detected"
+                self.clean_run_summary()
             } else if self.presses_during_run > 0 || ctx.keyboard_state.total_events() > 0 {
-                "No issues detected so far"
+                "No issues detected so far".to_string()
             } else {
-                "No input yet"
+                "No input yet".to_string()
             };
             findings.insert(
                 0,
@@ -1305,6 +1414,79 @@ impl AutoTest {
 
         findings.sort_by_key(|f| std::cmp::Reverse(f.severity));
         findings
+    }
+
+    /// The sweep's progress: a row per section, and when it ends.
+    fn sweep_rows(&self, now: Instant) -> Vec<TestResult> {
+        let mut rows = Vec::new();
+        for section in self.coverage() {
+            if section.checkable == 0 {
+                continue;
+            }
+            let label = section.section.name();
+            let count = format!("{} / {}", section.verified, section.checkable);
+            if section.verified == 0 && !section.expected {
+                rows.push(TestResult::info(
+                    label,
+                    "press any of its keys if you have it",
+                ));
+                continue;
+            }
+            // Listed once there are few enough left to look for
+            const LISTED: usize = 12;
+            let missing = section.required.len() + section.may_lack.len();
+            let value = if missing == 0 {
+                count
+            } else if missing > LISTED {
+                format!("{count}  ({missing} to go)")
+            } else if section.required.is_empty() {
+                format!(
+                    "{count}  if you have them: {}",
+                    key_list(section.may_lack.iter().copied())
+                )
+            } else {
+                let keys = section.required.iter().chain(&section.may_lack);
+                format!("{count}  missing: {}", key_list(keys.copied()))
+            };
+            rows.push(TestResult::new(
+                label,
+                value,
+                if section.required.is_empty() {
+                    ResultStatus::Ok
+                } else {
+                    ResultStatus::Info
+                },
+            ));
+        }
+        rows.push(TestResult::info(
+            "Ends",
+            match self.sweep_settles_at() {
+                Some(at) => format!(
+                    "in {}s, unless you press another key not checked yet",
+                    at.saturating_duration_since(now).as_secs()
+                ),
+                None => "when every key is checked, or press Ctrl+N if some do nothing".to_string(),
+            },
+        ));
+        let unreportable = self.unreportable_keys().len();
+        if unreportable > 0 {
+            rows.push(TestResult::info(
+                "Not checkable",
+                format!("{unreportable} keys via {}", self.input_source.name()),
+            ));
+        }
+        rows
+    }
+
+    /// The verdict on a complete run without issues: what it covers.
+    pub fn clean_run_summary(&self) -> String {
+        let verified: usize = self.coverage().iter().map(|c| c.verified).sum();
+        if verified == 0 {
+            // Every key skipped: the run says nothing about the keys
+            return "Auto test complete: no issues detected, but no key was checked in the sweep"
+                .to_string();
+        }
+        format!("Auto test complete: no issues detected in the {verified} keys checked")
     }
 
     /// Render the auto-test view: status, current instruction and findings.
@@ -1360,38 +1542,12 @@ impl AutoTest {
                         "Phantom events",
                         format!("{}", self.phantom_events.len()),
                     )),
-                    StepKind::Sweep => {
-                        rows.push(TestResult::info(
-                            "Keys verified",
-                            format!("{} / {}", self.sweep_seen_count(), self.expected_keys.len()),
-                        ));
-                        let missing = self.sweep_missing();
-                        if !missing.is_empty() {
-                            rows.push(TestResult::info(
-                                "Still missing",
-                                key_list(missing.iter().copied(), 14),
-                            ));
-                            rows.push(TestResult::info(
-                                "No such key?",
-                                "Press Ctrl+N if your keyboard lacks a listed key",
-                            ));
-                        }
-                        let unreportable = self.unreportable_keys();
-                        if !unreportable.is_empty() {
-                            rows.push(TestResult::info(
-                                "Not checkable",
-                                format!(
-                                    "{} (this input source cannot report them)",
-                                    key_list(unreportable.iter().copied(), 8)
-                                ),
-                            ));
-                        }
-                    }
+                    StepKind::Sweep => rows.extend(self.sweep_rows(Instant::now())),
                     StepKind::Hold => rows.push(TestResult::info(
                         "Longest hold",
                         match self.longest_hold {
                             Some((k, d)) => {
-                                format!("{} {:.2}s", keymap::get_key_info(k).name, d.as_secs_f64())
+                                format!("{} {:.2}s", key_name(k), d.as_secs_f64())
                             }
                             None => format!("none yet (need {} ms)", MIN_HOLD.as_millis()),
                         },
@@ -1476,101 +1632,344 @@ impl AutoTest {
     }
 }
 
-/// Keys the sweep expects for a layout: the main block plus the arrow keys.
-pub fn expected_keys_for_layout(layout: KeyboardLayout) -> Vec<KeyCode> {
-    let mut keys: Vec<KeyCode> = layout_rows(layout)
-        .iter()
-        .flat_map(|row| row.iter().map(|k| KeyCode(k.code)))
-        .collect();
-    keys.extend([KeyCode(103), KeyCode(105), KeyCode(108), KeyCode(106)]);
-    let mut seen = HashSet::new();
-    keys.retain(|k| seen.insert(*k));
-    keys
+/// How much of a section the sweep has verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SectionCoverage {
+    pub section: KeySection,
+    /// The keyboard is known to have the section, even without a key of it
+    /// having registered
+    pub expected: bool,
+    /// Keys of it the input source can report
+    pub checkable: usize,
+    /// Keys of it that registered
+    pub verified: usize,
+    /// Missing keys that every keyboard with the section has
+    pub required: Vec<KeyCode>,
+    /// Missing keys that a healthy keyboard may lack
+    pub may_lack: Vec<KeyCode>,
 }
 
-/// Findings for keys that never registered in a sweep that timed out.
+impl SectionCoverage {
+    /// Whether enough of the section registered to take the user as having
+    /// gone through it, so that what is missing says something.
+    fn swept(&self) -> bool {
+        self.verified > 0 && self.verified * 3 >= self.checkable
+    }
+
+    /// "61 of 62" for the coverage line.
+    fn count(&self) -> String {
+        format!(
+            "{} {} of {}",
+            self.section.name().to_lowercase(),
+            self.verified,
+            self.checkable
+        )
+    }
+}
+
+/// Keys the sweep expects for a layout: every key of every section.
+pub fn expected_keys_for_layout(layout: KeyboardLayout) -> Vec<KeyCode> {
+    key_plan(layout, true, FormFactor::Full)
+        .into_iter()
+        .flat_map(|s| s.keys)
+        .collect()
+}
+
+/// Whether a healthy keyboard may well not have `key`, whatever its layout:
+/// its absence from a sweep is mentioned, but is no issue. Caps Lock and the
+/// left Windows key are on nearly every keyboard, so a missing one of those
+/// is an issue (worded as a condition).
+fn absence_is_normal(key: KeyCode) -> bool {
+    !matches!(key, CAPS_LOCK | keymap::KEY_LSUPER)
+}
+
+/// Findings on the sweep: keys that never registered, and what was checked.
 ///
 /// Only evdev sees every key the keyboard sends, so only there is a missing
 /// key evidence of a dead switch. Even then some keys are not on every
-/// keyboard. Through a terminal a key may also just not be passed on.
-fn missing_key_findings(source: InputSource, missing: &[KeyCode]) -> Vec<Finding> {
+/// keyboard, and a step that was cut short says little about the keys it had
+/// not come to. A section is judged once a third of it registered
+/// ([`SectionCoverage::swept`]); the rest is listed as not tested, so that no
+/// key passes unmentioned.
+///
+/// `held_down` are keys that were down throughout: they did register.
+fn sweep_findings(
+    source: InputSource,
+    outcome: StepOutcome,
+    coverage: &[SectionCoverage],
+    held_down: &HashSet<KeyCode>,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let keys = |list: &[KeyCode]| format!("Keys: {}", key_list(list.iter().copied(), 12));
-    if source == InputSource::Evdev {
-        let (optional, required): (Vec<KeyCode>, Vec<KeyCode>) = missing
-            .iter()
-            .partition(|k| KEYS_NOT_ON_EVERY_KEYBOARD.contains(k));
-        if !required.is_empty() {
-            findings.push(Finding::new(
-                Severity::Critical,
-                "Dead keys",
-                format!("{} key(s) never registered", required.len()),
-                keys(&required),
-                "If you did press them, the switch or its matrix trace is faulty. \
-                 Clean or replace the switch; on laptops check the ribbon cable.",
-            ));
-        }
-        if !optional.is_empty() {
-            findings.push(Finding::new(
+    let cut_short = matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted);
+    let alive = |keys: &[KeyCode]| -> Vec<KeyCode> {
+        keys.iter()
+            .copied()
+            .filter(|k| !held_down.contains(k))
+            .collect()
+    };
+    let verified: usize = coverage.iter().map(|c| c.verified).sum();
+    if verified == 0 && coverage.iter().any(|c| c.checkable > 0) {
+        findings.push(if cut_short {
+            Finding::new(
+                Severity::Info,
+                "Not tested",
+                "The sweep was stopped before any key was pressed",
+                "No key of the keyboard was checked.",
+                "Run the auto test again and press every key once.",
+            )
+        } else {
+            Finding::new(
                 Severity::Warning,
                 "Not registered",
-                format!(
-                    "{} key(s) that not every keyboard has never registered",
-                    optional.len()
-                ),
-                keys(&optional),
-                "Many laptops have no Right Ctrl, gaming keyboards switch the Windows key \
-                 off in game mode, and ISO/JIS-only keys depend on the physical layout. \
-                 If your keyboard has them and you pressed them, the switch is faulty.",
-            ));
-        }
+                "No key registered in the sweep",
+                "Not one key press arrived while the sweep waited.",
+                "If you did press keys, they did not reach this program: check that the \
+                 keyboard is connected and switched on, and that it is the one being read \
+                 (see Input on the Dashboard).",
+            )
+        });
         return findings;
     }
 
+    let mut dead = Vec::new();
+    let mut unusual = Vec::new();
+    let mut not_reached = Vec::new();
+    for section in coverage {
+        let required = alive(&section.required);
+        let may_lack = alive(&section.may_lack);
+        if section.swept() {
+            // Stopped with a few keys to go, the user has most likely gone
+            // through the section and found that those do nothing. With many
+            // to go they had just not come to them.
+            let few = required.len() <= (section.checkable / 10).max(2);
+            if cut_short && !few {
+                not_reached.extend(required);
+            } else {
+                dead.extend(required);
+            }
+            unusual.extend(may_lack);
+        } else if section.expected && !required.is_empty() {
+            let title = format!(
+                "{}: {} of {} keys registered",
+                section.section.name(),
+                match section.verified {
+                    0 => "none".to_string(),
+                    n => format!("only {n}"),
+                },
+                section.checkable
+            );
+            // On a keyboard of unknown size a main block nobody touched means
+            // a numpad or a macro pad
+            let size_unknown = coverage.iter().any(|c| !c.expected);
+            let severity = if cut_short || (section.verified == 0 && size_unknown) {
+                Severity::Info
+            } else {
+                Severity::Warning
+            };
+            findings.push(
+                Finding::new(
+                    severity,
+                    if cut_short {
+                        "Not tested"
+                    } else {
+                        "Not registered"
+                    },
+                    title,
+                    format!("Keys: {}", key_list(required.iter().copied())),
+                    if cut_short {
+                        "The sweep was stopped before they were checked. Run the auto test \
+                         again and press every key once."
+                    } else {
+                        "If you did press them, a whole part of the keyboard does not work: \
+                         look for spill damage or a loose ribbon cable. If your keyboard does \
+                         not have them, choose its size under Settings."
+                    },
+                )
+                .about(required),
+            );
+        }
+    }
+
+    if source == InputSource::Evdev {
+        if !dead.is_empty() {
+            findings.push(dead_key_finding(outcome, dead));
+        }
+        let (common, rare): (Vec<KeyCode>, Vec<KeyCode>) =
+            unusual.into_iter().partition(|k| !absence_is_normal(*k));
+        if !common.is_empty() {
+            findings.push(
+                Finding::new(
+                    if cut_short {
+                        Severity::Info
+                    } else {
+                        Severity::Warning
+                    },
+                    "Not registered",
+                    format!(
+                        "{} key(s) that most keyboards have never registered",
+                        common.len()
+                    ),
+                    format!("Keys: {}", key_list(common.iter().copied())),
+                    "Gaming keyboards switch the Windows key off in game mode, and some \
+                     keyboards have no Caps Lock. If your keyboard has them and you pressed \
+                     them, the switch is faulty.",
+                )
+                .about(common),
+            );
+        }
+        if !rare.is_empty() {
+            findings.push(
+                Finding::new(
+                    Severity::Info,
+                    "Not registered",
+                    format!(
+                        "{} key(s) that not every keyboard has never registered",
+                        rare.len()
+                    ),
+                    format!("Keys: {}", key_list(rare.iter().copied())),
+                    "No fault if your keyboard does not have them, or has them on an Fn \
+                     layer. If it does and you pressed them, the switch is faulty.",
+                )
+                .about(rare),
+            );
+        }
+    } else {
+        dead.extend(unusual);
+        findings.extend(terminal_missing_findings(dead));
+    }
+
+    if !not_reached.is_empty() {
+        findings.push(
+            Finding::new(
+                Severity::Info,
+                "Not tested",
+                format!("{} key(s) were not pressed in the sweep", not_reached.len()),
+                format!("Keys: {}", key_list(not_reached.iter().copied())),
+                "The sweep was stopped before they were checked. Run the auto test again \
+                 and press every key once.",
+            )
+            .about(not_reached),
+        );
+    }
+    findings.push(coverage_finding(coverage, verified));
+    findings
+}
+
+/// Keys the keyboard should have that never registered, seen through evdev.
+fn dead_key_finding(outcome: StepOutcome, keys: Vec<KeyCode>) -> Finding {
+    let detail = format!("Keys: {}", key_list(keys.iter().copied()));
+    let title = format!("{} key(s) never registered", keys.len());
+    let finding = if matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted) {
+        // The user moved on: either the keys do nothing or the keyboard has
+        // none of them
+        Finding::new(
+            Severity::Warning,
+            "Not registered",
+            title,
+            detail,
+            "If your keyboard has them and you pressed them, they are dead: clean or \
+             replace the switch. If it does not have them, choose its size and layout \
+             under Settings.",
+        )
+    } else {
+        Finding::new(
+            Severity::Critical,
+            "Dead keys",
+            title,
+            detail,
+            "If you did press them, the switch or its matrix trace is faulty. Clean or \
+             replace the switch; on laptops check the ribbon cable. Several keys of one \
+             row or column point at the circuit board instead.",
+        )
+    };
+    finding.about(keys)
+}
+
+/// Keys that never registered through a terminal, which may just not pass
+/// them on.
+fn terminal_missing_findings(missing: Vec<KeyCode>) -> Vec<Finding> {
     // Letters and the named keys reach the terminal on any Latin layout;
     // digits and punctuation type other characters on non-US layouts, and
-    // the desktop may keep modifier keys to itself.
-    let (definite, uncertain): (Vec<KeyCode>, Vec<KeyCode>) =
-        missing.iter().partition(|k| reported_on_any_layout(**k));
+    // the desktop may keep modifier and function keys to itself.
+    let (definite, uncertain): (Vec<KeyCode>, Vec<KeyCode>) = missing
+        .into_iter()
+        .partition(|k| reported_on_any_layout(*k));
     let better = if cfg!(target_os = "linux") {
         " Run with sudo (or join the 'input' group) so evdev can tell for certain."
     } else {
         ""
     };
-    if !definite.is_empty() {
-        findings.push(Finding::new(
-            Severity::Warning,
+    let finding = |severity, keys: Vec<KeyCode>, advice: &str| {
+        Finding::new(
+            severity,
             "Not registered",
             format!(
                 "{} key(s) never registered through the terminal",
-                definite.len()
+                keys.len()
             ),
-            keys(&definite),
-            format!(
-                "If you pressed them, the keys may be dead (unless a non-Latin layout such \
-                 as Cyrillic was active); check them in a text editor.{}",
-                better
-            ),
+            format!("Keys: {}", key_list(keys.iter().copied())),
+            format!("{advice}{better}"),
+        )
+        .about(keys)
+    };
+    let mut findings = Vec::new();
+    if !definite.is_empty() {
+        findings.push(finding(
+            Severity::Warning,
+            definite,
+            "If you pressed them, the keys may be dead (unless a non-Latin layout such \
+             as Cyrillic was active); check them in a text editor.",
         ));
     }
     if !uncertain.is_empty() {
-        findings.push(Finding::new(
+        findings.push(finding(
             Severity::Info,
-            "Not registered",
-            format!(
-                "{} key(s) never registered through the terminal",
-                uncertain.len()
-            ),
-            keys(&uncertain),
-            format!(
-                "Not evidence of a fault: on non-US layouts these keys type characters \
-                 the terminal cannot map back, the desktop may keep modifier keys to \
-                 itself, or they were not pressed.{}",
-                better
-            ),
+            uncertain,
+            "Not evidence of a fault: on non-US layouts these keys type characters the \
+             terminal cannot map back, the desktop or the terminal may keep function and \
+             modifier keys to itself, or they were not pressed.",
         ));
     }
     findings
+}
+
+/// What the sweep checked and what it did not.
+fn coverage_finding(coverage: &[SectionCoverage], verified: usize) -> Finding {
+    let (tested, untested): (Vec<_>, Vec<_>) = coverage
+        .iter()
+        .filter(|c| c.checkable > 0)
+        .partition(|c| c.verified > 0);
+    let counts: Vec<String> = tested.iter().map(|c| c.count()).collect();
+    let names: Vec<String> = untested
+        .iter()
+        .map(|c| c.section.name().to_lowercase())
+        .collect();
+    let mut detail = format!("Registered: {}.", counts.join(", "));
+    let mut advice = String::new();
+    if !names.is_empty() {
+        let names = names.join(", ");
+        detail.push_str(&format!(" Not tested: {names}."));
+        advice = format!(
+            "If your keyboard has the parts that were not tested ({names}), run the auto \
+             test again and press them too."
+        );
+        if untested
+            .iter()
+            .any(|c| c.section == KeySection::FunctionRow)
+        {
+            advice.push_str(
+                " Where the function row controls volume or brightness, hold Fn or turn Fn \
+                 Lock on so that it sends F1-F12.",
+            );
+        }
+    }
+    Finding::new(
+        Severity::Info,
+        "Key coverage",
+        format!("{verified} keys checked in the sweep"),
+        detail,
+        advice,
+    )
 }
 
 /// Keys a terminal reports the same way on any Latin layout: the letters
@@ -1653,7 +2052,7 @@ fn phantom_finding(events: &[(KeyCode, KeyEventType)]) -> Option<Finding> {
             .count()
     };
     let keystrokes = keys_left_down(events).is_empty() && keys.iter().all(|k| presses(*k) <= 2);
-    let detail = format!("Keys: {}", key_list(keys.into_iter(), 8));
+    let detail = format!("Keys: {}", key_list(keys.into_iter()));
     Some(if keystrokes {
         Finding::new(
             Severity::Warning,
@@ -1713,13 +2112,7 @@ fn bounce_finding(
                 w if w == *n => ", wireless".to_string(),
                 w => format!(", {} wireless", w),
             };
-            format!(
-                "{} ({} bounce{}{})",
-                keymap::get_key_info(*k).name,
-                n,
-                plural,
-                link
-            )
+            format!("{} ({} bounce{}{})", key_name(*k), n, plural, link)
         })
         .collect::<Vec<_>>()
         .join(", ");
@@ -1934,18 +2327,14 @@ fn rollover_finding(
     }
 }
 
-/// Comma-separated key names, truncated with a count of the remainder.
-fn key_list(keys: impl Iterator<Item = KeyCode>, max: usize) -> String {
-    let mut names: Vec<String> = keys
-        .map(|k| keymap::get_key_info(k).name.to_string())
-        .collect();
-    names.sort();
-    let total = names.len();
-    let mut out = names.into_iter().take(max).collect::<Vec<_>>().join(", ");
-    if total > max {
-        out.push_str(&format!(" … +{} more", total - max));
-    }
-    out
+/// Key names for a finding, in the order they are on the keyboard. The list
+/// is never cut: the keys it leaves out are the ones the user looks for.
+fn key_list(keys: impl Iterator<Item = KeyCode>) -> String {
+    let mut keys: Vec<KeyCode> = keys.collect();
+    keys.sort_by_key(|k| reading_order(*k));
+    keys.dedup();
+    let names: Vec<_> = keys.into_iter().map(key_name).collect();
+    names.join(", ")
 }
 
 /// A simple text progress bar.
@@ -1999,6 +2388,7 @@ mod tests {
                 virtual_detect: &$p.6,
                 oem_keys: &$p.7,
                 keyboard_state: &$p.8,
+                keyboards: &[],
                 keyboard_disconnects: $disconnects,
                 disconnected_devices: $devices,
             }
@@ -3343,7 +3733,7 @@ mod tests {
             .copied()
             .filter(|k| keymap::is_modifier(*k) || *k == KeyCode(58))
             .collect();
-        assert_eq!(modifiers_and_caps.len(), 8);
+        assert_eq!(modifiers_and_caps.len(), 9);
 
         // Evdev sees everything
         let mut t = AutoTest::new(InputSource::Evdev);
@@ -3358,10 +3748,13 @@ mod tests {
         t.set_input_source(InputSource::TerminalPressOnly);
         for k in &modifiers_and_caps {
             assert!(!t.expected_keys().contains(k), "{:?}", k);
+            assert!(t.unreportable_keys().contains(k), "{:?}", k);
         }
-        assert_eq!(t.unreportable_keys(), modifiers_and_caps);
-        assert_eq!(t.expected_keys().len(), ansi.len() - 8);
-        for k in [30u16, 57, 28, 14, 15, 41, 43, 103, 105, 106, 108] {
+        assert_eq!(
+            t.expected_keys().len() + t.unreportable_keys().len(),
+            ansi.len()
+        );
+        for k in [30u16, 57, 28, 14, 15, 41, 43, 59, 88, 102, 111, 103, 108] {
             assert!(t.expected_keys().contains(&KeyCode(k)), "{}", k);
         }
 
@@ -3450,22 +3843,34 @@ mod tests {
     #[test]
     fn evdev_sweep_timeout_separates_keys_not_every_keyboard_has() {
         let mut t = AutoTest::new(InputSource::Evdev);
-        t.set_expected_keys(vec![KeyCode(30), KeyCode(97), KeyCode(86), KeyCode(125)]);
+        t.set_expected_keys([30, 31, 32, 97, 86, 125].map(KeyCode).to_vec());
         let t0 = Instant::now();
         t.start_at(t0);
         t.tick_at(t0 + IDLE_DURATION);
+        for k in [31, 32] {
+            let at = t0 + Duration::from_secs(4);
+            t.process_event(&evt(k, KeyEventType::Press, at, 0));
+        }
         t.tick_at(t0 + IDLE_DURATION + StepKind::Sweep.timeout());
         let parts = ctx_parts();
         let findings = t.analyze(&ctx!(parts));
-        let dead = findings.iter().find(|f| f.category == "Dead keys").unwrap();
-        assert_eq!(dead.severity, Severity::Critical);
-        assert_eq!(dead.detail, "Keys: A");
-        let optional = findings
-            .iter()
-            .find(|f| f.category == "Not registered")
-            .unwrap();
-        assert_eq!(optional.severity, Severity::Warning);
-        assert_eq!(optional.detail, "Keys: IsoBackslash, LeftMeta, RightCtrl");
+        let find = |category, severity| {
+            findings
+                .iter()
+                .find(|f| f.category == category && f.severity == severity)
+                .map(|f| f.detail.as_str())
+        };
+        assert_eq!(find("Dead keys", Severity::Critical), Some("Keys: A"));
+        // Nearly every keyboard has a Windows key, but game mode locks it
+        assert_eq!(
+            find("Not registered", Severity::Warning),
+            Some("Keys: LeftMeta")
+        );
+        // Not worth more than a mention
+        assert_eq!(
+            find("Not registered", Severity::Info),
+            Some("Keys: IsoBackslash, RightCtrl")
+        );
 
         // A healthy laptop without Right Ctrl, or a gaming keyboard with its
         // Windows key locked: no critical finding
@@ -3486,6 +3891,198 @@ mod tests {
             "{:?}",
             findings
         );
+    }
+
+    /// Run the sweep of a keyboard of `size` and `layout`: `pressed` are the
+    /// keys that register, half a second apart, then nothing until the step
+    /// ends by itself. Returns the test, the findings and how long the sweep
+    /// waited after the last key.
+    fn sweep(
+        (layout, size): (KeyboardLayout, FormFactor),
+        pressed: &[u16],
+    ) -> (AutoTest, Vec<Finding>, Duration) {
+        let mut t = AutoTest::new(InputSource::Evdev);
+        t.set_key_plan(key_plan(layout, size != FormFactor::Auto, size));
+        let t0 = Instant::now();
+        t.start_at(t0);
+        let mut at = t0 + IDLE_DURATION;
+        t.tick_at(at);
+        for k in pressed {
+            assert_eq!(t.current_step(), Some(StepKind::Sweep));
+            at += Duration::from_millis(500);
+            t.process_event(&evt(*k, KeyEventType::Press, at, 0));
+            t.tick_at(at);
+        }
+        let last = at;
+        while t.current_step() == Some(StepKind::Sweep) {
+            at += Duration::from_secs(1);
+            t.tick_at(at);
+        }
+        let parts = ctx_parts();
+        let findings = t.analyze(&ctx!(parts));
+        (t, findings, at - last)
+    }
+
+    /// Codes of the keys a keyboard of `size` and `layout` has.
+    fn keys_of(layout: KeyboardLayout, size: FormFactor) -> Vec<u16> {
+        key_plan(layout, true, size)
+            .into_iter()
+            .flat_map(|s| s.keys)
+            .map(|k| k.0)
+            .collect()
+    }
+
+    fn without(keys: &[u16], dead: &[u16]) -> Vec<u16> {
+        keys.iter().copied().filter(|k| !dead.contains(k)).collect()
+    }
+
+    const EVERY_SIZE: [FormFactor; 8] = [
+        FormFactor::Full,
+        FormFactor::Compact96,
+        FormFactor::Tkl,
+        FormFactor::Compact75,
+        FormFactor::Compact65,
+        FormFactor::Compact60,
+        FormFactor::Laptop,
+        FormFactor::Numpad,
+    ];
+
+    #[test]
+    fn healthy_keyboards_of_every_size_and_layout_pass() {
+        for layout in KeyboardLayout::ALL {
+            for size in EVERY_SIZE {
+                let keys = keys_of(layout, size);
+                // Whether the size was set or left to be found out
+                for setting in [size, FormFactor::Auto] {
+                    let (t, findings, waited) = sweep((layout, setting), &keys);
+                    let case = format!("{layout:?} {size:?} set to {setting:?}");
+                    let issues: Vec<_> = findings.iter().filter(|f| f.is_issue()).collect();
+                    assert!(issues.is_empty(), "{case}: {issues:?}");
+                    assert_eq!(
+                        t.outcome_of(StepKind::Sweep),
+                        Some(StepOutcome::Passed),
+                        "{case}"
+                    );
+                    // No waiting for the timeout over keys it does not have
+                    assert!(waited <= SWEEP_GRACE, "{case}: {waited:?}");
+                    let coverage = findings
+                        .iter()
+                        .find(|f| f.category == "Key coverage")
+                        .unwrap();
+                    let count = format!("{} keys", keys.len());
+                    assert!(coverage.title.starts_with(&count), "{case}: {coverage:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_dead_key_in_any_section_is_found_whatever_the_setting() {
+        // A letter, Esc, F5, Page Up, an arrow, numpad 5, right Shift
+        for dead in [38u16, 1, 63, 104, 106, 76, 54] {
+            let keys = without(&keys_of(KeyboardLayout::Ansi, FormFactor::Full), &[dead]);
+            for setting in [FormFactor::Full, FormFactor::Auto] {
+                let (_, findings, _) = sweep((KeyboardLayout::Ansi, setting), &keys);
+                let named: Vec<_> = findings
+                    .iter()
+                    .filter(|f| f.keys.contains(&KeyCode(dead)))
+                    .collect();
+                assert_eq!(named.len(), 1, "{dead} {setting:?}: {findings:?}");
+                // Which navigation keys a keyboard has is only known when
+                // its size was set
+                let expected = if dead == 104 && setting == FormFactor::Auto {
+                    Severity::Info
+                } else {
+                    Severity::Critical
+                };
+                assert_eq!(named[0].severity, expected, "{dead} {setting:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn dead_regional_keys_are_found() {
+        for (layout, dead, set) in [
+            (KeyboardLayout::Iso, 86, Severity::Critical),
+            (KeyboardLayout::Jis, 124, Severity::Critical),
+            (KeyboardLayout::Jis, 89, Severity::Critical),
+            (KeyboardLayout::Abnt2, 89, Severity::Critical),
+            (KeyboardLayout::Ks, 122, Severity::Info),
+        ] {
+            let keys = without(&keys_of(layout, FormFactor::Full), &[dead]);
+            for (setting, severity) in [(FormFactor::Full, set), (FormFactor::Auto, Severity::Info)]
+            {
+                let (_, findings, _) = sweep((layout, setting), &keys);
+                let named = findings
+                    .iter()
+                    .find(|f| f.keys.contains(&KeyCode(dead)))
+                    .unwrap_or_else(|| panic!("{layout:?} {dead}: {findings:?}"));
+                assert_eq!(named.severity, severity, "{layout:?} {dead} {setting:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sections_nobody_pressed_are_listed_as_not_tested() {
+        let keys = keys_of(KeyboardLayout::Ansi, FormFactor::Compact60);
+        let (t, findings, _) = sweep((KeyboardLayout::Ansi, FormFactor::Auto), &keys);
+        let coverage = findings
+            .iter()
+            .find(|f| f.category == "Key coverage")
+            .unwrap();
+        for section in ["function row", "navigation", "arrow keys", "numpad"] {
+            assert!(coverage.detail.contains(section), "{}", coverage.detail);
+        }
+        assert!(t.clean_run_summary().contains(&keys.len().to_string()));
+
+        // With the size set, a whole section that does nothing is an issue
+        let keys = without(
+            &keys_of(KeyboardLayout::Ansi, FormFactor::Tkl),
+            &[103, 105, 106, 108],
+        );
+        let (_, findings, _) = sweep((KeyboardLayout::Ansi, FormFactor::Tkl), &keys);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.is_issue() && f.title == "Arrow keys: none of 4 keys registered"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn keyboards_without_a_main_block_are_not_called_dead() {
+        // A macro pad sending F13-F16, and one sending three letters
+        for keys in [&[183u16, 184, 185, 186][..], &[30, 31, 32]] {
+            let (_, findings, _) = sweep((KeyboardLayout::Ansi, FormFactor::Auto), keys);
+            assert!(
+                !findings.iter().any(|f| f.severity == Severity::Critical),
+                "{keys:?}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_skipped_over_is_a_warning_not_a_pass() {
+        // The user presses everything, sees that J does nothing, and presses
+        // Ctrl+N as told
+        let mut t = AutoTest::new(InputSource::Evdev);
+        t.set_key_plan(key_plan(KeyboardLayout::Ansi, false, FormFactor::Auto));
+        let t0 = Instant::now();
+        t.start_at(t0);
+        t.tick_at(t0 + IDLE_DURATION);
+        let at = t0 + Duration::from_secs(4);
+        for k in without(&keys_of(KeyboardLayout::Ansi, FormFactor::Tkl), &[36]) {
+            t.process_event(&evt(k, KeyEventType::Press, at, 0));
+        }
+        t.skip_step_at(at + Duration::from_secs(5));
+        let parts = ctx_parts();
+        let findings = t.analyze(&ctx!(parts));
+        let f = findings.iter().find(|f| f.is_issue()).expect("an issue");
+        assert_eq!(
+            (f.severity, f.detail.as_str()),
+            (Severity::Warning, "Keys: J")
+        );
+        assert!(AutoTest::failed_keys(&findings).contains(&KeyCode(36)));
     }
 
     #[test]

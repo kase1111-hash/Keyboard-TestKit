@@ -170,7 +170,7 @@ impl MapperPreset {
         mappings.insert(248, 248); // Pass through (identity, ensures recognition)
 
         // Screenshot key (if present) → Print Screen
-        mappings.insert(414, 99); // KEY_SELECTIVE_SCREENSHOT → KEY_PRINT
+        mappings.insert(634, 99); // KEY_SELECTIVE_SCREENSHOT → KEY_PRINT
 
         Self {
             name: "ASUS ROG Zephyrus G14".to_string(),

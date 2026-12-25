@@ -2,7 +2,7 @@
 
 use super::auto_test::GOOD_ROLLOVER;
 use super::{InputSource, KeyboardTest, ResultStatus, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, keymap, KeyCode, KeyEvent, KeyEventType};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -322,9 +322,9 @@ impl KeyboardTest for RolloverTest {
                 format!("{} detected", self.ghost_detections.len()),
             ));
             for ghost in self.ghost_detections.iter().take(3) {
-                let key_info = keymap::get_key_info(ghost.ghost_key);
+                let key_name = key_name(ghost.ghost_key);
                 results.push(TestResult::error(
-                    format!("  Ghost: {}", key_info.label),
+                    format!("  Ghost: {}", key_name),
                     format!("with {} keys held", ghost.context_keys),
                 ));
             }
@@ -335,7 +335,7 @@ impl KeyboardTest for RolloverTest {
             let key_names: Vec<String> = self
                 .pressed_keys
                 .iter()
-                .map(|k| keymap::get_key_info(*k).label.to_string())
+                .map(|k| key_name(*k).into_owned())
                 .collect();
             results.push(TestResult::info("Active Keys", key_names.join(" + ")));
         }
