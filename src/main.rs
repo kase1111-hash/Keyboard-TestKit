@@ -1318,6 +1318,35 @@ fn frame_interval(refresh_rate_hz: u32) -> Duration {
 mod tests {
     use super::*;
 
+    #[test]
+    fn keyboard_options_set_what_they_name() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let mut config = KeyboardConfig {
+                legends: "de".to_string(),
+                ..KeyboardConfig::default()
+            };
+            keyboard_args(&mut config, &args).map(|()| config)
+        };
+        let set = parse(&["--size", "tkl", "--layout", "iso", "--legends", "fi"]).unwrap();
+        assert_eq!(set.size, FormFactor::Tkl);
+        assert_eq!(set.layout, LayoutChoice::Iso);
+        assert_eq!(set.legends, "se");
+        // The config file applies where no option is given
+        assert_eq!(parse(&["--size", "60"]).unwrap().legends, "de");
+        assert_eq!(parse(&["--legends", "auto"]).unwrap().legends, "");
+        // A wrong or missing value names the ones there are
+        for (args, known) in [
+            (&["--size", "huge"][..], "tkl"),
+            (&["--size"], "numpad"),
+            (&["--layout", "--legends", "de"], "abnt2"),
+            (&["--legends", "klingon"], "de"),
+        ] {
+            let message = parse(args).unwrap_err();
+            assert!(message.contains(known), "{message}");
+        }
+    }
+
     fn press(code: CtKeyCode, modifiers: KeyModifiers) -> CtKeyEvent {
         CtKeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press)
     }

@@ -1739,6 +1739,39 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_settings_apply_at_once_and_wrap_around() {
+        let mut app = App::new(Config::default());
+        // A plain terminal cannot report every key
+        app.set_input_source(InputSource::Evdev);
+        let value = |app: &App, i: usize| app.settings_items()[i].value.clone();
+        let main_keys = |app: &App| app.auto_test.expected_keys().len();
+        assert_eq!(app.settings_items()[7].label, "Keyboard Size");
+
+        app.settings_selected = 7;
+        while app.config.keyboard.size != FormFactor::Numpad {
+            app.adjust_setting(true);
+        }
+        assert_eq!(main_keys(&app), 17);
+        app.adjust_setting(true);
+        assert_eq!(app.config.keyboard.size, FormFactor::Auto);
+
+        app.settings_selected = 8;
+        app.adjust_setting(true);
+        assert_eq!(value(&app, 8), KeyboardLayout::Ansi.name());
+        let ansi = main_keys(&app);
+        app.adjust_setting(true);
+        assert_eq!(app.keyboard_layout, KeyboardLayout::Iso);
+        assert_eq!(main_keys(&app), ansi + 1);
+
+        app.settings_selected = 9;
+        app.adjust_setting(true);
+        assert_eq!(value(&app, 9), "US");
+        app.adjust_setting(false);
+        app.adjust_setting(false);
+        assert_eq!(value(&app, 9), Legend::printed().last().unwrap().name);
+    }
+
+    #[test]
     fn app_settings_items() {
         let app = App::default();
         let items = app.settings_items();

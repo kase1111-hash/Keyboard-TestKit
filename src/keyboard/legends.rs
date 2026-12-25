@@ -174,7 +174,11 @@ fn char_name(c: char) -> Cow<'static, str> {
 const LEGENDS: &[Legend] = &[
     Legend {
         name: "US",
-        xkb: &["us"],
+        // The other countries whose layout types what is on a US keyboard
+        xkb: &[
+            "us", "au", "bw", "cm", "cn", "eu", "gh", "id", "ke", "kr", "ng", "nz", "ph", "pl",
+            "tw", "za",
+        ],
         printed: true,
         plain: "`1234567890-=qwertyuiop[]asdfghjkl;'\\zxcvbnm,./<  ",
         shifted: "~!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"|ZXCVBNM<>?>  ",
@@ -560,9 +564,14 @@ mod tests {
         assert_eq!(name("ch:fr"), Some("Swiss French"));
         assert_eq!(name("de:nodeadkeys"), Some("German"));
         assert_eq!(name("us:intl"), Some("US"));
+        assert_eq!(name("pl"), Some("US"));
+        assert_eq!(name("kr"), Some("US"));
         assert_eq!(name("xx"), None);
         for l in LEGENDS {
-            assert_eq!(name(l.id()), Some(l.name));
+            // No two legends answer to the same name
+            for id in l.xkb {
+                assert_eq!(name(id), Some(l.name), "{id}");
+            }
         }
     }
 

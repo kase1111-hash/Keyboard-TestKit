@@ -799,6 +799,32 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_settings_survive_saving() {
+        for (size, layout) in FormFactor::ALL
+            .into_iter()
+            .zip(LayoutChoice::ALL.into_iter().cycle())
+        {
+            let mut config = Config::default();
+            config.keyboard.size = size;
+            config.keyboard.layout = layout;
+            config.keyboard.legends = "de".to_string();
+            let text = toml::to_string_pretty(&config).unwrap();
+            assert!(
+                text.contains(&format!("size = \"{}\"", size.id())),
+                "{text}"
+            );
+            let loaded: Config = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.keyboard.size, size);
+            assert_eq!(loaded.keyboard.layout, layout);
+            assert_eq!(loaded.keyboard.legends, "de");
+        }
+        // Files written before the section existed
+        let old: Config = toml::from_str("[ui]\ntheme = \"Light\"\n").unwrap();
+        assert_eq!(old.keyboard.size, FormFactor::Auto);
+        assert_eq!(old.keyboard.layout, LayoutChoice::Auto);
+    }
+
+    #[test]
     fn config_load_missing_file_returns_default() {
         let path = PathBuf::from("/nonexistent/path/config.toml");
 
