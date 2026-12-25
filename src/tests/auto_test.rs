@@ -518,6 +518,11 @@ impl AutoTest {
         &self.expected_keys
     }
 
+    /// The keys the keyboard may have, by section.
+    pub fn key_plan(&self) -> &[SectionPlan] {
+        &self.plan
+    }
+
     /// Every key the sweep would check, whether or not the keyboard has shown
     /// to have its section.
     pub fn plan_keys(&self) -> Vec<KeyCode> {
@@ -1048,16 +1053,20 @@ impl AutoTest {
                     .filter(|k| !down.contains(k))
                     .collect();
                 if !earlier.is_empty() {
-                    findings.push(Finding::new(
-                        Severity::Info,
-                        "Phantom input",
-                        format!(
-                            "{} event(s) before the idle check was stopped (not judged)",
-                            earlier.len()
-                        ),
-                        format!("Keys: {}", key_list(earlier.into_iter())),
-                        "Run the auto test again with hands off the keyboard for the idle check.",
-                    ));
+                    findings.push(
+                        Finding::new(
+                            Severity::Info,
+                            "Phantom input",
+                            format!(
+                                "{} event(s) before the idle check was stopped (not judged)",
+                                earlier.len()
+                            ),
+                            format!("Keys: {}", key_list(earlier.iter().copied())),
+                            "Run the auto test again with hands off the keyboard for the idle \
+                             check.",
+                        )
+                        .about(earlier),
+                    );
                 }
             }
             _ => {}
@@ -1067,18 +1076,26 @@ impl AutoTest {
         if let Some(outcome) = self.outcome_of(StepKind::Sweep) {
             // A key held down through the sweep (jammed, or down since
             // before the run) cannot send a new press, but it did register:
-            // it is a stuck key or a long hold, not dead.
-            let held_down: HashSet<KeyCode> = ctx
+            // it is a stuck key or a long hold, not dead. Neither is a key
+            // passed over in the sweep that registered in a later step, or
+            // when the user tried it again after the run.
+            let registered: HashSet<KeyCode> = ctx
                 .stickiness
                 .flagged_keys()
                 .into_iter()
                 .map(|(k, _, _)| k)
+                .chain(
+                    ctx.keyboard_state
+                        .all_keys()
+                        .filter(|(_, state)| state.press_count > 0)
+                        .map(|(k, _)| *k),
+                )
                 .collect();
             findings.extend(sweep_findings(
                 self.input_source,
                 outcome,
                 &self.coverage(),
-                &held_down,
+                &registered,
             ));
             let unreportable = self.unreportable_keys();
             if !unreportable.is_empty() {
@@ -1116,22 +1133,24 @@ impl AutoTest {
             if !stuck.is_empty() && !holding_on_purpose {
                 let detail = stuck
                     .iter()
-                    .take(6)
                     .map(|(k, held)| format!("{} ({:.1}s)", key_name(*k), held.as_secs_f64()))
                     .collect::<Vec<_>>()
                     .join(", ");
-                findings.push(Finding::new(
-                    Severity::Critical,
-                    "Stuck key",
-                    format!(
-                        "{} key(s) held down for more than {} ms",
-                        stuck.len(),
-                        threshold.as_millis()
-                    ),
-                    detail,
-                    "If you are not holding it, the key is stuck: remove the keycap and \
-                     clean the switch. If it persists, the switch or controller is faulty.",
-                ));
+                findings.push(
+                    Finding::new(
+                        Severity::Critical,
+                        "Stuck key",
+                        format!(
+                            "{} key(s) held down for more than {} ms",
+                            stuck.len(),
+                            threshold.as_millis()
+                        ),
+                        detail,
+                        "If you are not holding it, the key is stuck: remove the keycap and \
+                         clean the switch. If it persists, the switch or controller is faulty.",
+                    )
+                    .about(stuck.iter().map(|(k, _)| *k)),
+                );
             }
             // Holds that ended in a release (a key that is down again now is
             // judged above, not listed twice)
@@ -1145,7 +1164,6 @@ impl AutoTest {
                 long_holds.sort_by_key(|(k, longest, _)| (std::cmp::Reverse(*longest), k.0));
                 let detail = long_holds
                     .iter()
-                    .take(6)
                     .map(|(k, longest, n)| {
                         format!(
                             "{} ({}x, longest {:.1}s)",
@@ -1156,17 +1174,20 @@ impl AutoTest {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                findings.push(Finding::new(
-                    Severity::Info,
-                    "Long hold",
-                    format!(
-                        "{} key(s) were held past the stuck-key threshold, then released",
-                        long_holds.len()
-                    ),
-                    detail,
-                    "Normal if you were holding them. If a key stayed down after you let \
-                     go, it is sticking: watch it in the Sticky view.",
-                ));
+                findings.push(
+                    Finding::new(
+                        Severity::Info,
+                        "Long hold",
+                        format!(
+                            "{} key(s) were held past the stuck-key threshold, then released",
+                            long_holds.len()
+                        ),
+                        detail,
+                        "Normal if you were holding them. If a key stayed down after you let \
+                         go, it is sticking: watch it in the Sticky view.",
+                    )
+                    .about(long_holds.iter().map(|(k, _, _)| *k)),
+                );
             }
         }
 
@@ -1357,17 +1378,19 @@ impl AutoTest {
             codes.sort();
             let detail = codes
                 .iter()
-                .take(8)
                 .map(|(c, n)| format!("0x{:03X} ({}x)", c, n))
                 .collect::<Vec<_>>()
                 .join(", ");
-            findings.push(Finding::new(
-                Severity::Info,
-                "Unknown keys",
-                format!("{} unrecognised scancode(s) seen", codes.len()),
-                detail,
-                "Usually vendor/OEM keys. Map them in the OEM/FN view ('a') or config.",
-            ));
+            findings.push(
+                Finding::new(
+                    Severity::Info,
+                    "Unknown keys",
+                    format!("{} unrecognised scancode(s) seen", codes.len()),
+                    detail,
+                    "Usually vendor/OEM keys. Map them in the OEM/FN view ('a') or config.",
+                )
+                .about(codes.iter().map(|(code, _)| KeyCode(*code))),
+            );
         }
         match ctx.virtual_detect.diagnostic() {
             DiagnosticResult::HardwareIssue => findings.push(Finding::new(
@@ -1692,19 +1715,20 @@ fn absence_is_normal(key: KeyCode) -> bool {
 /// ([`SectionCoverage::swept`]); the rest is listed as not tested, so that no
 /// key passes unmentioned.
 ///
-/// `held_down` are keys that were down throughout: they did register.
+/// `registered` are keys that did register, though not as a press in the
+/// sweep: they were down throughout, or came later.
 fn sweep_findings(
     source: InputSource,
     outcome: StepOutcome,
     coverage: &[SectionCoverage],
-    held_down: &HashSet<KeyCode>,
+    registered: &HashSet<KeyCode>,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let cut_short = matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted);
     let alive = |keys: &[KeyCode]| -> Vec<KeyCode> {
         keys.iter()
             .copied()
-            .filter(|k| !held_down.contains(k))
+            .filter(|k| !registered.contains(k))
             .collect()
     };
     let verified: usize = coverage.iter().map(|c| c.verified).sum();
@@ -2052,8 +2076,8 @@ fn phantom_finding(events: &[(KeyCode, KeyEventType)]) -> Option<Finding> {
             .count()
     };
     let keystrokes = keys_left_down(events).is_empty() && keys.iter().all(|k| presses(*k) <= 2);
-    let detail = format!("Keys: {}", key_list(keys.into_iter()));
-    Some(if keystrokes {
+    let detail = format!("Keys: {}", key_list(keys.iter().copied()));
+    let finding = if keystrokes {
         Finding::new(
             Severity::Warning,
             "Phantom input",
@@ -2076,7 +2100,8 @@ fn phantom_finding(events: &[(KeyCode, KeyEventType)]) -> Option<Finding> {
              else is injecting input: check for debris under the listed keys and for \
              macro/remap software.",
         )
-    })
+    };
+    Some(finding.about(keys))
 }
 
 /// The finding for keys that bounced (see [`HoldReleaseTest::bouncy_keys`]);
@@ -2104,7 +2129,6 @@ fn bounce_finding(
     let total: u32 = bouncy.iter().map(|(_, n, _)| n).sum();
     let detail = bouncy
         .iter()
-        .take(6)
         .map(|(k, n, wireless)| {
             let plural = if *n == 1 { "" } else { "s" };
             let link = match *wireless {
@@ -2181,7 +2205,7 @@ fn bounce_finding(
             ),
         )
     };
-    Some(finding)
+    Some(finding.about(bouncy.iter().map(|(key, _, _)| *key)))
 }
 
 /// The finding for a hold step that timed out.

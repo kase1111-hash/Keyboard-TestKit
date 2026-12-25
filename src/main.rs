@@ -53,7 +53,8 @@ use keyboard_testkit::{
         crossterm_to_keycode, keymap, FormFactor, KeyCode, KeyEvent, KeyboardListener,
         LayoutChoice, Legend,
     },
-    tests::{AutoTest, Finding, InputSource},
+    report::{new_file_name, SessionReport},
+    tests::{AutoTest, InputSource},
     ui::{
         App, AppState, AppView, HelpPanel, KeyboardVisual, ResultsPanel, SettingsPanel,
         ShortcutOverlay, StatusBar, TabBar,
@@ -409,24 +410,8 @@ fn main() -> Result<()> {
     disable_raw_mode()?;
     left?;
 
-    if let Ok(Some(summary)) = &result {
-        println!("\nKeyboard TestKit session complete.");
-        println!("Input source: {}", summary.input_source);
-        println!("Total events processed: {}", summary.total_events);
-        println!("Session duration: {}", summary.elapsed);
-        // Same findings as the Dashboard and the exported report (keyboard
-        // disconnects included)
-        let issues: Vec<&Finding> = summary.findings.iter().filter(|f| f.is_issue()).collect();
-        println!("Issues found: {}", issues.len());
-        for f in issues {
-            println!("  [{}] {}: {}", f.severity.label(), f.category, f.title);
-            if !f.detail.is_empty() {
-                println!("      {}", f.detail);
-            }
-        }
-        for note in &summary.config_notes {
-            println!("Config: {}", note);
-        }
+    if let Ok(Some(outcome)) = &result {
+        print!("\n{}", outcome.summary());
     }
 
     result.map(|_| ())
@@ -434,12 +419,37 @@ fn main() -> Result<()> {
 
 /// What the TUI session reports on exit.
 struct SessionOutcome {
+    /// What was tested and found, as the export would have it now
+    report: SessionReport,
+    elapsed: String,
     /// Problems with the config file (it could not be used, values clamped)
     config_notes: Vec<String>,
-    input_source: &'static str,
-    total_events: u64,
-    elapsed: String,
-    findings: Vec<Finding>,
+    /// Reports the user saved (the text versions)
+    saved_reports: Vec<std::path::PathBuf>,
+}
+
+impl SessionOutcome {
+    /// The text left on the shell's screen. The TUI cuts long lines and is
+    /// gone now, so this is where everything can be read in full.
+    fn summary(&self) -> String {
+        let mut text = format!(
+            "Keyboard TestKit session complete ({}).\n{}",
+            self.elapsed,
+            self.report.outcome_text()
+        );
+        for note in &self.config_notes {
+            text.push_str(&format!("\nConfig: {note}"));
+        }
+        for path in &self.saved_reports {
+            text.push_str(&format!("\nReport saved: {} (and .json)", path.display()));
+        }
+        if self.saved_reports.is_empty() && self.report.summary.total_events > 0 {
+            text.push_str(
+                "\nNo report was saved. To keep or send the details, press Ctrl+E before you quit.",
+            );
+        }
+        text.trim_end().to_string() + "\n"
+    }
 }
 
 fn print_help() {
@@ -489,15 +499,21 @@ fn print_help() {
     println!("TUI CONTROLS:");
     println!("  Tab/Shift+Tab    Navigate views");
     println!("  Esc/Ctrl+C       Quit");
-    println!("  Ctrl+P/R/E       Pause, reset current test, export report (any view");
+    println!("  Ctrl+P/R/E       Pause, reset current test, save a report (any view");
     println!("                   but Shortcuts, where Ctrl combos are test input)");
     println!("  In the test views (Polling ... OEM/FN) every other key is test input.");
     println!("  On the Dashboard, Auto and Help screens these single keys also work:");
     println!("  A                Run the automatic diagnostic (Ctrl+N skip step, Ctrl+C abort)");
     println!("  1-9,0            Jump to view (when shortcuts enabled)");
     println!("  Space            Pause/Resume");
-    println!("  r/R  e  q        Reset current/all, export, quit");
+    println!("  r/R  e  q        Reset current/all, save a report, quit");
     println!("  S  t  m  ?       Settings, theme, number-key shortcuts, help");
+    println!();
+    println!("REPORT:");
+    println!("  Ctrl+E (or e) saves keyboard_report_<date>.txt, to read or to send to");
+    println!("  somebody, and the same as .json for programs, in the folder you started in:");
+    println!("  which keyboard and keys were tested, what was found and what to do about");
+    println!("  it. A summary is also printed when you quit.");
     println!();
     println!("INPUT:");
     println!("  On Linux, raw evdev access (sudo, or membership of the 'input' group) gives");
@@ -731,11 +747,10 @@ fn run_app(
 
     app.refresh_findings();
     Ok(Some(SessionOutcome {
-        config_notes: app.config_notes().to_vec(),
-        input_source: app.input_source.name(),
-        total_events: app.total_events,
+        report: app.generate_report(),
         elapsed: app.elapsed_formatted(),
-        findings: app.findings.clone(),
+        config_notes: app.config_notes().to_vec(),
+        saved_reports: app.saved_reports().to_vec(),
     }))
 }
 
@@ -1259,17 +1274,9 @@ fn apply_command(app: &mut App, command: Command) {
         Command::ResetCurrent => app.reset_current(),
         Command::ResetAll => app.reset_all(),
         Command::Export => {
-            let filename = {
-                use std::time::SystemTime;
-                let secs = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                format!("keyboard_report_{}.json", secs)
-            };
             // The outcome goes to the status line (export_report sets it on
             // success), never to stderr while the TUI is drawn
-            if let Err(e) = app.export_report(&filename) {
+            if let Err(e) = app.export_report(&new_file_name()) {
                 app.set_status(format!("Export failed: {}", e));
             }
         }
@@ -1317,6 +1324,7 @@ fn frame_interval(refresh_rate_hz: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keyboard_testkit::tests::Finding;
 
     fn press(code: CtKeyCode, modifiers: KeyModifiers) -> CtKeyEvent {
         CtKeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press)
@@ -2150,6 +2158,83 @@ mod tests {
         app.process_event(&evdev(CTRL, Press, now - Duration::from_millis(300)));
         reset(&mut app);
         assert_eq!(app.rollover_test.peak_summary(), "1");
+    }
+
+    /// What is printed when the session ends now.
+    fn exit_text(app: &mut App) -> String {
+        app.refresh_findings();
+        SessionOutcome {
+            report: app.generate_report(),
+            elapsed: "01:34".to_string(),
+            config_notes: app.config_notes().to_vec(),
+            saved_reports: app.saved_reports().to_vec(),
+        }
+        .summary()
+    }
+
+    #[test]
+    fn the_exit_summary_says_what_no_issues_covers() {
+        // Opened and closed again
+        let mut app = App::default();
+        app.set_input_source(InputSource::Evdev);
+        let text = exit_text(&mut app);
+        assert!(text.contains("Nothing was tested"), "{text}");
+        assert!(!text.contains("No issues"), "{text}");
+        assert!(!text.contains("report was saved"), "{text}");
+
+        // A few keys typed: the others are not passed along with them
+        let now = Instant::now();
+        app.process_event(&KeyEvent::new(
+            KeyCode(30),
+            keyboard_testkit::keyboard::KeyEventType::Press,
+            now,
+            0,
+        ));
+        let text = exit_text(&mut app);
+        assert!(
+            text.contains("No issues found in the 1 key pressed, but the auto test was not run"),
+            "{text}"
+        );
+        assert!(text.contains("Numpad: not tested"), "{text}");
+        assert!(text.contains("No report was saved"), "{text}");
+
+        // Steps skipped, and a run stopped half-way
+        app.start_auto_test();
+        app.skip_auto_step();
+        app.skip_auto_step();
+        app.abort_auto_test();
+        let text = exit_text(&mut app);
+        for expected in [
+            "before the auto test was stopped",
+            "Key sweep skipped",
+            "Rapid tap not reached",
+        ] {
+            assert!(text.contains(expected), "no '{expected}' in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_exit_summary_gives_the_advice_and_the_way_to_the_report() {
+        let mut app = App::default();
+        app.set_input_source(InputSource::TerminalPressOnly);
+        app.keyboard_disconnected("USB Keyboard");
+        let name = format!("keyboard-testkit-exit-{}.json", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        app.export_report(&path.to_string_lossy()).unwrap();
+        for file in [path.with_extension("txt"), path.clone()] {
+            std::fs::remove_file(file).unwrap();
+        }
+        let text = exit_text(&mut app);
+        assert!(text.contains("[warning] Connection:"), "{text}");
+        assert!(
+            text.contains("What to do: If you did not unplug it"),
+            "{text}"
+        );
+        // Checks the input has no way of making are missing for a reason
+        assert!(text.contains("[info] Limited capture:"), "{text}");
+        assert!(text.contains("Keyboard: not identified"), "{text}");
+        let saved = path.with_extension("txt").display().to_string();
+        assert!(text.contains(&format!("Report saved: {saved}")), "{text}");
     }
 
     #[test]

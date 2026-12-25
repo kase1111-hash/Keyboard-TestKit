@@ -596,7 +596,7 @@ impl KeyboardTest for HoldReleaseTest {
         });
         if !bouncy.is_empty() {
             results.push(TestResult::warning("--- Bouncy Keys ---", ""));
-            for (key, stats) in bouncy.iter().take(5) {
+            for (key, stats) in &bouncy {
                 let key_name = key_name(**key);
                 let label = format!("  {}", key_name);
                 results.push(if stats.bounce_is_fault() {
@@ -611,7 +611,7 @@ impl KeyboardTest for HoldReleaseTest {
         let held = self.held_keys();
         if !held.is_empty() {
             results.push(TestResult::info("--- Held Keys ---", ""));
-            for (key, duration) in held.iter().take(5) {
+            for (key, duration) in &held {
                 let key_name = key_name(*key);
                 results.push(TestResult::info(
                     format!("  {}", key_name),
@@ -1133,8 +1133,8 @@ mod tests {
 
     #[test]
     fn the_faulty_keys_are_listed_first() {
-        // Six keys bounced once and one twice: the view lists five, and the
-        // one that is a fault is among them whatever the map order
+        // Six keys bounced once and one twice: the one that is a fault comes
+        // first whatever the map order, and none of the others is left out
         let mut test = HoldReleaseTest::default();
         let t0 = Instant::now();
         let chatter = [(0, true), (80, false), (82, true), (85, false)];
@@ -1156,7 +1156,7 @@ mod tests {
             .skip(1)
             .take_while(|r| r.label.starts_with("  "))
             .collect();
-        assert_eq!(listed.len(), 5, "{:?}", listed);
+        assert_eq!(listed.len(), 7, "{:?}", listed);
         assert_eq!(listed[0].label, format!("  {}", key_name(KeyCode(22))));
         assert_eq!(listed[0].status, ResultStatus::Error);
         assert!(listed[1..]
