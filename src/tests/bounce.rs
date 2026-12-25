@@ -62,6 +62,14 @@ pub const LATE_CHATTER_MS: u64 = 60;
 /// one 8 ms report of a 125 Hz keyboard still below it.
 pub const LATE_CONTACT_MS: u64 = 10;
 
+/// A contact shorter than this with the re-press only after the bounce window
+/// is a tap the firmware sent: a key with one function when tapped and
+/// another when held (layer-tap) sends its tap when the finger lets go, and
+/// the finger can be back within the 40 ms of [`CHATTER_PRESS_GAP_MS`]. A
+/// contact that closes for a moment on the way down does so a few ms before
+/// it closes for good.
+pub const FIRMWARE_TAP_MS: u64 = 5;
+
 /// Whether a suspect re-press (see [`is_chatter_press`]) shows a switch
 /// artefact: a contact no finger makes, either the keystroke that ended just
 /// before it (`previous_hold`, a press bounce) or its own (`repress_hold`, a
@@ -281,6 +289,16 @@ impl KeyHoldStats {
             self.bounce_count += bounces;
             self.wireless_bounces += wireless;
         }
+    }
+
+    /// Whether the contact before a press at `at` was a tap the firmware sent
+    /// (see [`FIRMWARE_TAP_MS`]).
+    fn follows_firmware_tap(&self, at: Instant, bounce_window: Duration) -> bool {
+        self.last_hold
+            .is_some_and(|hold| hold < Duration::from_millis(FIRMWARE_TAP_MS))
+            && self
+                .last_release
+                .is_some_and(|up| at.saturating_duration_since(up) >= bounce_window)
     }
 
     /// Whether a press at `at` comes so soon after a finger's keystroke that
@@ -561,6 +579,7 @@ impl KeyboardTest for HoldReleaseTest {
                         stats.last_release,
                         bounce_window,
                     )
+                    && !stats.follows_firmware_tap(event.timestamp, bounce_window)
                 {
                     if is_switch_chatter(stats.last_hold, None) {
                         // (After a late bounce this is the next keystroke,

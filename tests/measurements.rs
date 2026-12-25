@@ -145,6 +145,16 @@ fn keystrokes_a_firmware_makes_are_not_switch_bounce() {
         assert_eq!(app.hold_release_test.total_bounces(), 0, "{what}");
     }
 
+    // Space on a layer-tap key: the firmware sends the first tap once the
+    // finger has let go, 1 ms long, and the finger is back 24-35 ms later
+    for gap in [24.0, 35.0] {
+        let app = typed(contacts(57, 0.0, &[(1.0, gap), (60.0, 600.0)].repeat(4)));
+        assert!(issues(&app).is_empty(), "{gap}: {:#?}", app.findings);
+    }
+    // A contact that closes for a moment on the way down comes sooner
+    let worn = typed(contacts(57, 0.0, &[(1.0, 6.0), (60.0, 600.0)].repeat(4)));
+    assert_eq!(worn.hold_release_test.total_bounces(), 4);
+
     // The macro after every key was typed by hand is still no bounce, and a
     // volume key whose own switch chatters is
     let mut events = contacts(38, 0.0, &[(80.0, 500.0), (75.0, 500.0)]);
