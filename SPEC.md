@@ -247,7 +247,9 @@ Physical Works + Virtual Fails = API/Permission Issue
 ## User Interface Requirements
 
 ### Main Dashboard
-- Visual keyboard layout (ANSI, ISO or JIS, detected from the system)
+- Visual keyboard layout (ANSI, ISO, JIS, ABNT2 or KS, detected from the
+  system, corrected by the keys pressed, or set by the user) with function
+  row, navigation block, arrows and numpad, labelled as the keys are printed
 - Real-time key highlighting on press
 - Status indicators for each test module
 - Tab-based navigation between test views

@@ -145,7 +145,7 @@ auto test runs five short steps and then writes a ranked list of findings:
 | Step | You do | It checks for |
 |------|--------|---------------|
 | Idle check | Nothing for 3 s | Phantom input, keys already stuck |
-| Key sweep | Press every key once (`Ctrl+N` if your keyboard lacks one) | Dead keys, keys that stay down |
+| Key sweep | Press every key once: main block, function row, arrows, numpad, whatever your keyboard has | Dead keys, keys that stay down |
 | Hold & release | Hold a letter key or Space ~1 s | Release reporting |
 | Rollover | Hold 6 or more letter keys at once | Limited N-key rollover |
 | Rapid tap | Tap one key quickly with one finger | Switch chatter, polling rate (both evdev only) |
@@ -157,6 +157,44 @@ CapsLock without the kitty protocol, the ISO/JIS extra keys) and lists them as
 not checked, and a key that never registers is reported as "not registered"
 rather than dead. A key that is held down (jammed) through the sweep is
 reported as stuck, not dead.
+
+#### Any keyboard size
+
+The sweep works by section (main block, function row, navigation keys, arrow
+keys, numpad), so it fits a full-size board, a TKL, a 60% or a laptop as well
+as a standalone numpad or macro pad. You do not have to say what you have:
+once you press a third of the keys of a section, the whole section is
+checked, and a section you never touched is listed as not tested instead of
+as dead. The sweep ends by itself 10 s after the last key when every section
+you started is complete, or when only keys are left that many keyboards do
+not have (the second Windows key, Menu, Right Ctrl, a Chromebook's missing
+Caps Lock). If more is missing it waits, and lists the missing keys
+for you to press again.
+
+Telling the app the size (Settings > Keyboard Size, or `--size`) makes it
+stricter: then every section that size has must work, and one that does
+nothing at all is a finding.
+
+| `--size` | Keyboard |
+|----------|----------|
+| `auto` | Work it out from the keys pressed (default) |
+| `full` / `96` | Full size, or 96%/1800 with a numpad squeezed in |
+| `tkl` / `75` / `65` / `60` | Without a numpad, down to no function row, navigation or arrow keys |
+| `laptop` | Function row and arrows, no navigation block |
+| `numpad` | A numpad on its own |
+
+#### Any layout or language
+
+ANSI, ISO, JIS (Japanese), ABNT2 (Brazilian) and KS (Korean) keyboards are
+told apart by the keys they have. The first guess comes from the system
+settings (X11, GNOME, KDE, the Linux console, macOS or Windows) and is
+corrected as soon as you press a key the guessed layout does not have.
+`--layout ansi|iso|jis|abnt2|ks` or Settings > Keyboard Layout sets it.
+
+Keys are named after what is printed on them, so on a German keyboard a dead
+key next to left Shift reads "Y", not "Z". The names follow the system's
+language; `--legends de` (or `fr`, `gb`, `es`, `jp`, ...; an unknown value
+prints the list) or Settings > Key Labels sets another.
 
 While the auto test runs every key is treated as test input, so `q`, `r`,
 `Esc` and the other shortcuts can be verified like any other key. `Ctrl+N`
@@ -232,6 +270,9 @@ Default configuration values (in `src/config.rs`):
 | `stickiness.stuck_threshold_ms` | 2000 | Time before key is considered stuck |
 | `hold_release.bounce_window_ms` | 20 | A same-key press this soon after its release is checked for bounce (20-40, also in Settings; older 5 ms values load as 20) |
 | `ui.refresh_rate_hz` | 60 | UI refresh rate |
+| `keyboard.size` | `"auto"` | Which sections the keyboard has: `auto`, `full`, `96`, `tkl`, `75`, `65`, `60`, `laptop`, `numpad` (`--size` overrides) |
+| `keyboard.layout` | `"auto"` | `auto`, `ansi`, `iso`, `jis`, `abnt2`, `ks` (`--layout` overrides) |
+| `keyboard.legends` | `""` | Language printed on the keys, as an xkb name such as `"de"`, `"fr"` or `"ch:fr"`; empty follows the system (`--legends` overrides) |
 
 Out-of-range values in a hand-edited `config.toml` are clamped when it is
 loaded (for example `ui.refresh_rate_hz` to 10-240 Hz,
