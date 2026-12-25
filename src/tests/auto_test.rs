@@ -1606,8 +1606,14 @@ impl AutoTest {
                             "{} {}",
                             s.title(),
                             match o {
+                                // It ran its course, which is no pass
+                                StepOutcome::Passed
+                                    if *s == StepKind::Idle && !self.phantom_events.is_empty() =>
+                                {
+                                    "! (keys arrived)"
+                                }
                                 StepOutcome::Passed => "✓",
-                                StepOutcome::TimedOut => "⏱",
+                                StepOutcome::TimedOut => "timed out",
                                 StepOutcome::Skipped => "skipped",
                                 StepOutcome::Unsupported => "n/a",
                                 StepOutcome::Aborted => "aborted",
@@ -2575,6 +2581,30 @@ mod tests {
             .unwrap();
         assert_eq!(f.severity, Severity::Info);
         assert_eq!(f.detail, "Keys: A");
+    }
+
+    #[test]
+    fn the_steps_row_says_how_each_step_ended() {
+        let steps = |phantom: bool| {
+            let mut t = AutoTest::new(InputSource::Evdev);
+            let t0 = Instant::now();
+            t.start_at(t0);
+            if phantom {
+                t.process_event(&evt(30, KeyEventType::Press, t0, 0));
+            }
+            t.tick_at(t0 + IDLE_DURATION);
+            t.tick_at(t0 + Duration::from_secs(600));
+            assert_eq!(t.current_step(), Some(StepKind::Hold));
+            t.abort();
+            let rows = t.results(&[]);
+            rows.into_iter().find(|r| r.label == "Steps").unwrap().value
+        };
+        let clean = steps(false);
+        assert!(clean.starts_with("Idle check \u{2713}, "), "{clean}");
+        assert!(clean.contains("Key sweep timed out"), "{clean}");
+        // Input nobody made is no pass
+        let phantom = steps(true);
+        assert!(phantom.starts_with("Idle check ! (keys"), "{phantom}");
     }
 
     #[test]

@@ -50,16 +50,16 @@ impl ThemeColors {
         Self {
             bg: Color::Rgb(22, 22, 30),
             fg: Color::Rgb(200, 200, 210),
-            dim: Color::Rgb(90, 90, 110),
+            dim: Color::Rgb(125, 125, 145),
             cyan: Color::Rgb(80, 200, 220),
             green: Color::Rgb(80, 200, 120),
             yellow: Color::Rgb(240, 180, 80),
             red: Color::Rgb(240, 90, 100),
             key_off: Color::Rgb(40, 40, 50),
             key_on: Color::Rgb(80, 200, 120),
-            key_used: Color::Rgb(55, 55, 70),
+            key_used: Color::Rgb(62, 72, 120),
             key_verified: Color::Rgb(40, 95, 70),
-            key_text: Color::Rgb(180, 180, 190),
+            key_text: Color::Rgb(205, 205, 215),
             key_text_on: Color::Rgb(20, 20, 25),
         }
     }
@@ -69,15 +69,15 @@ impl ThemeColors {
         Self {
             bg: Color::Rgb(245, 245, 248),
             fg: Color::Rgb(30, 30, 40),
-            dim: Color::Rgb(130, 130, 150),
+            dim: Color::Rgb(100, 100, 120),
             cyan: Color::Rgb(0, 130, 160),
             green: Color::Rgb(30, 150, 70),
             yellow: Color::Rgb(180, 120, 0),
             red: Color::Rgb(200, 50, 60),
             key_off: Color::Rgb(220, 220, 228),
             key_on: Color::Rgb(30, 150, 70),
-            key_used: Color::Rgb(200, 200, 212),
-            key_verified: Color::Rgb(170, 220, 185),
+            key_used: Color::Rgb(170, 190, 240),
+            key_verified: Color::Rgb(130, 200, 150),
             key_text: Color::Rgb(50, 50, 60),
             key_text_on: Color::Rgb(255, 255, 255),
         }
@@ -109,5 +109,53 @@ mod tests {
 
         // Dark and light should have different backgrounds
         assert_ne!(dark.bg, light.bg);
+    }
+
+    /// The contrast ratio of two colours as WCAG defines it: 1 to 21.
+    fn contrast(a: Color, b: Color) -> f64 {
+        let luminance = |color| {
+            let Color::Rgb(r, g, b) = color else {
+                panic!("not an RGB colour");
+            };
+            let channel = |c: u8| {
+                let c = f64::from(c) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn text_is_readable_and_key_colours_can_be_told_apart() {
+        for c in [ThemeColors::dark(), ThemeColors::light()] {
+            for (text, behind) in [
+                (c.fg, c.bg),
+                (c.dim, c.bg),
+                (c.key_text, c.key_off),
+                (c.key_text, c.key_used),
+                (c.key_text, c.key_verified),
+                (c.key_text_on, c.key_on),
+                (c.key_text_on, c.red),
+            ] {
+                let ratio = contrast(text, behind);
+                assert!(ratio >= 3.5, "{text:?} on {behind:?}: {ratio:.1}");
+            }
+            // A key pressed before from one not pressed yet, and so on
+            for (a, b) in [
+                (c.key_off, c.key_used),
+                (c.key_off, c.key_verified),
+                (c.key_verified, c.key_on),
+                (c.key_verified, c.red),
+            ] {
+                let ratio = contrast(a, b);
+                assert!(ratio >= 1.2, "{a:?} beside {b:?}: {ratio:.1}");
+            }
+        }
     }
 }

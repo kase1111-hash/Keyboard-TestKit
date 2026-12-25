@@ -353,6 +353,38 @@ impl Default for HoldReleaseTest {
     }
 }
 
+impl HoldReleaseTest {
+    /// List the keys that bounced, judged like the bounce finding: faults
+    /// first.
+    fn push_bouncy_keys(&self, results: &mut Vec<TestResult>) {
+        let mut bouncy: Vec<(&KeyCode, &KeyHoldStats)> = self
+            .key_stats
+            .iter()
+            .filter(|(_, stats)| stats.bounce_count > 0)
+            .collect();
+        bouncy.sort_by_key(|(key, stats)| {
+            (
+                !stats.bounce_is_fault(),
+                std::cmp::Reverse(stats.bounce_count),
+                key.0,
+            )
+        });
+        if bouncy.is_empty() {
+            return;
+        }
+        results.push(TestResult::warning("--- Bouncy Keys ---", ""));
+        for (key, stats) in bouncy {
+            let label = format!("  {}", key_name(*key));
+            results.push(if stats.bounce_is_fault() {
+                TestResult::error(label, stats.bounce_summary())
+            } else {
+                TestResult::warning(label, stats.bounce_summary())
+            });
+        }
+        results.push(TestResult::info("", ""));
+    }
+}
+
 impl KeyboardTest for HoldReleaseTest {
     fn name(&self) -> &'static str {
         "Hold & Release Test"
@@ -476,30 +508,20 @@ impl KeyboardTest for HoldReleaseTest {
         } else {
             " (approximate: no key releases)"
         };
-        let mut results = Vec::new();
+        let mut results = vec![
+            // Tooltip: Explain what this test measures
+            TestResult::info("--- What This Measures ---", ""),
+            TestResult::info("Tests key hold/release and", "detects switch bounce"),
+            TestResult::info("Bounce = one keystroke that", "registers twice (chatter)"),
+            TestResult::info("Look for: 0 bounces, stable", "hold times, clean releases"),
+            TestResult::info("", ""),
+        ];
 
-        // Tooltip: Explain what this test measures
-        results.push(TestResult::info("--- What This Measures ---", ""));
-        results.push(TestResult::info(
-            "Tests key hold/release and",
-            "detects switch bounce",
-        ));
-        results.push(TestResult::info(
-            "Bounce = one keystroke that",
-            "registers twice (chatter)",
-        ));
-        results.push(TestResult::info(
-            "Look for: 0 bounces, stable",
-            "hold times, clean releases",
-        ));
-        results.push(TestResult::info("", ""));
-
-        results.push(TestResult::info(
+        // Bounce detection results: the answer first, then which keys
+        let total = TestResult::info(
             "Total Presses",
             format!("{}{}", self.total_presses, approximate),
-        ));
-
-        // Bounce detection results
+        );
         if !self.precise_timestamps {
             results.push(TestResult::info("Bounces Detected", "n/a (terminal input)"));
             results.push(TestResult::info(
@@ -510,6 +532,7 @@ impl KeyboardTest for HoldReleaseTest {
                 "bounce checks need",
                 "evdev (Linux, sudo/input group)",
             ));
+            results.push(total);
         } else {
             if self.total_presses == 0 {
                 results.push(TestResult::info("Bounces Detected", "not tested yet"));
@@ -537,6 +560,8 @@ impl KeyboardTest for HoldReleaseTest {
                     format!("{}", self.total_bounces),
                 ));
             }
+            self.push_bouncy_keys(&mut results);
+            results.push(total);
             results.push(TestResult::info(
                 "Bounce Window",
                 format!(
@@ -581,38 +606,12 @@ impl KeyboardTest for HoldReleaseTest {
             ));
         }
 
-        // Bouncy keys, judged like the bounce finding: faults first
-        let mut bouncy: Vec<(&KeyCode, &KeyHoldStats)> = self
-            .key_stats
-            .iter()
-            .filter(|(_, stats)| stats.bounce_count > 0)
-            .collect();
-        bouncy.sort_by_key(|(key, stats)| {
-            (
-                !stats.bounce_is_fault(),
-                std::cmp::Reverse(stats.bounce_count),
-                key.0,
-            )
-        });
-        if !bouncy.is_empty() {
-            results.push(TestResult::warning("--- Bouncy Keys ---", ""));
-            for (key, stats) in bouncy.iter().take(5) {
-                let key_name = key_name(**key);
-                let label = format!("  {}", key_name);
-                results.push(if stats.bounce_is_fault() {
-                    TestResult::error(label, stats.bounce_summary())
-                } else {
-                    TestResult::warning(label, stats.bounce_summary())
-                });
-            }
-        }
-
         // Currently held keys
         let held = self.held_keys();
         if !held.is_empty() {
             results.push(TestResult::info("--- Held Keys ---", ""));
-            for (key, duration) in held.iter().take(5) {
-                let key_name = key_name(*key);
+            for (key, duration) in held {
+                let key_name = key_name(key);
                 results.push(TestResult::info(
                     format!("  {}", key_name),
                     format!("{:.2}s", duration.as_secs_f64()),
@@ -1133,8 +1132,8 @@ mod tests {
 
     #[test]
     fn the_faulty_keys_are_listed_first() {
-        // Six keys bounced once and one twice: the view lists five, and the
-        // one that is a fault is among them whatever the map order
+        // Six keys bounced once and one twice: the view lists them all, the
+        // one that is a fault first whatever the map order
         let mut test = HoldReleaseTest::default();
         let t0 = Instant::now();
         let chatter = [(0, true), (80, false), (82, true), (85, false)];
@@ -1156,7 +1155,7 @@ mod tests {
             .skip(1)
             .take_while(|r| r.label.starts_with("  "))
             .collect();
-        assert_eq!(listed.len(), 5, "{:?}", listed);
+        assert_eq!(listed.len(), 7, "{:?}", listed);
         assert_eq!(listed[0].label, format!("  {}", key_name(KeyCode(22))));
         assert_eq!(listed[0].status, ResultStatus::Error);
         assert!(listed[1..]
