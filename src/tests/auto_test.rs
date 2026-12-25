@@ -392,6 +392,8 @@ pub struct AutoTest {
     idle_pressed: HashSet<KeyCode>,
     /// The keys the keyboard may have, by section
     plan: Vec<SectionPlan>,
+    /// The layout the plan is for, if it is only a guess
+    guessed_layout: Option<KeyboardLayout>,
     /// Keys of the sections the keyboard is known to have that the input
     /// source can report: what the sweep waits for
     expected_keys: Vec<KeyCode>,
@@ -438,6 +440,7 @@ impl AutoTest {
             phantom_events: Vec::new(),
             idle_pressed: HashSet::new(),
             plan: key_plan(KeyboardLayout::Ansi, false, FormFactor::Auto),
+            guessed_layout: None,
             expected_keys: Vec::new(),
             seen_keys: HashSet::new(),
             releases_seen: false,
@@ -474,6 +477,12 @@ impl AutoTest {
     pub fn set_key_plan(&mut self, plan: Vec<SectionPlan>) {
         self.plan = plan;
         self.filter_expected_keys();
+    }
+
+    /// Say that the key plan is for a guessed layout, so that the report can
+    /// name the key it may have left out.
+    pub fn set_guessed_layout(&mut self, layout: Option<KeyboardLayout>) {
+        self.guessed_layout = layout;
     }
 
     /// Set a plain list of keys to check, all on a keyboard known to have
@@ -541,6 +550,10 @@ impl AutoTest {
 
     /// How much of each section the sweep has verified.
     pub fn coverage(&self) -> Vec<SectionCoverage> {
+        // Japanese Apple keyboards have these two instead of Henkan & co.
+        let apple_jis = [122, 123]
+            .iter()
+            .any(|k| self.seen_keys.contains(&KeyCode(*k)));
         // Without a function row, Esc usually sits where the grave key is
         let no_function_row = self.plan.iter().any(|s| {
             s.section == KeySection::FunctionRow && !s.expected && !self.section_started(s)
@@ -554,9 +567,11 @@ impl AutoTest {
                     .copied()
                     .filter(|k| !self.seen_keys.contains(k))
                     .collect();
-                let (may_lack, required) = missing
-                    .iter()
-                    .partition(|k| plan.may_lack.contains(k) || (no_function_row && **k == GRAVE));
+                let (may_lack, required) = missing.iter().partition(|k| {
+                    plan.may_lack.contains(k)
+                        || (no_function_row && **k == GRAVE)
+                        || (apple_jis && matches!(k.0, 92..=94))
+                });
                 SectionCoverage {
                     section: plan.section,
                     expected: plan.expected,
@@ -1080,6 +1095,27 @@ impl AutoTest {
                 &self.coverage(),
                 &held_down,
             ));
+            // Pressing the key would have corrected the guess; a dead one
+            // goes unnoticed unless the user is told to look for it
+            if let Some(layout) = self.guessed_layout.filter(|l| !l.has_iso_key()) {
+                if self.input_source == InputSource::Evdev && self.sweep_seen_count() > 0 {
+                    findings.push(Finding::new(
+                        Severity::Info,
+                        "Not checked",
+                        format!(
+                            "The key between left Shift and {}, if there is one",
+                            key_name(KeyCode(44))
+                        ),
+                        format!(
+                            "The keyboard was taken for {}, which has none, and no such key \
+                             registered.",
+                            layout.name()
+                        ),
+                        "If your keyboard has one and you pressed it, it is dead. Settings has \
+                         the layout to expect.",
+                    ));
+                }
+            }
             let unreportable = self.unreportable_keys();
             if !unreportable.is_empty() {
                 findings.push(
@@ -4020,6 +4056,42 @@ mod tests {
                 assert_eq!(named.severity, severity, "{layout:?} {dead} {setting:?}");
             }
         }
+    }
+
+    #[test]
+    fn japanese_apple_keyboards_lack_henkan_without_a_fault() {
+        let mut keys = keys_of(KeyboardLayout::Jis, FormFactor::Full);
+        keys.retain(|k| !(92..=94).contains(k));
+        keys.extend([122, 123]);
+        let (_, findings, _) = sweep((KeyboardLayout::Jis, FormFactor::Full), &keys);
+        assert!(!findings.iter().any(Finding::is_issue), "{findings:?}");
+    }
+
+    #[test]
+    fn a_guessed_layout_names_the_key_it_may_have_missed() {
+        // A dead key 86 on an ISO keyboard taken for ANSI
+        let mut t = AutoTest::new(InputSource::Evdev);
+        t.set_key_plan(key_plan(KeyboardLayout::Ansi, false, FormFactor::Auto));
+        t.set_guessed_layout(Some(KeyboardLayout::Ansi));
+        let t0 = Instant::now();
+        t.start_at(t0);
+        t.tick_at(t0 + IDLE_DURATION);
+        let at = t0 + Duration::from_secs(4);
+        for k in keys_of(KeyboardLayout::Ansi, FormFactor::Full) {
+            t.process_event(&evt(k, KeyEventType::Press, at, 0));
+        }
+        t.tick_at(at);
+        let parts = ctx_parts();
+        let noted = |t: &AutoTest| {
+            t.analyze(&ctx!(parts))
+                .iter()
+                .any(|f| f.title.contains("between left Shift and Z") && !f.is_issue())
+        };
+        assert!(noted(&t));
+        t.set_guessed_layout(None);
+        assert!(!noted(&t));
+        t.set_guessed_layout(Some(KeyboardLayout::Iso));
+        assert!(!noted(&t));
     }
 
     #[test]

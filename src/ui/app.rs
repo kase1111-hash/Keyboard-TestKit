@@ -9,7 +9,8 @@ use crate::config::{
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::remap::FnKeyMode;
 use crate::keyboard::{
-    key_plan, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse, Legend, SystemKeyboard,
+    key_plan, FormFactor, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse, Legend,
+    SystemKeyboard,
 };
 use crate::report::{ReportInput, SessionReport};
 use crate::tests::{
@@ -445,6 +446,9 @@ impl App {
             keyboard.layout.layout().is_some(),
             keyboard.size,
         ));
+        let guessed = keyboard.layout.layout().is_none() && keyboard.size != FormFactor::Numpad;
+        self.auto_test
+            .set_guessed_layout(guessed.then_some(self.keyboard_layout));
     }
 
     /// Correct the guessed layout when a key is pressed that a keyboard with

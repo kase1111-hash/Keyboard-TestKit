@@ -151,6 +151,12 @@ fn system_names() -> Option<LayoutNames> {
             sources.extend(output_of("gsettings", &args).and_then(|(out, _)| parse_gnome(&out)));
         }
     }
+    // KDE Plasma, also read for the user behind sudo
+    if let Some(contents) = crate::config::platform_config_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("kxkbrc")).ok())
+    {
+        sources.push(parse_kde(&contents));
+    }
     if let Ok(contents) = std::fs::read_to_string("/etc/default/keyboard") {
         sources.push(parse_keyboard_config(&contents));
     }
@@ -241,6 +247,20 @@ fn console_keymap(name: &str) -> String {
         other => other,
     }
     .to_string()
+}
+
+/// KDE's kxkbrc: `Use=true`, `LayoutList=de,us`, `VariantList=nodeadkeys,`.
+/// Without `Use`, Plasma leaves the layout to the system.
+#[cfg(any(target_os = "linux", test))]
+fn parse_kde(contents: &str) -> LayoutNames {
+    if field(contents, "Use=") != "true" {
+        return LayoutNames::default();
+    }
+    LayoutNames::new(
+        field(contents, "LayoutList="),
+        field(contents, "VariantList="),
+        field(contents, "Model="),
+    )
 }
 
 /// GNOME's list of input sources: `[('xkb', 'cz+qwerty'), ('xkb', 'us')]`.
@@ -479,6 +499,14 @@ mod tests {
         let out = "[('xkb', 'cz+qwerty'), ('ibus', 'anthy'), ('xkb', 'us')]\n";
         assert_eq!(parse_gnome(out).unwrap().layouts, ["cz:qwerty", "us"]);
         assert_eq!(parse_gnome("@a(ss) []\n"), None);
+    }
+
+    #[test]
+    fn kde_layouts_are_read_if_they_are_in_use() {
+        let rc = "[Layout]\nLayoutList=fr,us\nModel=pc105\nUse=true\nVariantList=oss,\n";
+        assert_eq!(parse_kde(rc).layouts, ["fr:oss", "us"]);
+        let rc = "[Layout]\nLayoutList=fr\nUse=false\n";
+        assert!(parse_kde(rc).layouts.is_empty());
     }
 
     #[test]

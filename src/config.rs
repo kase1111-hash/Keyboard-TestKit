@@ -109,7 +109,7 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
 }
 
 /// Get the platform-specific config directory without the `dirs` crate.
-fn platform_config_dir() -> Option<PathBuf> {
+pub(crate) fn platform_config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         linux_config_dir(
