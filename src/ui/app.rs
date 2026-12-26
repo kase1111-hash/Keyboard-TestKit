@@ -1029,10 +1029,14 @@ impl App {
     /// Say in the status line how the finished auto test went.
     fn set_completion_status(&mut self) {
         let issues = self.issue_count();
+        let run = match self.auto_test.skipped_steps().len() {
+            0 => "Auto test complete".to_string(),
+            n => format!("Auto test over, {n} step(s) skipped"),
+        };
         self.set_status(if issues == 0 {
-            format!("Auto test complete: no issues detected - {AFTER_RUN_HINT}")
+            format!("{run}: no issues detected - {AFTER_RUN_HINT}")
         } else {
-            format!("Auto test complete: {issues} issue(s) found - {AFTER_RUN_HINT}")
+            format!("{run}: {issues} issue(s) found - {AFTER_RUN_HINT}")
         });
     }
 
@@ -1539,11 +1543,16 @@ impl App {
         let issues = self.issue_count();
         let complete = self.auto_test.is_complete();
         let checked: usize = self.auto_test.coverage().iter().map(|c| c.verified).sum();
+        let skipped = self.auto_test.skipped_steps().len();
+        let run = match skipped {
+            0 => "auto test complete".to_string(),
+            n => format!("{n} auto-test step(s) skipped"),
+        };
         // Warnings are worded as conditions (a sleeping wireless keyboard, a
         // key the laptop does not have): only a Critical finding is red. And
         // no issue is good news only once the keys were checked.
         let issue_status = match issues_status(&self.findings) {
-            ResultStatus::Ok if !complete || checked == 0 => ResultStatus::Info,
+            ResultStatus::Ok if !complete || checked == 0 || skipped > 0 => ResultStatus::Info,
             status => status,
         };
         let mut results = vec![TestResult::new(
@@ -1552,11 +1561,11 @@ impl App {
                 format!("{issues} so far (auto test running)")
             } else if complete && issues == 0 {
                 match checked {
-                    0 => "none, but no key was checked (auto test complete)".to_string(),
-                    n => format!("none in the {n} keys checked (auto test complete)"),
+                    0 => format!("none, but no key was checked ({run})"),
+                    n => format!("none in the {n} keys checked ({run})"),
                 }
             } else if complete {
-                format!("{issues} (auto test complete)")
+                format!("{issues} ({run})")
             } else if issues == 0 {
                 "none yet: press A for the full auto test".to_string()
             } else {
@@ -2359,8 +2368,11 @@ mod tests {
             app.skip_auto_step();
         }
         let (status, value) = issues(&mut app);
-        assert_eq!(status, ResultStatus::Ok, "{value}");
-        assert!(value.starts_with("none in the 1 keys checked"), "{value}");
+        assert_eq!(status, ResultStatus::Info, "{value}");
+        assert_eq!(
+            value,
+            "none in the 1 keys checked (5 auto-test step(s) skipped)"
+        );
     }
 
     #[test]

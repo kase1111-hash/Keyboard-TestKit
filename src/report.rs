@@ -728,6 +728,9 @@ fn result_text(issues: u32, total_events: u64, auto_test: &AutoTestInfo, keys: u
         "complete" if keys == 0 => {
             format!("{found}, but no key was tested{missed}")
         }
+        "complete" if auto_test.steps.iter().any(|s| s.outcome == "skipped") => format!(
+            "{found}, but the auto test is not complete: {keys} key{plural} registered{missed}"
+        ),
         "complete" => {
             format!("{found}: auto test complete, {keys} key{plural} registered{missed}")
         }
@@ -1519,6 +1522,15 @@ mod tests {
         assert!(
             result_text(0, 0, &run("complete", &[("Key sweep", "skipped")]), 0)
                 .contains("but no key was tested")
+        );
+        let skipped = run(
+            "complete",
+            &[("Key sweep", "completed"), ("Rollover", "skipped")],
+        );
+        assert_eq!(
+            result_text(0, 90, &skipped, 45),
+            "No issues found, but the auto test is not complete: 45 keys registered. Not covered: \
+             Rollover skipped"
         );
         assert_eq!(
             result_text(

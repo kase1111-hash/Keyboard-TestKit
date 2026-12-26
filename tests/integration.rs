@@ -799,7 +799,7 @@ fn auto_test_skip_all_steps_completes_run() {
     let dash = app.current_results();
     assert!(dash
         .iter()
-        .any(|r| r.label == "Issues Found" && r.value.contains("auto test complete")));
+        .any(|r| r.label == "Issues Found" && r.value.contains("5 auto-test step(s) skipped")));
 }
 
 #[test]

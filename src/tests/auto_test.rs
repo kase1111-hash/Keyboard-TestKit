@@ -970,7 +970,13 @@ impl AutoTest {
 
     fn skip_step_at(&mut self, now: Instant) {
         if let Some(step) = self.current_step() {
-            self.finish_step(step, StepOutcome::Skipped, now);
+            // Going on without the settle time misses nothing
+            let outcome = if step == StepKind::Sweep && self.sweep_only_settling() {
+                StepOutcome::Passed
+            } else {
+                StepOutcome::Skipped
+            };
+            self.finish_step(step, outcome, now);
         }
     }
 
@@ -1100,6 +1106,16 @@ impl AutoTest {
             }
         }
         Some(latest + wait)
+    }
+
+    /// Whether every section the keyboard has is checked, so that the sweep
+    /// only waits for the user to be done.
+    fn sweep_only_settling(&self) -> bool {
+        let coverage = self.coverage();
+        coverage.iter().any(|c| c.verified > 0 && c.swept())
+            && coverage
+                .iter()
+                .all(|c| c.required.is_empty() || (c.verified == 0 && !c.expected))
     }
 
     /// When the current step times out. The sweep is extended while keys
@@ -2100,13 +2116,32 @@ impl AutoTest {
         rows
     }
 
+    /// The steps of a finished run the user skipped: "complete" would claim
+    /// too much then.
+    pub fn skipped_steps(&self) -> Vec<StepKind> {
+        self.outcomes
+            .iter()
+            .filter(|(_, outcome)| *outcome == StepOutcome::Skipped)
+            .map(|(step, _)| *step)
+            .collect()
+    }
+
     /// The verdict on a complete run without issues: what it covers.
     pub fn clean_run_summary(&self) -> String {
         let verified: usize = self.coverage().iter().map(|c| c.verified).sum();
+        let skipped = self.skipped_steps();
         if verified == 0 {
             // Every key skipped: the run says nothing about the keys
             return "Auto test complete: no issues detected, but no key was checked in the sweep"
                 .to_string();
+        }
+        if !skipped.is_empty() {
+            let steps: Vec<&str> = skipped.iter().map(StepKind::title).collect();
+            return format!(
+                "No issues detected in the {verified} keys checked, but the test is not complete: \
+                 skipped {}",
+                steps.join(", ")
+            );
         }
         format!("Auto test complete: no issues detected in the {verified} keys checked")
     }
@@ -2533,7 +2568,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
                     },
                     "Not registered",
                     format!(
-                        "{} key(s) that most keyboards have never registered",
+                        "{} key(s) never registered that most keyboards have",
                         common.len()
                     ),
                     format!("Keys: {}", key_list(common.iter().copied())),
@@ -3916,6 +3951,27 @@ mod tests {
         let findings = t.analyze(&ctx!(parts));
         let dead = findings.iter().find(|f| f.category == "Dead keys").unwrap();
         assert!(dead.title.starts_with("2 key(s)"), "{}", dead.title);
+    }
+
+    #[test]
+    fn a_sweep_left_with_every_key_checked_was_not_skipped() {
+        let run = |pressed: &[u16]| {
+            let mut t = AutoTest::new(InputSource::Evdev);
+            t.set_expected_keys(vec![KeyCode(30), KeyCode(31)]);
+            let t0 = Instant::now();
+            t.start_at(t0);
+            t.tick_at(t0 + IDLE_DURATION);
+            let at = t0 + Duration::from_secs(4);
+            for key in pressed {
+                t.process_event(&KeyEvent::new(KeyCode(*key), KeyEventType::Press, at, 0));
+                t.process_event(&KeyEvent::new(KeyCode(*key), KeyEventType::Release, at, 0));
+            }
+            t.skip_step_at(at + Duration::from_secs(1));
+            t.skipped_steps()
+        };
+        assert_eq!(run(&[30, 31]), []);
+        assert_eq!(run(&[30]), [StepKind::Sweep]);
+        assert_eq!(run(&[]), [StepKind::Sweep]);
     }
 
     #[test]
