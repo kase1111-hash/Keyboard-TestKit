@@ -396,3 +396,39 @@ fn half_a_keyboard_is_reported_by_the_keys_that_were_pressed() {
         .clean_run_summary()
         .contains(&format!("{keys} keys")));
 }
+
+#[test]
+fn the_keys_of_a_pad_are_listed_without_those_of_the_keyboard_beside_it() {
+    let mut config = keyboard_testkit::Config::default();
+    config.keyboard.size = keyboard_testkit::keyboard::FormFactor::Pad;
+    let mut app = App::new(config);
+    app.set_input_source(InputSource::Evdev);
+    app.start_auto_test();
+    let mut now = Instant::now() + IDLE_DURATION;
+    app.auto_test.tick_at(now);
+    // F13-F15, a key that sends Win+D, then Ctrl+N on the other keyboard
+    for key in [183, 184, 185] {
+        now += Duration::from_millis(300);
+        tap_at(&mut app, key, now);
+    }
+    now += Duration::from_millis(300);
+    for (key, kind, after) in [
+        (125, KeyEventType::Press, 0),
+        (32, KeyEventType::Press, 1),
+        (32, KeyEventType::Release, 80),
+        (125, KeyEventType::Release, 81),
+        (29, KeyEventType::Press, 700),
+        (49, KeyEventType::Press, 900),
+    ] {
+        app.process_event(&event(key, kind, now + Duration::from_millis(after)));
+    }
+    while app.auto_test_running() {
+        app.skip_auto_step();
+    }
+    app.refresh_findings();
+    let report = json(&app);
+    assert_eq!(
+        names(&report["keys"]["other"]),
+        ["D", "LeftMeta", "F13", "F14", "F15"]
+    );
+}

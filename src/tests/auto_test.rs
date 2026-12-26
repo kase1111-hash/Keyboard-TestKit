@@ -678,6 +678,12 @@ impl AutoTest {
 
     /// How much of each section the sweep has verified.
     pub fn coverage(&self) -> Vec<SectionCoverage> {
+        self.coverage_knowing(&HashSet::new())
+    }
+
+    /// [`AutoTest::coverage`], where keys that `registered` at another time
+    /// say what the keyboard has too: with Pause it has Print Screen.
+    fn coverage_knowing(&self, registered: &HashSet<KeyCode>) -> Vec<SectionCoverage> {
         // Japanese Apple keyboards have these two instead of Henkan & co.
         let apple_jis = [122, 123]
             .iter()
@@ -695,7 +701,14 @@ impl AutoTest {
                     .copied()
                     .filter(|k| !self.seen_keys.contains(k))
                     .collect();
-                let lacked = plan.lacked(&missing);
+                let mut absent = missing.clone();
+                absent.retain(|k| !registered.contains(k));
+                if self.input_source != InputSource::Evdev {
+                    // The desktop may keep Print Screen to itself, whichever
+                    // keys there are besides
+                    absent.extend(plan.may_lack.iter().filter(|k| **k != INSERT));
+                }
+                let lacked = plan.lacked(&absent);
                 let (may_lack, required) = missing.iter().partition(|k| {
                     lacked.contains(k)
                         || (no_function_row && **k == GRAVE)
@@ -734,6 +747,13 @@ impl AutoTest {
     /// Keys verified so far in the sweep step.
     pub fn verified_keys(&self) -> &HashSet<KeyCode> {
         &self.seen_keys
+    }
+
+    /// Whether `key` registered in the sweep, be it as part of a shortcut that
+    /// another key sent.
+    pub fn arrived_in_sweep(&self, key: KeyCode) -> bool {
+        let sent = |chord: &Chord| chord.keys().contains(&key);
+        self.seen_keys.contains(&key) || self.sweep_chords.iter().any(sent)
     }
 
     /// Current lifecycle state.
@@ -996,6 +1016,7 @@ impl AutoTest {
     pub fn abort(&mut self) {
         if self.state == AutoTestState::Running {
             if let Some(step) = self.current_step() {
+                self.forget_command_on_a_pad(step);
                 self.outcomes.push((step, StepOutcome::Aborted));
             }
             self.state = AutoTestState::Aborted;
@@ -1010,6 +1031,7 @@ impl AutoTest {
 
     fn skip_step_at(&mut self, now: Instant) {
         if let Some(step) = self.current_step() {
+            self.forget_command_on_a_pad(step);
             // Going on without the settle time misses nothing
             let outcome = if step == StepKind::Sweep && self.sweep_only_settling() {
                 StepOutcome::Passed
@@ -1017,6 +1039,24 @@ impl AutoTest {
                 StepOutcome::Skipped
             };
             self.finish_step(step, outcome, now);
+        }
+    }
+
+    /// Take the Ctrl+N or Ctrl+C that ends the sweep of a pad out of the list
+    /// of its keys: hardly a pad has them, so they come from another keyboard.
+    fn forget_command_on_a_pad(&mut self, step: StepKind) {
+        if step != StepKind::Sweep || self.size != FormFactor::Pad {
+            return;
+        }
+        let ctrl = [keymap::KEY_LCTRL, keymap::KEY_RCTRL];
+        let Some(since) = ctrl.iter().filter_map(|k| self.sweep_down.get(k)).min() else {
+            return;
+        };
+        for (key, at) in &self.sweep_down {
+            // (Not a key that was also pressed for the sweep)
+            if at >= since && self.sweep_presses.get(key) == Some(&1) {
+                self.seen_keys.remove(key);
+            }
         }
     }
 
@@ -1547,7 +1587,7 @@ impl AutoTest {
                         .map(|(k, _)| *k),
                 )
                 .collect();
-            let coverage = self.coverage();
+            let coverage = self.coverage_knowing(&registered);
             let other_keys = self.other_keys();
             let pad = self.size == FormFactor::Pad;
             if !other_keys.is_empty() && !pad {
@@ -2448,12 +2488,19 @@ impl SectionCoverage {
         (self.checkable / 10).max(2)
     }
 
+    /// How many keys registered, in the sweep or later, if `missing` are
+    /// those that never did.
+    fn registered(&self, missing: &[KeyCode]) -> usize {
+        let late = self.required.iter().filter(|k| !missing.contains(k));
+        self.verified + late.count()
+    }
+
     /// "Arrow keys: only 1 of 4 keys registered".
-    fn title(&self) -> String {
+    fn title(&self, missing: &[KeyCode]) -> String {
         format!(
             "{}: {} of {} keys registered",
             self.section.name(),
-            match self.verified {
+            match self.registered(missing) {
                 0 => "none".to_string(),
                 n => format!("only {n}"),
             },
@@ -2562,7 +2609,26 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     let size_unknown = size == FormFactor::Auto;
     let verified: usize = coverage.iter().map(|c| c.verified).sum();
     if verified == 0 && (pad || coverage.iter().any(|c| c.checkable > 0)) {
-        findings.push(if others_seen {
+        // Keys that other sizes have
+        let standard = |k: &KeyCode| reading_order(*k).0 != usize::MAX;
+        findings.push(if !size_unknown && others.iter().any(standard) {
+            Finding::new(
+                if cut_short {
+                    Severity::Info
+                } else {
+                    Severity::Warning
+                },
+                "Not registered",
+                "None of the keys to check registered, only others did",
+                format!(
+                    "The chosen size ({}) has none of the keys that registered.",
+                    size.name()
+                ),
+                "Choose the size of your keyboard under Settings and run the auto test again. If \
+                 the size is right and you pressed the keys, they do not work, or another \
+                 keyboard is being read (see Input on the Dashboard).",
+            )
+        } else if others_seen {
             // Expected of a macro pad. If the size was set, the keyboard has
             // the keys that are missing.
             Finding::new(
@@ -2631,14 +2697,16 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     }
 
     // F1-F12 may send media keys instead: on nearly every laptop, and
-    // wherever such keys did arrive
+    // wherever such keys did arrive (one alone is a knob's or a button's)
     let laptop = size == FormFactor::Laptop || (size_unknown && link == Link::Internal);
-    let media_keys = others.iter().any(|k| replaces_function_key(*k));
+    let media_keys = others.iter().filter(|k| replaces_function_key(**k)).count() > 1;
     let by_choice = outcome == StepOutcome::Skipped;
     let main_swept = coverage
         .iter()
         .any(|c| c.section == KeySection::Main && c.swept());
     let mut dead = Vec::new();
+    // Those and the ones that registered only after the sweep
+    let mut missed: Vec<KeyCode> = Vec::new();
     let mut unusual = Vec::new();
     let mut not_reached = Vec::new();
     // Sections with a finding of their own
@@ -2666,6 +2734,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         };
         if section.swept() && (!cut_short || section.given_up(&required, by_choice, seen)) {
             unusual.extend(may_lack);
+            missed.extend(&section.required);
             if media_row && required.len() > section.a_few() {
                 judge(Severity::Warning, &required);
             } else {
@@ -2716,11 +2785,25 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             let large = coverage.iter().any(|c| {
                 matches!(c.section, KeySection::FunctionRow | KeySection::Numpad) && c.swept()
             });
-            let smaller = smaller_size(&dead).filter(|(smaller, _)| {
-                !cut_short
-                    && matches!(size, FormFactor::Auto | FormFactor::Compact60)
-                    && (*smaller == FormFactor::Pad || !large)
-            });
+            // (A digit that arrives after the sweep may be on a layer, or
+            // from another keyboard: it makes no larger one of this)
+            let smaller = smaller_size(&missed)
+                .filter(|(smaller, _)| {
+                    let chosen_too_large = match size {
+                        FormFactor::Auto | FormFactor::Compact60 => {
+                            *smaller == FormFactor::Pad || !large
+                        }
+                        // Half of a split one
+                        FormFactor::Compact40 => *smaller == FormFactor::Pad,
+                        _ => false,
+                    };
+                    chosen_too_large && !cut_short
+                })
+                .map(|(smaller, mut lacked)| {
+                    lacked.retain(|k| dead.contains(k));
+                    (smaller, lacked)
+                })
+                .filter(|(_, lacked)| !lacked.is_empty());
             if let Some((smaller, mut lacked)) = smaller {
                 dead.retain(|k| !lacked.contains(k));
                 // (Caps Lock and the Windows key)
@@ -2785,7 +2868,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         .partition(|(section, _)| section.verified > 0);
     for (section, keys) in untouched {
         judged.push(section.section);
-        findings.push(not_reached_finding(section.title(), keys));
+        findings.push(not_reached_finding(section.title(&keys), keys));
     }
     let keys: Vec<KeyCode> = started.into_iter().flat_map(|(_, keys)| keys).collect();
     if !keys.is_empty() {
@@ -2865,7 +2948,7 @@ fn section_finding(
             ", and run the auto test again. If they still do not register, they are dead: look \
              for spill damage or a loose ribbon cable.",
         );
-    } else if section.verified == 0 {
+    } else if section.registered(missing) == 0 {
         advice.push_str(
             "If you pressed them, a whole part of the keyboard does not work: look for spill \
              damage or a loose ribbon cable.",
@@ -2892,7 +2975,7 @@ fn section_finding(
     Finding::new(
         severity,
         "Not registered",
-        section.title(),
+        section.title(missing),
         format!("Keys: {}", key_list(missing.iter().copied())),
         advice,
     )
@@ -7311,6 +7394,207 @@ mod tests {
                 .unwrap();
             assert!(list.advice.contains("terminal does not report"), "{list:?}");
             assert!(found[0].advice.contains("its size"));
+        }
+
+        // --- Keys pressed after the sweep ----------------------------------
+
+        /// The sweep over `pressed`, after which the user goes on and tries
+        /// `late` too.
+        fn sweep_and_try(size: F, pressed: &[u16], late: &[u16]) -> Vec<Finding> {
+            let (mut t, ..) = sweep((ANSI, size), pressed);
+            let mut parts = ctx_parts();
+            let mut at = t.sweep_ended.unwrap() + Duration::from_secs(2);
+            t.process_event(&evt(pressed[0], KeyEventType::Press, at, 0));
+            for k in late {
+                at += Duration::from_millis(300);
+                parts.8.process_event(&evt(*k, KeyEventType::Press, at, 0));
+            }
+            t.analyze(&ctx!(parts))
+        }
+
+        #[test]
+        fn digits_on_a_layer_tried_after_the_sweep_leave_a_small_keyboard_small() {
+            for late in [&[2u16][..], &[2, 3, 4], &NUMBER_ROW[1..11]] {
+                let findings = sweep_and_try(F::Auto, &forty(), late);
+                assert!(critical(&findings).is_empty(), "{late:?}: {findings:#?}");
+                let found = issues(&findings);
+                assert_eq!(found.len(), 1, "{late:?}: {findings:#?}");
+                assert_eq!(found[0].severity, Severity::Warning);
+                assert!(found[0].advice.contains("--size 40"), "{:?}", found[0]);
+                assert!(late.iter().all(|k| !found[0].keys.contains(&KeyCode(*k))));
+            }
+            // A larger one does not become a small one by it
+            let keys = without(&main_block(), &[3, 4, 5]);
+            let findings = sweep_and_try(F::Auto, &keys, &[4, 5]);
+            assert_eq!(critical(&findings), [3], "{findings:#?}");
+            // With all of them registered nothing is missing
+            let digits = &NUMBER_ROW[1..11];
+            let findings = sweep_and_try(F::Auto, &without(&main_block(), digits), digits);
+            assert!(issues(&findings).is_empty(), "{findings:#?}");
+        }
+
+        #[test]
+        fn keys_tried_after_the_sweep_say_which_others_there_are() {
+            for size in [F::Tkl, F::Full] {
+                let keys = keys_of(ANSI, size);
+                // With one of the system keys there are the others
+                for (late, dead) in [(&[70u16, 119][..], &[99u16][..]), (&[70, 99], &[119])] {
+                    let findings = sweep_and_try(size, &without(&keys, &SYSTEM_KEYS), late);
+                    assert_eq!(critical(&findings), dead, "{size:?}: {findings:#?}");
+                }
+                let findings = sweep_and_try(size, &without(&keys, &SYSTEM_KEYS), &[99]);
+                assert!(issues(&findings).is_empty(), "{size:?}: {findings:#?}");
+                // Insert is the only one missing, though Home was forgotten
+                let findings = sweep_and_try(size, &without(&keys, &[110, 102]), &[102]);
+                let found = issues(&findings);
+                assert_eq!(found.len(), 1, "{size:?}: {findings:#?}");
+                assert_eq!(found[0].severity, Severity::Warning);
+                assert_eq!(codes(found[0]), [110]);
+            }
+        }
+
+        #[test]
+        fn a_section_tried_after_the_sweep_is_counted_with_it() {
+            let keys = keys_of(ANSI, F::Tkl);
+            let findings = sweep_and_try(F::Tkl, &without(&keys, &FUNCTION_ROW), &[59, 60, 61]);
+            let found = naming(&findings, 88);
+            assert_eq!(found.title, "Function row: only 3 of 12 keys registered");
+            assert_eq!(found.keys.len(), 9);
+            let findings = sweep_and_try(F::Tkl, &without(&keys, &ARROWS), &[103]);
+            let found = naming(&findings, 106);
+            assert_eq!(found.title, "Arrow keys: only 1 of 4 keys registered");
+            assert!(!found.advice.contains("a whole part"), "{found:?}");
+        }
+
+        // --- Pads and halves with the command from another keyboard ---------
+
+        #[test]
+        fn ctrl_n_from_another_keyboard_is_no_key_of_a_pad() {
+            let command = |pressed: &[u16], ctrl: u16| [pressed, &[ctrl, 49]].concat();
+            for ctrl in [29, 97] {
+                let (t, findings) =
+                    left_with(AutoTest::skip_step, F::Pad, &command(&[183, 184], ctrl));
+                assert_eq!(t.outcome_of(StepKind::Sweep), Some(StepOutcome::Passed));
+                let list = findings.iter().find(|f| f.category == "Key coverage");
+                assert_eq!(list.unwrap().detail, "Registered: F13, F14.");
+                assert_eq!(t.checked_keys(), 2);
+                assert_eq!(t.rollover_target(), 2);
+            }
+            // Nothing was checked, so nothing passed
+            for stop in [AutoTest::skip_step as fn(&mut AutoTest), AutoTest::abort] {
+                let (t, _) = left_with(stop, F::Pad, &command(&[], 29));
+                assert_ne!(t.outcome_of(StepKind::Sweep), Some(StepOutcome::Passed));
+                assert_eq!(t.checked_keys(), 0);
+            }
+            // The half of a keyboard may have both, and a key may still be
+            // down
+            let mut t = AutoTest::new(InputSource::Evdev);
+            t.set_size(F::Pad);
+            let mut at = Instant::now() - Duration::from_secs(60);
+            t.start_at(at);
+            at += IDLE_DURATION;
+            t.tick_at(at);
+            for (key, kind) in [
+                (29, KeyEventType::Press),
+                (29, KeyEventType::Release),
+                (49, KeyEventType::Press),
+                (49, KeyEventType::Release),
+                (57, KeyEventType::Press),
+                (29, KeyEventType::Press),
+                (49, KeyEventType::Press),
+            ] {
+                at += Duration::from_millis(200);
+                t.process_event(&evt(key, kind, at, 0));
+            }
+            t.skip_step();
+            let keys = t.verified_keys().iter().map(|k| k.0);
+            assert_eq!(sorted(keys), [29, 49, 57]);
+        }
+
+        #[test]
+        fn half_a_keyboard_swept_as_a_forty_is_told_of_the_pad_size() {
+            let findings = sweep_and_go_on(F::Compact40, &left_half());
+            assert!(critical(&findings).is_empty(), "{findings:#?}");
+            let found = issues(&findings);
+            assert_eq!(found.len(), 1, "{findings:#?}");
+            assert!(found[0].advice.contains("--size pad"), "{:?}", found[0]);
+            // A dead key or row of one stays dead
+            for dead in [&[34u16][..], &[16, 17, 18, 19]] {
+                let findings = sweep_and_go_on(F::Compact40, &without(&forty(), dead));
+                assert_eq!(sorted(critical(&findings)), dead, "{findings:#?}");
+            }
+        }
+
+        // --- Other ---------------------------------------------------------
+
+        #[test]
+        fn keys_the_view_only_counted_are_not_given_up_on() {
+            // Right Ctrl is the last key of the main block, so that the user
+            // went past all the others, of which the view gave the number
+            for size in [F::Auto, F::Compact60] {
+                let findings = ctrl_n(size, &[&forty()[..], &[97]].concat());
+                assert!(issues(&findings).is_empty(), "{size:?}: {findings:#?}");
+                assert_eq!(naming(&findings, 6).severity, Severity::Info);
+            }
+        }
+
+        #[test]
+        fn a_wrong_size_is_not_blamed_on_keys_that_did_register() {
+            for (size, pressed) in [
+                (F::Compact60, &[71u16, 72, 73, 103][..]),
+                (F::Numpad, &[49, 50, 51]),
+                (F::Compact40, &[69, 71]),
+            ] {
+                let findings = sweep_and_go_on(size, pressed);
+                let found = issues(&findings);
+                assert_eq!(found.len(), 1, "{size:?}: {findings:#?}");
+                assert!(!found[0].detail.contains("No letter"), "{:?}", found[0]);
+                assert!(found[0].detail.contains(size.name()), "{:?}", found[0]);
+                assert!(found[0].advice.starts_with("Choose the size"));
+            }
+            // Those of a macro pad say nothing about the size
+            let findings = sweep_and_go_on(F::Compact60, &[183, 184]);
+            assert!(issues(&findings)[0].detail.contains("No letter"));
+        }
+
+        #[test]
+        fn one_media_key_does_not_stand_for_the_function_row() {
+            let keys = without(&keys_of(ANSI, F::Full), &FUNCTION_ROW);
+            // A knob: volume, and a press for play or mute
+            for knob in [&[114u16, 115, 164][..], &[114, 115, 113], &[]] {
+                let findings = sweep_and_go_on(F::Full, &[&keys[..], knob].concat());
+                let found = naming(&findings, 59);
+                assert_eq!(found.severity, Severity::Warning, "{knob:?}");
+                assert!(found.advice.contains("Fn Lock"), "{found:?}");
+            }
+            let findings = sweep_and_go_on(F::Full, &[&keys[..], &MEDIA_ROW].concat());
+            assert!(issues(&findings).is_empty(), "{findings:#?}");
+        }
+
+        #[test]
+        fn a_key_that_the_desktop_keeps_does_not_hold_the_sweep_up() {
+            for size in [F::Tkl, F::Full] {
+                let mut t = AutoTest::new(InputSource::TerminalWithRelease);
+                let legend = Legend::for_xkb("us").unwrap();
+                t.set_terminal_keys(&TerminalKeys::new(TerminalKind::Kitty, &[legend]));
+                t.set_size(size);
+                t.set_key_plan(key_plan(ANSI, true, size));
+                let mut at = Instant::now();
+                t.start_at(at);
+                at += IDLE_DURATION;
+                t.tick_at(at);
+                for k in without(&keys_of(ANSI, size), &[99]) {
+                    at += Duration::from_millis(300);
+                    t.process_event(&evt(k, KeyEventType::Press, at, 0));
+                }
+                assert_eq!(t.current_step(), Some(StepKind::Sweep), "{size:?}");
+                t.tick_at(at + SWEEP_SETTLE);
+                let outcome = t.outcome_of(StepKind::Sweep);
+                assert_eq!(outcome, Some(StepOutcome::Passed), "{size:?}");
+                let parts = ctx_parts();
+                let findings = t.analyze(&ctx!(parts));
+                assert!(issues(&findings).is_empty(), "{findings:#?}");
+            }
         }
     }
 }

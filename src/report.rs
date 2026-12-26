@@ -424,9 +424,16 @@ impl KeyCoverage {
                 })
             })
             .collect();
+        // The list of a pad's keys is that of its sweep: what else was pressed
+        // are keys of the keyboard that the app is used with
+        let steps = auto_test.outcomes().iter().map(|(step, _)| *step);
+        let pad = auto_test.key_plan().is_empty()
+            && steps
+                .chain(auto_test.current_step())
+                .any(|s| s == StepKind::Sweep);
         let in_a_section = |key: &KeyCode| {
             let mut plan = auto_test.key_plan().iter();
-            plan.any(|s| s.keys.contains(key))
+            plan.any(|s| s.keys.contains(key)) || (pad && !auto_test.arrived_in_sweep(*key))
         };
         Self {
             swept: auto_test.current_step() == Some(StepKind::Sweep)
