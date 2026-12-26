@@ -333,6 +333,13 @@ impl KeyboardListener {
         });
     }
 
+    /// Read events as a terminal of `kind` sends them, on any system.
+    #[cfg(test)]
+    pub(crate) fn set_terminal_kind(&mut self, kind: TerminalKind) {
+        self.release_reporting = kind != TerminalKind::PressOnly;
+        self.terminal.set_kind(kind);
+    }
+
     /// Tell the listener which layouts the user may be typing on, the
     /// likeliest first.
     pub fn set_legends(&mut self, legends: &[&'static Legend]) {

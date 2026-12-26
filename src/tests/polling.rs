@@ -333,7 +333,7 @@ fn polling_rate_hz(link: Link, interval_us: u64) -> Option<f64> {
         Link::Unknown => is_usb_interval(interval_us),
         Link::Bluetooth | Link::Internal | Link::Virtual => false,
     };
-    polled.then(|| 1_000_000.0 / interval_us as f64)
+    polled.then_some(1_000_000.0 / interval_us as f64)
 }
 
 /// USB polls every 1, 2, 4, 8 or 16 ms (Linux rounds other settings down).

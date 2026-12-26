@@ -249,3 +249,8 @@ Windows and macOS, and checks the lints and the format on Ubuntu:
 - `cargo test --verbose`
 - `cargo clippy --all-targets --all-features -- -D warnings`
 - `cargo fmt --all -- --check`
+
+Tests must give the same result on every machine: `App::new` does not ask the
+system for its keyboard layout (only the program does, with `App::on_system`),
+and code that depends on the terminal is tested with each `TerminalKind`, not
+just the one of the system the tests run on.

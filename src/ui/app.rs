@@ -695,7 +695,15 @@ pub struct App {
 }
 
 impl App {
+    /// An app that knows nothing about the system's keyboard layout, and so
+    /// does the same on every machine. The program itself starts with
+    /// [`App::on_system`].
     pub fn new(config: Config) -> Self {
+        Self::on_system(config, SystemKeyboard::default())
+    }
+
+    /// An app for the keyboard layouts the system is set to.
+    pub fn on_system(config: Config, system_keyboard: SystemKeyboard) -> Self {
         // Set up OEM test with config settings
         let mut oem_test = OemKeyTest::new();
         oem_test.set_fn_mode(config.oem_keys.fn_mode);
@@ -717,7 +725,6 @@ impl App {
         }
 
         let theme_colors = ThemeColors::from_theme(config.ui.theme);
-        let system_keyboard = SystemKeyboard::detect();
 
         // Assume the least capable source until `set_input_source` says
         // otherwise; every test is told the same thing (below)

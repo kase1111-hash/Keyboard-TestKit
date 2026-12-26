@@ -45,7 +45,7 @@ use keyboard_testkit::{
     config::{Config, KeyboardConfig},
     keyboard::{
         keymap, FormFactor, InputPath, KeyCode, KeyEvent, KeyboardListener, LayoutChoice, Legend,
-        TerminalKeys, TerminalKind,
+        SystemKeyboard, TerminalKeys, TerminalKind,
     },
     report::{new_file_name, SessionReport},
     tests::InputSource,
@@ -721,7 +721,7 @@ fn run_app(
     let mut config = config_load.config.clone();
     // Checked before the screen was taken over
     let _ = keyboard_args(&mut config.keyboard, args);
-    let mut app = App::new(config);
+    let mut app = App::on_system(config, SystemKeyboard::detect());
     app.input_path = InputPath::detect();
 
     // Keys read from the terminal
@@ -1485,7 +1485,7 @@ fn command_for_key(
         '?' => Command::ShowView(AppView::Help),
         'm' | 'M' => Command::ToggleShortcuts,
         't' | 'T' => Command::ToggleTheme,
-        '1'..='9' | '0' if shortcuts_enabled => {
+        '0'..='9' if shortcuts_enabled => {
             // 1-9 are the first nine tabs, 0 the tenth (Auto)
             let index = c.to_digit(10).map_or(0, |d| (d as usize + 9) % 10);
             Command::ShowView(AppView::from_index(index))

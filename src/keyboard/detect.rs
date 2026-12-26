@@ -22,6 +22,13 @@ pub struct SystemKeyboard {
     pub no_table: Vec<String>,
 }
 
+impl Default for SystemKeyboard {
+    /// A system that does not say: a US keyboard is assumed.
+    fn default() -> Self {
+        Self::from_names(None)
+    }
+}
+
 impl SystemKeyboard {
     /// Ask the system.
     pub fn detect() -> Self {
