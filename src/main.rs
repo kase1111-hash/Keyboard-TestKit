@@ -382,6 +382,8 @@ fn keyboard_args(config: &mut KeyboardConfig, args: &[String]) -> std::result::R
 }
 
 /// CLI operating mode
+// (Elsewhere the mapper only says that it needs Linux)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum CliMode {
     /// Normal TUI mode; `auto_start` launches straight into the auto test
     Tui { auto_start: bool },
