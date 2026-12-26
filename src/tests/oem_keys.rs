@@ -226,17 +226,12 @@ impl OemKeyTest {
             "Why n/a",
             "terminals do not pass on FN, brightness or vendor keys",
         ));
-        rows.push(if cfg!(target_os = "linux") {
-            TestResult::hint(
-                "To see them",
-                "run with sudo or join the 'input' group (evdev)",
-            )
-        } else {
-            TestResult::hint(
+        if !cfg!(target_os = "linux") {
+            rows.push(TestResult::hint(
                 "To check them",
                 "see whether they work: volume, brightness, ...",
-            )
-        });
+            ));
+        }
         rows
     }
 }
@@ -343,7 +338,7 @@ impl KeyboardTest for OemKeyTest {
                 "Mapped presses",
                 format!("{} (shown here only)", self.remapped_count),
             ));
-            for (from, to) in mappings.iter().take(5) {
+            for (from, to) in &mappings {
                 results.push(TestResult::info(
                     format!("  {from} (0x{from:03X})"),
                     format!(
@@ -352,10 +347,6 @@ impl KeyboardTest for OemKeyTest {
                         key_name(KeyCode(*to))
                     ),
                 ));
-            }
-            if mappings.len() > 5 {
-                let more = mappings.len() - 5;
-                results.push(TestResult::info("", format!("... and {more} more")));
             }
         }
 

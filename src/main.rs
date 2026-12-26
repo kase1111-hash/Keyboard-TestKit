@@ -346,7 +346,10 @@ fn main() -> Result<()> {
                     println!("Test one keyboard only:  keyboard-testkit --device <path>");
                     println!("Remap keys of a device:  keyboard-testkit --mapper --device <path>");
                 }
-                Err(e) => println!("{}", no_devices_message(&e)),
+                Err(e) => {
+                    eprintln!("{}", no_devices_message(&e));
+                    std::process::exit(1);
+                }
             }
             return Ok(());
         }

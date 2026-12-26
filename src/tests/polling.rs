@@ -564,10 +564,7 @@ impl KeyboardTest for PollingRateTest {
                 "Terminal timestamps",
                 "are read times, too coarse;",
             ));
-            results.push(TestResult::hint(
-                "poll rate needs",
-                "evdev (Linux, sudo/input group)",
-            ));
+            results.push(TestResult::hint("poll rate needs", "evdev (Linux)"));
         } else if let Some(timing) = self.report_timing() {
             // A lower rate is a spec, not a fault: 125 Hz is the USB default
             // and fine for typing.

@@ -36,8 +36,10 @@
 
 use crate::keyboard::coverage::reading_order;
 use crate::keyboard::{key_name, FormFactor, KeyCode, KeyboardState, KeyboardUse};
+use crate::tests::polling::rate_label;
 use crate::tests::{
     AutoTest, AutoTestState, Finding, ResultStatus, StepKind, StepOutcome, TestResult,
+    GOOD_ROLLOVER,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -829,6 +831,8 @@ impl SessionReport {
             // Typing holds a key or two at once: that is no limit of the
             // keyboard, unless the user was asked for more
             Some(n @ 0..=2) if !tried => format!("not tested (at most {n} held at once)"),
+            Some(0) => "no key registered".to_string(),
+            Some(n) if n > GOOD_ROLLOVER => "NKRO".to_string(),
             Some(n) => format!("{}KRO", n),
             None => "n/a (terminal input)".to_string(),
         }
@@ -1124,7 +1128,7 @@ impl SessionReport {
         writeln!(md, "| Total Events | {} |", self.summary.total_events).unwrap();
         writeln!(md, "| Max Rollover | {} |", self.max_rollover_text()).unwrap();
         if let Some(hz) = self.summary.estimated_polling_rate_hz {
-            writeln!(md, "| Polling Rate | {:.0} Hz |", hz).unwrap();
+            writeln!(md, "| Polling Rate | {} |", rate_label(hz)).unwrap();
         }
         writeln!(md, "| Issues Detected | {} |", self.summary.issues_detected).unwrap();
         writeln!(md).unwrap();
@@ -1221,7 +1225,7 @@ impl SessionReport {
         writeln!(text, "Total Events:    {}", self.summary.total_events).unwrap();
         writeln!(text, "Max Rollover:    {}", self.max_rollover_text()).unwrap();
         if let Some(hz) = self.summary.estimated_polling_rate_hz {
-            writeln!(text, "Polling Rate:    {:.0} Hz", hz).unwrap();
+            writeln!(text, "Polling Rate:    {}", rate_label(hz)).unwrap();
         }
         writeln!(text, "Issues Detected: {}\n", self.summary.issues_detected).unwrap();
 

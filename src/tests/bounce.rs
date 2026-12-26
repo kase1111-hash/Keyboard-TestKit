@@ -509,7 +509,6 @@ impl HoldReleaseTest {
         if !short.is_empty() {
             let keys: Vec<String> = short
                 .iter()
-                .take(3)
                 .map(|(key, n)| format!("{} ({n})", key_name(*key)))
                 .collect();
             results.push(TestResult::info(
@@ -744,10 +743,7 @@ impl KeyboardTest for HoldReleaseTest {
                 "Terminal timestamps",
                 "are read times, too coarse;",
             ));
-            results.push(TestResult::hint(
-                "bounce checks need",
-                "evdev (Linux, sudo/input group)",
-            ));
+            results.push(TestResult::hint("bounce checks need", "evdev (Linux)"));
             results.push(total);
         } else {
             let bounces = self.total_bounces();

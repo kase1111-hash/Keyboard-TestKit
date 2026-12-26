@@ -58,6 +58,8 @@ pub use auto_test::{
     InputSource, Severity, StepKind, StepOutcome, IDLE_DURATION,
 };
 pub use bounce::HoldReleaseTest;
+// The report rates the rollover as the view does
+pub(crate) use auto_test::GOOD_ROLLOVER;
 // The config clamps its bounce window to the range the test accepts
 pub(crate) use bounce::{DEFAULT_BOUNCE_WINDOW_MS, MAX_BOUNCE_WINDOW_MS, MIN_BOUNCE_WINDOW_MS};
 pub use latency::EventTimingTest;

@@ -16,15 +16,19 @@ Keyboard TestKit is a comprehensive keyboard testing and diagnostic utility desi
 |---------------|---------|
 | Measurement Unit | Hertz (Hz) |
 | Display Format | Estimated report rate, plus key-rate statistics |
-| Target Range | 125, 250 and 500 Hz (a 8, 4 or 2 ms report grid); 1000 Hz and above, and Bluetooth, show no grid and no rate is claimed |
-| Accuracy | The grid step itself; needs evdev kernel timestamps (terminal input shows "n/a") |
+| Target Range | Any report interval of 1 to 50 ms (1000, 500, 250, 200, 125, 100, 62.5 Hz ...). Faster rates cannot be told apart, and no rate is claimed for them |
+| Accuracy | The interval itself; needs evdev kernel timestamps (terminal input shows "n/a") |
 | Test Duration | User-configurable (default: 10 seconds), and at least 24 gaps between key events |
 
 **Implementation Requirements:**
 - Timestamp each key event with the kernel's time (evdev)
 - Infer the report interval from the quantization of the gaps between key
-  events (presses and releases); gaps that are all multiples of a coarser
-  period (a Bluetooth connection interval) are not a report grid
+  events (presses and releases): the longest interval of 1-50 ms (whole
+  milliseconds, and multiples of 1.25 ms from 7.5) that explains at least
+  three quarters of the gaps, more when there are few
+- Word the result by the connection: Bluetooth, built-in, PS/2 and virtual
+  keyboards have no polling rate, so the view says "n/a" and why, with the
+  interval at which events arrive
 - Key rates, gap spread and the Timing view are typing rhythm, shown for
   information, never as a keyboard rating
 
@@ -61,7 +65,7 @@ Keyboard TestKit is a comprehensive keyboard testing and diagnostic utility desi
 |---------------|---------|
 | Hold Times | Per-key hold durations (needs real key releases) |
 | Release Accuracy | Verify single key-up event on release |
-| Bounce Detection | Same key re-pressed less than 20-40 ms (configurable) after its release, or less than 40 ms after its press, with the hold before it or the re-press's own hold under 20 ms (judged when the re-press ends), the hold before it 500 ms or more, or the keyboard on a bus with no radio (i8042, I2C, SPI, platform); evdev kernel timestamps only |
+| Bounce Detection | Same key re-pressed less than 20-40 ms (configurable) after its release, or less than 40 ms after its press, with the hold before it or the re-press's own hold under 20 ms (judged when the re-press ends), the hold before it 500 ms or more, or the keyboard on a bus with no radio (i8042, I2C, SPI, platform); also a contact under 10 ms up to 60 ms after the release. Counts only next to a contact of 30 ms or more; evdev kernel timestamps only |
 | Press Rate | Presses per second of any keys (typing pace) |
 
 **Implementation Requirements:**
@@ -73,6 +77,11 @@ Keyboard TestKit is a comprehensive keyboard testing and diagnostic utility desi
   After a hold of 500 ms or more, or on a keyboard whose bus carries no
   radio (a laptop's own keyboard, a PS/2 one), it is the contact dropping
   out and is a bounce
+- Runs of very short taps with no finger's contact among them (volume knobs,
+  macro keys, security keys) are listed as not judged
+- A held key that lets go for a moment on a USB keyboard stays a warning:
+  rapid trigger (magnetic switches) does that by design. On a bus with no
+  radio it is a fault
 - A single bounce is a warning; a key that bounces again is a fault, except
   on a wireless keyboard (Bluetooth bus type from `EVIOCGID`, a receiver
   name, or a HID device paired behind a receiver), where a radio stall that
@@ -207,6 +216,7 @@ Physical Works + Virtual Fails = API/Permission Issue
 | Test Method | Count maximum concurrent key-down states (needs real key releases) |
 | Display | Visual keyboard with active key highlighting |
 | Reporting | X-Key Rollover rating (2KRO, 6KRO, NKRO) counting keys other than modifiers, which are shown next to it |
+| Proof | Six or more keys that can block each other (two rows and two columns at least); keys of one row prove little. Seven or more are NKRO |
 | Matrix Analysis | Identify which key combinations fail (not implemented) |
 
 ---
@@ -244,6 +254,59 @@ Physical Works + Virtual Fails = API/Permission Issue
 
 ---
 
+### 11. Automatic Diagnostic
+
+**Purpose:** Lead the user through all the tests above and turn the results
+into ranked findings with advice.
+
+| Specification | Details |
+|---------------|---------|
+| Steps | Idle check, key sweep, hold & release, rollover, rapid tap |
+| Severity | Critical (a proven fault, red), Warning (worded as a condition when it may be the user), Info (no issue) |
+| Key sweep | By section (main block, function row, navigation, arrows, numpad); a section counts once a third of it was pressed, or when the chosen size has it |
+
+**Rules:**
+- A dead key is Critical only over evdev and only when the user finished or
+  timed out the sweep; keys that many keyboards lack are Info
+- A key pressed after the sweep is not dead
+- Silence is not a dead keyboard: a sweep that times out after 20 s without
+  any key, with more than 5 keys and more than a tenth of them missing, is a
+  "Connection" warning
+- A key that takes over 400 ms, and four times as long as the others, to come
+  up on every tap is a slow release
+- A key that sends a whole shortcut (the Copilot key) is named and does not
+  vouch for the keys of that shortcut
+- Keys pressed on a second keyboard are reported ("Two keyboards")
+- Dead keys behind a virtual keyboard (a key remapper) are warnings: the
+  remapper may have swallowed them
+
+---
+
+### 12. Input Sources
+
+| Source | Used when | Limits |
+|--------|-----------|--------|
+| evdev | Linux, `/dev/input` readable | None |
+| Terminal with releases | kitty keyboard protocol, Windows console | No kernel timestamps: no bounce, no polling rate |
+| Terminal, presses only | Everything else | No hold times, stuck keys or rollover either |
+
+**Rules:**
+- Every keyboard node is read, and so are nodes that only send hotkeys (WMI,
+  brightness, media), which never count as a keyboard. `--device` limits the
+  app to one keyboard
+- Keyboards are opened when they appear and reopened when they come back
+- When five different keys reach the terminal while the devices stay silent
+  for 2 s, the terminal becomes the source (SSH, remote desktops, on-screen
+  keyboards); when a device sends keys, it becomes the source again
+- Terminal characters are traced to keys on the layout printed on the keys.
+  With an unknown layout only the keys that are the same everywhere are
+  asked for. Characters on no key of the layout are listed as "Not traced"
+- Digits and punctuation that never arrive are a warning only when the user
+  set the layout and it fits everything typed
+- When the terminal loses the focus, held keys are released
+
+---
+
 ## User Interface Requirements
 
 ### Main Dashboard
@@ -253,10 +316,15 @@ Physical Works + Virtual Fails = API/Permission Issue
 - Real-time key highlighting on press
 - Status indicators for each test module
 - Tab-based navigation between test views
+- Results first (issues found, keyboard, session numbers), explanations last;
+  green only after something was tested
+- Usable at 80x24: every line can be reached by scrolling, tabs have short
+  names, and a window too low for both leaves out the keyboard drawing
 
 ### Test Results Panel
 - Per-key statistics and health indicators
-- Export functionality (JSON, CSV, Markdown, Text)
+- Export functionality (`Ctrl+E` saves text and JSON; CSV and Markdown are
+  available from the library)
 
 ### Configuration
 - Settings managed via TOML configuration file
@@ -292,25 +360,31 @@ Physical Works + Virtual Fails = API/Permission Issue
 
 ## Data Logging & Reports
 
-### Log Format
-```json
-{
-  "timestamp": "2025-12-25T10:30:00Z",
-  "event_type": "key_press",
-  "key_code": 65,
-  "key_name": "A",
-  "scan_code": 30,
-  "duration_ms": 120,
-  "polling_rate_hz": 1000,
-  "flags": ["shift_held", "shortcut_detected"]
-}
-```
+### Report Format
 
-### Report Generation
-- Summary statistics per testing session
-- Problem key identification with severity ratings
-- Comparison against baseline/previous tests
-- Recommendations for keyboard issues
+`Ctrl+E` saves `keyboard_report_<date>_<time>Z.txt` and the same as `.json`
+(see the README for an example). The JSON has these parts:
+
+| Part | Content |
+|------|---------|
+| `schema_version` | 2. Raised when a field changes its meaning or goes away |
+| `metadata` | Time (RFC 3339), program version, operating system, duration |
+| `summary` | Result in one sentence, events, rollover, polling rate, issues |
+| `keyboard` | Input source, devices (name, connection, IDs, presses), layout and where it is known from, size, key names |
+| `auto_test` | State of the run, and the outcome of each step |
+| `keys` | Per section the keys that registered, are missing, unconfirmed, not tested or not checkable; numbers per key |
+| `findings` | Severity, category, title, detail, advice and keys |
+| `tests` | The rows of each test view, without the explanations |
+
+**Rules:**
+- `null` stands for what the input could not measure
+- No user name, host name or home folder, also not in the name of a Bluetooth
+  keyboard
+- Existing files are never overwritten; under `sudo` the files belong to the
+  user who called it
+
+> **Current status:** single keystrokes are not logged, and reports are not
+> compared with earlier ones.
 
 ---
 

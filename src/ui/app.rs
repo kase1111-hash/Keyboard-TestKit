@@ -1414,12 +1414,40 @@ impl App {
             AppView::Help | AppView::Settings => Vec::new(),
             other => {
                 if let Some(idx) = Self::test_index_for_view(other) {
-                    explanation_last(self.all_tests()[idx].get_results())
+                    let mut rows = explanation_last(self.all_tests()[idx].get_results());
+                    self.say_how_to_measure(other, &mut rows);
+                    rows
                 } else {
                     Vec::new()
                 }
             }
         }
+    }
+
+    /// Under what the input cannot measure in `view`: how to have it measured
+    /// on this system. The tests know what they need, not how it is got here.
+    fn say_how_to_measure(&self, view: AppView, rows: &mut Vec<TestResult>) {
+        let missing = |r: &TestResult| r.value == "n/a (terminal input)";
+        let Some(missing) = rows.iter().rposition(missing) else {
+            return;
+        };
+        let evdev_only = matches!(
+            view,
+            AppView::PollingRate | AppView::HoldRelease | AppView::OemKeys
+        );
+        let advice = if cfg!(target_os = "linux") {
+            self.input_path.raw_input_advice()
+        } else if evdev_only {
+            // No terminal passes it on, and nothing else is read here
+            return;
+        } else {
+            self.input_path.release_advice()
+        };
+        let reasons = rows[missing + 1..].iter().take_while(|r| r.hint).count();
+        rows.insert(
+            missing + 1 + reasons,
+            TestResult::hint("What to do", advice),
+        );
     }
 
     /// Get dashboard summary results
@@ -3070,6 +3098,43 @@ mod tests {
         assert!(app.hold_release_test.bouncy_keys().is_empty());
         assert_eq!(app.keyboard_state.total_events(), 0);
         assert_eq!(app.rollover_test.max_keys(), 0);
+    }
+
+    #[test]
+    fn a_view_says_how_to_measure_what_the_terminal_cannot_show() {
+        let mut app = App::new(Config::default());
+        app.set_input_source(InputSource::TerminalPressOnly);
+        let advice = |app: &mut App, view| {
+            app.view = view;
+            let rows = app.current_results();
+            let at = rows.iter().rposition(|r| r.value == "n/a (terminal input)");
+            let at = at.unwrap_or_else(|| panic!("{view:?} shows a result"));
+            let next = rows[at + 1..].iter().find(|r| r.label == "What to do");
+            next.map(|r| {
+                assert!(r.hint, "advice is no result");
+                r.value.clone()
+            })
+        };
+        let raw_only = [AppView::PollingRate, AppView::HoldRelease, AppView::OemKeys];
+        let releases = [AppView::Stickiness, AppView::Rollover, AppView::Shortcuts];
+        let linux = cfg!(target_os = "linux");
+        for view in raw_only.into_iter().chain(releases) {
+            app.input_path = InputPath {
+                no_raw_input: Some(NoRawInput::PermissionDenied { root: false }),
+                ..InputPath::default()
+            };
+            let said = advice(&mut app, view);
+            assert_eq!(
+                said.is_some(),
+                linux || releases.contains(&view),
+                "{view:?}"
+            );
+            assert_eq!(said.is_some_and(|s| s.contains("sudo")), linux, "{view:?}");
+            // Over SSH root rights would not help
+            app.input_path.remote = true;
+            let said = advice(&mut app, view).unwrap_or_default();
+            assert!(!said.contains("sudo"), "{view:?}: {said}");
+        }
     }
 
     #[test]
