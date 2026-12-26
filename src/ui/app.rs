@@ -9,7 +9,7 @@ use crate::config::{
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
     key_name, key_plan, FormFactor, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse,
-    Legend, SystemKeyboard,
+    Legend, SystemKeyboard, TerminalKeys,
 };
 use crate::report::{ReportInput, SessionReport};
 use crate::tests::{
@@ -436,6 +436,42 @@ impl App {
     /// The legend key names follow: the one set, or the system's.
     pub fn legend(&self) -> &'static Legend {
         Legend::for_xkb(&self.config.keyboard.legends).unwrap_or(self.system_keyboard.legends[0])
+    }
+
+    /// The layouts the user may be typing on: the one set, then the system's.
+    /// None if nothing says which.
+    pub fn typed_legends(&self) -> Vec<&'static Legend> {
+        let mut legends = Vec::new();
+        legends.extend(Legend::for_xkb(&self.config.keyboard.legends));
+        if self.system_keyboard.configured {
+            legends.extend(self.system_keyboard.legends.iter().copied());
+        }
+        legends
+    }
+
+    /// Take over what the terminal listener knows about the layout (see
+    /// [`AutoTest::set_terminal_keys`]). Key names follow the layout typed on
+    /// unless one was chosen, and one that is not among those set is
+    /// mentioned once.
+    pub fn set_terminal_keys(&mut self, keys: &TerminalKeys) {
+        let before = self.auto_test.terminal_keys();
+        let fitted = before.stray_char().is_none();
+        let other_legend = before.legend() != keys.legend();
+        self.auto_test.set_terminal_keys(keys);
+        if self.input_source == InputSource::Evdev {
+            return;
+        }
+        if other_legend && self.config.keyboard.legends.is_empty() {
+            keys.legend().activate();
+        }
+        if let (true, Some(c), Some(advice)) =
+            (fitted, keys.stray_char(), self.auto_test.layout_advice())
+        {
+            self.set_status(format!(
+                "'{c}' is not on the {} layout: {advice}",
+                keys.legend().name
+            ));
+        }
     }
 
     fn update_key_plan(&mut self) {
@@ -1095,6 +1131,7 @@ impl App {
         results.push(TestResult::info("Layout", self.layout_summary()));
 
         results.push(TestResult::info("Input", self.input_source.name()));
+        results.extend(self.auto_test.untraced_row());
 
         if !self.config_notes.is_empty() {
             results.push(TestResult::info("", ""));
@@ -1748,6 +1785,48 @@ mod tests {
         app.adjust_setting(false);
         app.adjust_setting(false);
         assert_eq!(value(&app, 9), Legend::printed().last().unwrap().name);
+    }
+
+    #[test]
+    fn a_layout_the_system_does_not_say_is_learned_or_asked_for() {
+        use crate::keyboard::{key_name, TerminalKind::PressOnly};
+        let legend = |id| Legend::for_xkb(id).unwrap();
+        let mut app = App::new(Config::default());
+        app.system_keyboard.configured = false;
+        assert!(app.typed_legends().is_empty());
+        app.system_keyboard.configured = true;
+        app.system_keyboard.legends = vec![legend("us"), legend("de")];
+        app.config.keyboard.legends = "fr".to_string();
+        let ids: Vec<&str> = app.typed_legends().iter().map(|l| l.id()).collect();
+        assert_eq!(ids, ["fr", "us", "de"]);
+
+        // Key names follow the one typed on, unless one was chosen
+        app.set_input_source(InputSource::TerminalPressOnly);
+        app.set_terminal_keys(&TerminalKeys::new(PressOnly, &[legend("de")]));
+        assert_eq!(key_name(KeyCode(44)), "Z");
+        app.config.keyboard.legends.clear();
+        app.set_terminal_keys(&TerminalKeys::new(PressOnly, &[legend("us")]));
+        app.set_terminal_keys(&TerminalKeys::new(PressOnly, &[legend("de")]));
+        assert_eq!(key_name(KeyCode(44)), "Y");
+        Legend::us().activate();
+
+        // A letter of none of them is mentioned
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut listener = crate::keyboard::KeyboardListener::new(tx);
+        listener.send_press(crossterm::event::KeyCode::Char('ф'));
+        app.set_terminal_keys(listener.terminal_keys());
+        let status = app.get_status().unwrap();
+        assert!(
+            status.contains("'ф'") && status.contains("--legends"),
+            "{status}"
+        );
+        let rows = app.dashboard_results();
+        assert!(rows.iter().any(|r| r.label == "Not traced"));
+        // Evdev reads the keys themselves
+        app.set_input_source(InputSource::Evdev);
+        app.set_terminal_keys(listener.terminal_keys());
+        let rows = app.dashboard_results();
+        assert!(!rows.iter().any(|r| r.label == "Not traced"));
     }
 
     #[test]

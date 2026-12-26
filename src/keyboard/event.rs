@@ -1,7 +1,11 @@
 //! Keyboard event types and crossterm-based listener
 
+use super::legends::Legend;
+use super::terminal::{TerminalKeys, TerminalKind};
 use super::KeyCode;
-use crossterm::event::{KeyCode as CtKeyCode, KeyModifiers};
+use crossterm::event::{
+    KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
+};
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -72,6 +76,17 @@ const MAX_AUTOREPEAT_DELAY: Duration = Duration::from_secs(2);
 /// which autorepeat cannot produce: that is switch chatter.
 const MIN_REPRESS_GAP: Duration = Duration::from_millis(50);
 
+/// How long an ordinary keystroke holds the key down: assumed where the
+/// terminal does not say when a key came up although it reports releases.
+const TYPICAL_TAP: Duration = Duration::from_millis(100);
+
+const CAPS_LOCK: KeyCode = KeyCode(58);
+
+/// macOS reports Caps Lock when its state changes (see
+/// [`KeyboardListener::caps_lock_changed_at`]), but a terminal may still send
+/// the release of a tap: one this soon after the press is no new keystroke.
+const CAPS_LOCK_TAP_MAX: Duration = Duration::from_millis(300);
+
 /// Per-key bookkeeping of the listener.
 #[derive(Debug, Clone, Copy)]
 struct KeyTrack {
@@ -99,6 +114,8 @@ struct KeyTrack {
     /// to depends on the layout and on Shift/AltGr (see
     /// [`KeyboardListener::send_release_with`])
     symbol: bool,
+    /// The press typed a letter, which only AltGr turns into another character
+    letter: bool,
     /// The press was typed with Shift or AltGr held
     shifted: bool,
     /// The latest report of the key (press or autorepeat) was typed with
@@ -116,6 +133,9 @@ struct KeyTrack {
     /// The two come up together, unless that key comes up first without
     /// Shift/AltGr (see [`KeyboardListener::send_release_with`]).
     repeat_of: Option<KeyCode>,
+    /// When to call the key released, if its release is not reported (see
+    /// [`KeyboardListener::caps_lock_changed_at`])
+    release_at: Option<Instant>,
 }
 
 impl KeyTrack {
@@ -129,11 +149,13 @@ impl KeyTrack {
             idle_before: false,
             silent: false,
             symbol: false,
+            letter: false,
             shifted: false,
             latest_shifted: false,
             alias: None,
             repeat_interval: None,
             repeat_of: None,
+            release_at: None,
         }
     }
 
@@ -148,10 +170,12 @@ impl KeyTrack {
             })
     }
 
-    /// A key typed as `ct_key` with `shifted` (Shift/AltGr) going down.
-    fn typed(ct_key: CtKeyCode, shifted: bool, now: Instant) -> Self {
+    /// The key of `event` going down.
+    fn typed(event: &CtKeyEvent, now: Instant) -> Self {
+        let shifted = level_shifted(event.modifiers);
         Self {
-            symbol: is_symbol(ct_key),
+            symbol: typed_char(event).is_some_and(|c| !c.is_alphabetic()),
+            letter: typed_char(event).is_some_and(char::is_alphabetic),
             shifted,
             latest_shifted: shifted,
             ..Self::pressed(now)
@@ -181,14 +205,20 @@ struct HeldBack {
 /// Whether `modifiers` select another character on the same key: Shift, or
 /// AltGr (reported as Ctrl+Alt on Windows).
 fn level_shifted(modifiers: KeyModifiers) -> bool {
-    modifiers.contains(KeyModifiers::SHIFT)
-        || modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    modifiers.contains(KeyModifiers::SHIFT) || altgr(modifiers)
 }
 
-/// Whether `ct_key` is a character that is not a letter (digits and
-/// punctuation: other keys on other layouts, other characters with Shift).
-fn is_symbol(ct_key: CtKeyCode) -> bool {
-    matches!(ct_key, CtKeyCode::Char(c) if !c.is_alphabetic())
+fn altgr(modifiers: KeyModifiers) -> bool {
+    modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// The character of a key that is known by what it types: which key that is
+/// depends on the layout, and which character on Shift and AltGr.
+fn typed_char(event: &CtKeyEvent) -> Option<char> {
+    match event.code {
+        CtKeyCode::Char(c) if !event.state.contains(KeyEventState::KEYPAD) => Some(c),
+        _ => None,
+    }
 }
 
 /// A key event the listener has decided to emit.
@@ -261,10 +291,14 @@ pub struct KeyboardListener {
     keys: HashMap<KeyCode, KeyTrack>,
     /// A press that may be a held key's autorepeat (release reporting only)
     held_back: Option<HeldBack>,
-    /// The terminal names a key by the character it types and reports
-    /// autorepeat as presses: the Windows console (see
-    /// [`KeyboardListener`])
-    keys_by_character: bool,
+    /// Which key an event stands for, and what the characters typed say
+    /// about the layout
+    terminal: TerminalKeys,
+    /// The character pressed last, and when it was last reported
+    last_char: Option<(char, Instant)>,
+    /// Caps Lock is reported when its state changes, not when the key goes
+    /// down and up: macOS (see [`KeyboardListener::caps_lock_changed_at`])
+    caps_lock_toggles: bool,
     /// The key that went down last: the only one that can autorepeat
     last_pressed: Option<KeyCode>,
 }
@@ -279,7 +313,9 @@ impl KeyboardListener {
             release_reporting: false,
             keys: HashMap::new(),
             held_back: None,
-            keys_by_character: cfg!(windows),
+            terminal: TerminalKeys::new(TerminalKind::PressOnly, &[Legend::us()]),
+            last_char: None,
+            caps_lock_toggles: cfg!(target_os = "macos"),
             last_pressed: None,
         }
     }
@@ -290,6 +326,29 @@ impl KeyboardListener {
     /// [`KeyboardListener::poll`].
     pub fn set_release_reporting(&mut self, supported: bool) {
         self.release_reporting = supported;
+        self.terminal.set_kind(match supported {
+            true if cfg!(windows) => TerminalKind::Console,
+            true => TerminalKind::Kitty,
+            false => TerminalKind::PressOnly,
+        });
+    }
+
+    /// Tell the listener which layouts the user may be typing on, the
+    /// likeliest first.
+    pub fn set_legends(&mut self, legends: &[&'static Legend]) {
+        self.terminal.set_legends(legends);
+    }
+
+    /// Which keys the terminal's events stand for, with what the characters
+    /// typed so far say about the layout and about Caps Lock.
+    pub fn terminal_keys(&self) -> &TerminalKeys {
+        &self.terminal
+    }
+
+    /// Forget the characters typed so far, for a run that starts over.
+    pub fn start_over(&mut self) {
+        self.terminal.start_over();
+        self.last_char = None;
     }
 
     /// Whether the terminal reports real key releases.
@@ -306,6 +365,101 @@ impl KeyboardListener {
             .collect()
     }
 
+    /// Feed a terminal key event as test input: a press, a repeat or a
+    /// release (see [`KeyboardListener::send_press`],
+    /// [`KeyboardListener::send_repeat`] and
+    /// [`KeyboardListener::send_release_with`]). Returns true if a KeyEvent
+    /// was sent.
+    pub fn send_event(&mut self, event: &CtKeyEvent) -> bool {
+        self.event_at(event, Instant::now())
+    }
+
+    fn event_at(&mut self, event: &CtKeyEvent, now: Instant) -> bool {
+        if self.caps_lock_toggles && self.release_reporting && event.code == CtKeyCode::CapsLock {
+            return self.caps_lock_changed_at(event.kind, now);
+        }
+        match event.kind {
+            KeyEventKind::Press => self.press_event_at(event, now),
+            KeyEventKind::Repeat => self.repeat_event_at(event, now),
+            KeyEventKind::Release => self.release_event_at(event, now),
+        }
+    }
+
+    /// Note what a key press says about Caps Lock (see
+    /// [`TerminalKeys::caps_lock`]), whether or not it is test input too.
+    pub fn note_caps_lock(&mut self, event: &CtKeyEvent) {
+        self.terminal.note_caps_lock(event);
+    }
+
+    /// macOS tells programs that Caps Lock went on or off, not that its key
+    /// went down or up, and terminals pass that on as a press (on) and a
+    /// release (off). So a press never gets its release: taken literally,
+    /// Caps Lock is held from one keystroke to the next, a stuck key on a
+    /// healthy keyboard. Each report is one whole keystroke instead.
+    fn caps_lock_changed_at(&mut self, kind: KeyEventKind, now: Instant) -> bool {
+        let last_press = self.keys.get(&CAPS_LOCK).map(|t| t.pressed_at);
+        match kind {
+            KeyEventKind::Repeat => return false,
+            // A terminal that reports the key coming up after all
+            KeyEventKind::Release
+                if last_press
+                    .is_some_and(|at| now.saturating_duration_since(at) < CAPS_LOCK_TAP_MAX) =>
+            {
+                return self.release_unreported(CAPS_LOCK, now)
+            }
+            _ => {}
+        }
+        self.settle_held_back();
+        self.release_unreported(CAPS_LOCK, now);
+        self.keys.insert(
+            CAPS_LOCK,
+            KeyTrack {
+                release_at: Some(now + TYPICAL_TAP),
+                ..KeyTrack::pressed(now)
+            },
+        );
+        self.last_pressed = Some(CAPS_LOCK);
+        self.emit(CAPS_LOCK, KeyEventType::Press, now)
+    }
+
+    /// Release a key that waits for [`KeyTrack::release_at`], if it is still
+    /// down. The key stays known, for when it was last pressed.
+    fn release_unreported(&mut self, key: KeyCode, now: Instant) -> bool {
+        let Some(track) = self.keys.get_mut(&key).filter(|t| t.down) else {
+            return false;
+        };
+        track.down = false;
+        let at = track.release_at.map_or(now, |due| due.min(now));
+        self.emit(key, KeyEventType::Release, at)
+    }
+
+    /// The window lost the keyboard focus: keys that come up from now on do
+    /// so unseen (Alt+Tab, the Windows key opening a menu), so release them
+    /// here. Otherwise Alt would stay down for good, a stuck key on a healthy
+    /// keyboard.
+    ///
+    /// How long they were held is not known, so they are released a typical
+    /// keystroke after the terminal last reported them: too short to pass for
+    /// a hold that nobody saw end.
+    pub fn focus_lost(&mut self) {
+        self.focus_lost_at(Instant::now());
+    }
+
+    fn focus_lost_at(&mut self, now: Instant) {
+        self.settle_held_back();
+        let releases = self
+            .keys
+            .drain()
+            .filter(|(_, t)| t.down && !t.silent)
+            .map(|(key, t)| {
+                let at = (t.last_report + TYPICAL_TAP).min(now);
+                (at, key, KeyEventType::Release)
+            })
+            .collect();
+        self.last_pressed = None;
+        self.emit_all(releases);
+    }
+
     /// Feed a crossterm key press event to generate a KeyEvent.
     ///
     /// With release reporting, a press for a key that is already down is a
@@ -319,7 +473,7 @@ impl KeyboardListener {
     /// reported, which [`KeyboardListener::send_release_with`] needs to
     /// match the release to the press.
     pub fn send_press_with(&mut self, ct_key: CtKeyCode, modifiers: KeyModifiers) -> bool {
-        self.press_with_at(ct_key, modifiers, Instant::now())
+        self.press_event_at(&CtKeyEvent::new(ct_key, modifiers), Instant::now())
     }
 
     /// Note a key press that was a UI command rather than test input, such as
@@ -330,15 +484,14 @@ impl KeyboardListener {
     /// a new keystroke either: a user holding `A` a little too long would
     /// otherwise be told the idle step saw phantom input. The next genuine
     /// press of the key is reported as usual.
-    pub fn swallow_press(&mut self, ct_key: CtKeyCode) {
-        self.swallow_press_at(ct_key, Instant::now());
+    pub fn swallow_press(&mut self, event: &CtKeyEvent) {
+        self.swallow_press_at(event, Instant::now());
     }
 
-    fn swallow_press_at(&mut self, ct_key: CtKeyCode, now: Instant) {
-        let key = crossterm_to_keycode(ct_key);
-        if key.0 == 0 {
+    fn swallow_press_at(&mut self, event: &CtKeyEvent, now: Instant) {
+        let Some(key) = self.terminal.key_for(event) else {
             return;
-        }
+        };
         self.settle_held_back();
         // An earlier keystroke of the same key (typed just before) ends
         // here: emit what is still owed for it, a held-back tap and its
@@ -364,22 +517,25 @@ impl KeyboardListener {
     /// Feed a crossterm key repeat event. Keeps the key alive for auto-release
     /// purposes but never generates an event for a key that is down.
     pub fn send_repeat(&mut self, ct_key: CtKeyCode) {
-        let key = crossterm_to_keycode(ct_key);
-        if key.0 == 0 {
-            return;
-        }
-        let now = Instant::now();
+        let event = CtKeyEvent::new(ct_key, KeyModifiers::NONE);
+        self.repeat_event_at(&event, Instant::now());
+    }
+
+    fn repeat_event_at(&mut self, event: &CtKeyEvent, now: Instant) -> bool {
+        let Some(key) = self.terminal.key_for(event) else {
+            return false;
+        };
         if !self.release_reporting {
-            self.report_press_only(key, now);
-            return;
+            return self.report_press_only(key, now);
         }
         self.settle_held_back();
         match self.keys.get_mut(&key) {
-            Some(track) if track.down => track.last_report = now,
-            // A repeat for a key we never saw pressed: treat it as a press.
-            _ => {
-                self.press_at(ct_key, now);
+            Some(track) if track.down => {
+                track.last_report = now;
+                false
             }
+            // A repeat for a key we never saw pressed: treat it as a press.
+            _ => self.press_event_at(event, now),
         }
     }
 
@@ -403,21 +559,25 @@ impl KeyboardListener {
     /// good (a stuck key on a healthy keyboard). So a character release that
     /// matches no key down releases the most recent key down that typed a
     /// non-letter with Shift/AltGr, or one this release types with them:
-    /// the physical key cannot be recovered from the characters. A key whose
+    /// the physical key cannot be recovered from the characters. Released
+    /// with AltGr, it may also be a letter (Q comes up as `@`). A key whose
     /// autorepeat went on as another character comes up as that character
     /// (see [`KeyboardListener`]).
     pub fn send_release_with(&mut self, ct_key: CtKeyCode, modifiers: KeyModifiers) -> bool {
-        self.release_with_at(ct_key, modifiers, Instant::now())
+        self.release_event_at(&CtKeyEvent::new(ct_key, modifiers), Instant::now())
     }
 
-    fn release_with_at(
-        &mut self,
-        ct_key: CtKeyCode,
-        modifiers: KeyModifiers,
-        now: Instant,
-    ) -> bool {
-        let key = crossterm_to_keycode(ct_key);
-        let release_shifted = level_shifted(modifiers);
+    fn release_event_at(&mut self, event: &CtKeyEvent, now: Instant) -> bool {
+        self.last_char = None;
+        // The layout may have turned out to be another one since the press
+        let is_down = |k: &KeyCode| self.keys.get(k).is_some_and(|t| t.down);
+        let key = self
+            .terminal
+            .candidates(event)
+            .find(is_down)
+            .or_else(|| self.terminal.key_for(event))
+            .unwrap_or(KeyCode(0));
+        let release_shifted = level_shifted(event.modifiers);
         match self.held_back {
             // The held-back key code comes up before the next autorepeat
             // would have shown which it is: the held key's last repeat
@@ -449,7 +609,7 @@ impl KeyboardListener {
                 .or_else(|| self.take_aliased(key))
         };
         let Some((key, track)) =
-            tracked.or_else(|| self.take_unmatched_press(ct_key, release_shifted))
+            tracked.or_else(|| self.take_unmatched_press(event, release_shifted))
         else {
             return false;
         };
@@ -504,34 +664,32 @@ impl KeyboardListener {
     /// to (see [`KeyboardListener::send_release_with`]); forgets it.
     fn take_unmatched_press(
         &mut self,
-        ct_key: CtKeyCode,
+        event: &CtKeyEvent,
         release_shifted: bool,
     ) -> Option<(KeyCode, KeyTrack)> {
-        if !self.release_reporting || !matches!(ct_key, CtKeyCode::Char(_)) {
+        if !self.release_reporting || typed_char(event).is_none() {
             return None;
         }
+        let altgr = altgr(event.modifiers);
         let key = self
             .keys
             .iter()
-            .filter(|(_, t)| t.down && t.symbol && (t.shifted || release_shifted))
+            .filter(|(_, t)| t.down)
+            .filter(|(_, t)| (t.symbol && (t.shifted || release_shifted)) || (t.letter && altgr))
             .max_by_key(|(_, t)| t.pressed_at)
             .map(|(k, _)| *k)?;
         self.keys.remove(&key).map(|t| (key, t))
     }
 
-    fn press_at(&mut self, ct_key: CtKeyCode, now: Instant) -> bool {
-        self.press_with_at(ct_key, KeyModifiers::NONE, now)
-    }
-
-    fn press_with_at(&mut self, ct_key: CtKeyCode, modifiers: KeyModifiers, now: Instant) -> bool {
-        let key = crossterm_to_keycode(ct_key);
-        if key.0 == 0 {
-            return false; // Unknown key, skip
-        }
+    fn press_event_at(&mut self, event: &CtKeyEvent, now: Instant) -> bool {
+        self.note_char(event, now);
+        let Some(key) = self.terminal.key_for(event) else {
+            return false; // Not to be placed, but noted
+        };
         if !self.release_reporting {
             return self.report_press_only(key, now);
         }
-        let shifted = level_shifted(modifiers);
+        let shifted = level_shifted(event.modifiers);
         if let Some(h) = self.held_back {
             if (h.key == key || (h.of == key && shifted))
                 && now.saturating_duration_since(h.at) < h.window
@@ -568,7 +726,7 @@ impl KeyboardListener {
             track.latest_shifted = shifted;
             return false;
         }
-        let track = KeyTrack::typed(ct_key, shifted, now);
+        let track = KeyTrack::typed(event, now);
         if let Some((of, window)) = self.repeating_shifted_symbol(now, shifted) {
             self.held_back = Some(HeldBack {
                 key,
@@ -584,6 +742,19 @@ impl KeyboardListener {
         self.emit(key, KeyEventType::Press, now)
     }
 
+    /// Note the character of a press (see [`TerminalKeys::unplaced`]). The
+    /// same one again soon after may be the autorepeat of a held key, unless
+    /// the terminal tells repeats from presses.
+    fn note_char(&mut self, event: &CtKeyEvent, now: Instant) {
+        let c = typed_char(event);
+        let again = self.terminal.kind() != TerminalKind::Kitty
+            && self.last_char.is_some_and(|(last, at)| {
+                Some(last) == c && now.saturating_duration_since(at) < INITIAL_HOLD_TIMEOUT
+            });
+        self.last_char = c.map(|c| (c, now));
+        self.terminal.note_press(event, again);
+    }
+
     /// The key whose autorepeat a press typed with or without Shift/AltGr
     /// (`shifted`) may be, on another key code (see [`KeyboardListener`]),
     /// when this press dropped them: the key pressed last, still down (only
@@ -595,7 +766,7 @@ impl KeyboardListener {
     /// first repeat). Also returns how long the next report may take to
     /// show it (see [`KeyTrack::repeat_window`]).
     fn repeating_shifted_symbol(&self, now: Instant, shifted: bool) -> Option<(KeyCode, Duration)> {
-        if shifted || !self.keys_by_character {
+        if shifted || self.terminal.kind() != TerminalKind::Console {
             return None;
         }
         let key = self.last_pressed?;
@@ -789,7 +960,6 @@ impl KeyboardListener {
 
         let event = KeyEvent::new(key, event_type, timestamp, delta_us);
         if self.event_tx.send(event).is_err() {
-            eprintln!("[WARN]  Event channel disconnected, disabling keyboard listener");
             self.channel_alive = false;
             return false;
         }
@@ -818,7 +988,14 @@ impl KeyboardListener {
             let due = self
                 .held_back
                 .is_some_and(|h| now.saturating_duration_since(h.at) >= h.window);
-            return usize::from(due && self.settle_held_back());
+            let settled = due && self.settle_held_back();
+            let caps_lock_up = self
+                .keys
+                .get(&CAPS_LOCK)
+                .and_then(|t| t.release_at)
+                .is_some_and(|at| now >= at);
+            let released = caps_lock_up && self.release_unreported(CAPS_LOCK, now);
+            return usize::from(settled) + usize::from(released);
         }
         let mut out = Vec::new();
         self.expire_into(now, &mut out);
@@ -831,149 +1008,43 @@ impl KeyboardListener {
         self.held_back = None;
         self.last_pressed = None;
         self.last_event = None;
+        self.last_char = None;
     }
-}
-
-/// Convert a crossterm KeyCode to an evdev-compatible KeyCode
-pub fn crossterm_to_keycode(ct: CtKeyCode) -> KeyCode {
-    use crossterm::event::ModifierKeyCode as Mk;
-    let code = match ct {
-        CtKeyCode::Esc => 1,
-        CtKeyCode::Char('1') => 2,
-        CtKeyCode::Char('2') => 3,
-        CtKeyCode::Char('3') => 4,
-        CtKeyCode::Char('4') => 5,
-        CtKeyCode::Char('5') => 6,
-        CtKeyCode::Char('6') => 7,
-        CtKeyCode::Char('7') => 8,
-        CtKeyCode::Char('8') => 9,
-        CtKeyCode::Char('9') => 10,
-        CtKeyCode::Char('0') => 11,
-        CtKeyCode::Char('-') => 12,
-        CtKeyCode::Char('=') => 13,
-        CtKeyCode::Backspace => 14,
-        CtKeyCode::Tab | CtKeyCode::BackTab => 15,
-        CtKeyCode::Char('q') => 16,
-        CtKeyCode::Char('w') => 17,
-        CtKeyCode::Char('e') => 18,
-        CtKeyCode::Char('r') => 19,
-        CtKeyCode::Char('t') => 20,
-        CtKeyCode::Char('y') => 21,
-        CtKeyCode::Char('u') => 22,
-        CtKeyCode::Char('i') => 23,
-        CtKeyCode::Char('o') => 24,
-        CtKeyCode::Char('p') => 25,
-        CtKeyCode::Char('[') => 26,
-        CtKeyCode::Char(']') => 27,
-        CtKeyCode::Enter => 28,
-        CtKeyCode::Char('a') => 30,
-        CtKeyCode::Char('s') => 31,
-        CtKeyCode::Char('d') => 32,
-        CtKeyCode::Char('f') => 33,
-        CtKeyCode::Char('g') => 34,
-        CtKeyCode::Char('h') => 35,
-        CtKeyCode::Char('j') => 36,
-        CtKeyCode::Char('k') => 37,
-        CtKeyCode::Char('l') => 38,
-        CtKeyCode::Char(';') => 39,
-        CtKeyCode::Char('\'') => 40,
-        CtKeyCode::Char('`') => 41,
-        CtKeyCode::Char('\\') => 43,
-        CtKeyCode::Char('z') => 44,
-        CtKeyCode::Char('x') => 45,
-        CtKeyCode::Char('c') => 46,
-        CtKeyCode::Char('v') => 47,
-        CtKeyCode::Char('b') => 48,
-        CtKeyCode::Char('n') => 49,
-        CtKeyCode::Char('m') => 50,
-        CtKeyCode::Char(',') => 51,
-        CtKeyCode::Char('.') => 52,
-        CtKeyCode::Char('/') => 53,
-        CtKeyCode::Char(' ') => 57,
-        CtKeyCode::CapsLock => 58,
-        CtKeyCode::F(1) => 59,
-        CtKeyCode::F(2) => 60,
-        CtKeyCode::F(3) => 61,
-        CtKeyCode::F(4) => 62,
-        CtKeyCode::F(5) => 63,
-        CtKeyCode::F(6) => 64,
-        CtKeyCode::F(7) => 65,
-        CtKeyCode::F(8) => 66,
-        CtKeyCode::F(9) => 67,
-        CtKeyCode::F(10) => 68,
-        CtKeyCode::F(11) => 87,
-        CtKeyCode::F(12) => 88,
-        CtKeyCode::ScrollLock => 70,
-        CtKeyCode::Pause => 119,
-        CtKeyCode::Insert => 110,
-        CtKeyCode::Home => 102,
-        CtKeyCode::PageUp => 104,
-        CtKeyCode::Delete => 111,
-        CtKeyCode::End => 107,
-        CtKeyCode::PageDown => 109,
-        CtKeyCode::Up => 103,
-        CtKeyCode::Left => 105,
-        CtKeyCode::Down => 108,
-        CtKeyCode::Right => 106,
-        CtKeyCode::NumLock => 69,
-        CtKeyCode::PrintScreen => 99,
-        CtKeyCode::Menu => 127,
-        CtKeyCode::KeypadBegin => 76,
-        // Modifier keys are only reported by terminals with the kitty
-        // keyboard protocol (REPORT_ALL_KEYS_AS_ESCAPE_CODES) enabled.
-        CtKeyCode::Modifier(Mk::LeftShift) => 42,
-        CtKeyCode::Modifier(Mk::RightShift) => 54,
-        CtKeyCode::Modifier(Mk::LeftControl) => 29,
-        CtKeyCode::Modifier(Mk::RightControl) => 97,
-        CtKeyCode::Modifier(Mk::LeftAlt) => 56,
-        CtKeyCode::Modifier(Mk::RightAlt | Mk::IsoLevel3Shift) => 100,
-        CtKeyCode::Modifier(Mk::LeftSuper | Mk::LeftMeta | Mk::LeftHyper) => 125,
-        CtKeyCode::Modifier(Mk::RightSuper | Mk::RightMeta | Mk::RightHyper) => 126,
-        // Uppercase letters map to the same scancode (shift is a modifier)
-        CtKeyCode::Char(c) if c.is_ascii_uppercase() => {
-            return crossterm_to_keycode(CtKeyCode::Char(c.to_ascii_lowercase()));
-        }
-        // Shifted symbols map to the physical key that produces them (US layout)
-        CtKeyCode::Char(c) => match unshift_symbol(c) {
-            Some(base) => return crossterm_to_keycode(CtKeyCode::Char(base)),
-            None => 0,
-        },
-        _ => 0,
-    };
-    KeyCode(code)
-}
-
-/// Map a shifted US-layout symbol back to the unshifted character on the same key.
-fn unshift_symbol(c: char) -> Option<char> {
-    Some(match c {
-        '!' => '1',
-        '@' => '2',
-        '#' => '3',
-        '$' => '4',
-        '%' => '5',
-        '^' => '6',
-        '&' => '7',
-        '*' => '8',
-        '(' => '9',
-        ')' => '0',
-        '_' => '-',
-        '+' => '=',
-        '{' => '[',
-        '}' => ']',
-        '|' => '\\',
-        ':' => ';',
-        '"' => '\'',
-        '<' => ',',
-        '>' => '.',
-        '?' => '/',
-        '~' => '`',
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::crossterm_to_keycode;
     use super::*;
+
+    /// Reports of a key by code alone, at a given time.
+    impl KeyboardListener {
+        fn press_at(&mut self, ct_key: CtKeyCode, now: Instant) -> bool {
+            self.press_with_at(ct_key, KeyModifiers::NONE, now)
+        }
+
+        fn press_with_at(
+            &mut self,
+            ct_key: CtKeyCode,
+            modifiers: KeyModifiers,
+            now: Instant,
+        ) -> bool {
+            self.press_event_at(&CtKeyEvent::new(ct_key, modifiers), now)
+        }
+
+        fn release_with_at(
+            &mut self,
+            ct_key: CtKeyCode,
+            modifiers: KeyModifiers,
+            now: Instant,
+        ) -> bool {
+            self.release_event_at(&CtKeyEvent::new(ct_key, modifiers), now)
+        }
+    }
+
+    fn typed(c: char) -> CtKeyEvent {
+        CtKeyEvent::new(CtKeyCode::Char(c), KeyModifiers::NONE)
+    }
 
     fn listener() -> (KeyboardListener, mpsc::Receiver<KeyEvent>) {
         let (tx, rx) = mpsc::channel();
@@ -1278,7 +1349,7 @@ mod tests {
             while next < reports.len() && reports[next].0 < frame + 16 {
                 let (ms, c) = reports[next];
                 if next == 0 {
-                    l.swallow_press_at(CtKeyCode::Char(c), at(ms));
+                    l.swallow_press_at(&typed(c), at(ms));
                 } else {
                     l.press_at(CtKeyCode::Char(c), at(ms));
                 }
@@ -1327,7 +1398,7 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n: u64| t0 + Duration::from_millis(n);
         assert!(l.press_at(CtKeyCode::Char('a'), t0));
-        l.swallow_press_at(CtKeyCode::Char('A'), ms(300));
+        l.swallow_press_at(&typed('A'), ms(300));
         l.poll_at(ms(3000));
         let summary: Vec<(KeyEventType, Instant)> =
             rx.try_iter().map(|e| (e.event_type, e.timestamp)).collect();
@@ -1341,7 +1412,7 @@ mod tests {
     fn held_command_key_emits_nothing_when_releases_are_reported() {
         let (mut l, rx) = listener();
         l.set_release_reporting(true);
-        l.swallow_press(CtKeyCode::Char('a'));
+        l.swallow_press(&typed('a'));
         // Kitty repeat events, Windows console repeats (as presses), release
         for _ in 0..5 {
             l.send_repeat(CtKeyCode::Char('a'));
@@ -1472,9 +1543,18 @@ mod tests {
     /// release-reporting listener at their times; autorepeat comes as more
     /// presses. Returns the events and the keys still down at the end.
     fn console_at(reports: &[(u64, bool, char, KeyModifiers)]) -> (Vec<KeyEvent>, Vec<u16>) {
+        console_with(&[Legend::us()], reports)
+    }
+
+    /// Like [`console_at`], with the layouts the user may be typing on.
+    fn console_with(
+        legends: &[&'static Legend],
+        reports: &[(u64, bool, char, KeyModifiers)],
+    ) -> (Vec<KeyEvent>, Vec<u16>) {
         let (mut l, rx) = listener();
         l.set_release_reporting(true);
-        l.keys_by_character = true;
+        l.terminal.set_kind(TerminalKind::Console);
+        l.set_legends(legends);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut last = 0;
@@ -1869,7 +1949,7 @@ mod tests {
         // is a key of its own at once
         let (mut l, rx) = listener();
         l.set_release_reporting(true);
-        l.keys_by_character = true;
+        l.terminal.set_kind(TerminalKind::Console);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         l.press_with_at(CtKeyCode::Char('"'), shift, at(0));
@@ -1932,7 +2012,7 @@ mod tests {
         // down until it comes up
         let (mut l, rx) = listener();
         l.set_release_reporting(true);
-        l.keys_by_character = false;
+        l.terminal.set_kind(TerminalKind::Kitty);
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
         let shift = KeyModifiers::SHIFT;
@@ -1959,6 +2039,219 @@ mod tests {
                 (30, KeyEventType::Press, ms(300)),
                 (30, KeyEventType::Release, ms(370)),
                 (3, KeyEventType::Release, ms(600)),
+            ]
+        );
+    }
+
+    /// Like [`console_at`], with the layout of the reports set.
+    fn console_on(
+        layout: &str,
+        reports: &[(u64, bool, char, KeyModifiers)],
+    ) -> (Vec<KeyEvent>, Vec<u16>) {
+        console_with(&[Legend::for_xkb(layout).unwrap()], reports)
+    }
+
+    #[test]
+    fn symbol_keys_of_a_known_layout_are_one_key_whatever_shift_does() {
+        use KeyEventType::{Press, Release};
+        let shift = KeyModifiers::SHIFT;
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let none = KeyModifiers::NONE;
+        // (layout, typed, released as, the key)
+        for (layout, typed, modifiers, after, key) in [
+            ("de", '"', shift, '2', 3),
+            ("de", '?', shift, 'ß', 12),
+            ("de", '\'', shift, '#', 43),
+            ("de", '>', shift, '<', 86),
+            ("fr", '1', shift, '&', 2),
+            ("fr", '2', shift, 'é', 3),
+            ("fr", '%', shift, 'ù', 40),
+            // Caps Lock types the digits as well
+            ("fr", '1', none, '1', 2),
+        ] {
+            // Tapped, with Shift let go first or pressed only for the release
+            for reports in [
+                [(0, true, typed, modifiers), (80, false, after, none)],
+                [(0, true, after, none), (80, false, typed, modifiers)],
+            ] {
+                let (events, down) = console_on(layout, &reports);
+                assert!(down.is_empty(), "{layout} {typed}: {down:?} still down");
+                assert_eq!(
+                    summary(&events),
+                    [(key, Press), (key, Release)],
+                    "{layout} {typed}"
+                );
+            }
+
+            // Held until it repeats, and Shift let go first
+            let mut reports = console_hold(typed, modifiers, 0, 800);
+            let next = reports.last().unwrap().0 + 33;
+            reports.extend((0..6).map(|i| (next + i * 33, true, after, none)));
+            reports.push((next + 200, false, after, none));
+            let (events, down) = console_on(layout, &reports);
+            assert!(down.is_empty(), "{layout} {typed}: {down:?} still down");
+            assert_eq!(
+                summary(&events),
+                [(key, Press), (key, Release)],
+                "{layout} {typed}"
+            );
+            assert_eq!(
+                events[1].timestamp - events[0].timestamp,
+                Duration::from_millis(next + 200)
+            );
+        }
+
+        // What AltGr types is on no key of the tables: better no key than a
+        // wrong one, and nothing may stay down
+        let tap = [(0, true, '@', altgr), (80, false, 'q', none)];
+        let (events, down) = console_on("de", &tap);
+        assert!(events.is_empty() && down.is_empty(), "{events:?} {down:?}");
+        // Held, with AltGr let go first, the rest of the hold is a Q
+        let mut reports = console_hold('@', altgr, 0, 800);
+        reports.extend([(830, true, 'q', none), (863, true, 'q', none)]);
+        reports.push((880, false, 'q', none));
+        let (events, down) = console_on("de", &reports);
+        assert!(down.is_empty(), "{down:?}");
+        assert_eq!(summary(&events), [(16, Press), (16, Release)]);
+    }
+
+    #[test]
+    fn a_letter_let_go_with_altgr_down_comes_up() {
+        // Q, then AltGr for the next character before Q is up: it comes up
+        // as '@'
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let reports = [(0, true, 'q', KeyModifiers::NONE), (80, false, '@', altgr)];
+        for layout in ["de", "us"] {
+            let (events, down) = console_on(layout, &reports);
+            assert!(down.is_empty(), "{layout}: {down:?} still down");
+            assert_eq!(
+                summary(&events),
+                [(16, KeyEventType::Press), (16, KeyEventType::Release)]
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_held_while_the_layout_turns_out_to_be_another_comes_up() {
+        // 'y' is another key on a German keyboard, which only the next
+        // letter shows it to be
+        let none = KeyModifiers::NONE;
+        let legends = ["us", "de"].map(|id| Legend::for_xkb(id).unwrap());
+        let (events, down) = console_with(
+            &legends,
+            &[
+                (0, true, 'y', none),
+                (40, true, 'ö', none),
+                (80, false, 'y', none),
+                (120, false, 'ö', none),
+                (400, true, 'y', none),
+                (480, false, 'y', none),
+            ],
+        );
+        assert!(down.is_empty(), "{down:?} still down");
+        let presses: Vec<u16> = events
+            .iter()
+            .filter(|e| e.event_type == KeyEventType::Press)
+            .map(|e| e.key.0)
+            .collect();
+        assert_eq!(presses, [21, 39, 44]);
+    }
+
+    #[test]
+    fn a_held_character_no_key_types_counts_once() {
+        let (mut l, rx) = listener();
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        for (ms, c) in hold('ф', 500, 33, 2000) {
+            assert!(!l.press_at(CtKeyCode::Char(c), at(ms)));
+        }
+        l.press_at(CtKeyCode::Char('ф'), at(4000));
+        assert_eq!(l.terminal_keys().unplaced(), (vec!['ф'], 2));
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn caps_lock_on_macos_is_one_keystroke_per_report() {
+        use KeyEventType::{Press, Release};
+        let (mut l, rx) = listener();
+        l.set_release_reporting(true);
+        l.caps_lock_toggles = true;
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let report =
+            |kind| CtKeyEvent::new_with_kind(CtKeyCode::CapsLock, KeyModifiers::NONE, kind);
+        // On at 0 s, off at 9 s: two taps, not one hold of 9 s
+        l.event_at(&report(KeyEventKind::Press), at(0));
+        assert_eq!(l.pressed_keys(), [CAPS_LOCK]);
+        l.poll_at(at(50));
+        l.poll_at(at(120));
+        assert!(l.pressed_keys().is_empty());
+        l.event_at(&report(KeyEventKind::Release), at(9000));
+        l.poll_at(at(9200));
+        // A terminal that does report the key coming up
+        l.event_at(&report(KeyEventKind::Press), at(12_000));
+        l.event_at(&report(KeyEventKind::Release), at(12_060));
+        l.event_at(&report(KeyEventKind::Press), at(15_000));
+        l.poll_at(at(15_150));
+        l.event_at(&report(KeyEventKind::Release), at(15_200));
+        l.poll_at(at(16_000));
+        let events: Vec<_> = rx
+            .try_iter()
+            .map(|e| ((e.timestamp - t0).as_millis(), e.event_type))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (0, Press),
+                (100, Release),
+                (9000, Press),
+                (9100, Release),
+                (12_000, Press),
+                (12_060, Release),
+                (15_000, Press),
+                (15_100, Release),
+            ]
+        );
+    }
+
+    #[test]
+    fn keys_down_when_the_window_loses_the_focus_come_up() {
+        use crossterm::event::ModifierKeyCode as Mk;
+        let (mut l, rx) = listener();
+        l.set_release_reporting(true);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let none = KeyModifiers::NONE;
+        // Alt+Tab: Alt comes up in the other window. J was held for a second
+        let alt = CtKeyCode::Modifier(Mk::LeftAlt);
+        l.press_with_at(CtKeyCode::Char('j'), none, at(0));
+        l.event_at(
+            &CtKeyEvent::new_with_kind(CtKeyCode::Char('j'), none, KeyEventKind::Repeat),
+            at(1000),
+        );
+        l.press_with_at(alt, KeyModifiers::ALT, at(1050));
+        l.focus_lost_at(at(6000));
+        assert!(l.pressed_keys().is_empty());
+        // Back again: nothing is left of it, and the next press counts
+        assert!(!l.release_with_at(alt, none, at(9000)));
+        assert!(l.press_with_at(alt, KeyModifiers::ALT, at(9500)));
+        l.focus_lost_at(at(9540));
+        l.focus_lost_at(at(9900));
+        let events: Vec<_> = rx
+            .try_iter()
+            .map(|e| ((e.timestamp - t0).as_millis(), e.key.0, e.event_type))
+            .collect();
+        use KeyEventType::{Press, Release};
+        assert_eq!(
+            events,
+            [
+                (0, 36, Press),
+                (1050, 56, Press),
+                // No hold is made up that nobody saw end
+                (1100, 36, Release),
+                (1150, 56, Release),
+                (9500, 56, Press),
+                (9540, 56, Release),
             ]
         );
     }

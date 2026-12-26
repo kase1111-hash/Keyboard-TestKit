@@ -7,6 +7,7 @@
 //! - [`KeyEvent`] - Represents a single keyboard event with timing data
 //! - [`KeyEventType`] - Press or Release event types
 //! - [`KeyboardListener`] - Converts crossterm key events for test processing
+//! - [`TerminalKeys`] - Which key a terminal's key event stands for
 //! - [`KeyboardState`] - Tracks per-key and global state statistics
 //! - [`KeyState`] - Per-key metrics (press count, durations, polling intervals)
 //! - [`KeyCode`] - Platform-independent key identifier (Linux evdev scancodes)
@@ -50,6 +51,7 @@ pub mod layout;
 pub mod legends;
 pub mod remap;
 mod state;
+mod terminal;
 
 #[cfg(target_os = "linux")]
 pub mod evdev_listener;
@@ -57,13 +59,13 @@ pub mod evdev_listener;
 pub use coverage::{key_plan, FormFactor, KeySection, SectionPlan};
 pub use detect::SystemKeyboard;
 pub use device::{main_keyboard, KeyboardId, KeyboardUse, Link};
-pub use event::{
-    crossterm_to_keycode, KeyEvent, KeyEventType, KeyboardListener, AUTO_RELEASE_TIMEOUT,
-};
+pub use event::{KeyEvent, KeyEventType, KeyboardListener, AUTO_RELEASE_TIMEOUT};
 pub use keymap::{get_key_info, key_name, KeyCode, KeyInfo, KEYMAP};
 pub use layout::{KeyboardLayout, LayoutChoice};
 pub use legends::Legend;
 pub use state::{KeyState, KeyboardState};
+pub(crate) use terminal::is_other_script;
+pub use terminal::{crossterm_to_keycode, TerminalKeys, TerminalKind};
 
 #[cfg(target_os = "linux")]
 pub use evdev_listener::{evdev_status, is_evdev_available, EvdevDeviceChange, EvdevListener};

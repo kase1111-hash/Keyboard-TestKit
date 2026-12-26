@@ -41,8 +41,8 @@ use crate::keyboard::coverage::{
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
-    crossterm_to_keycode, key_name, keymap, KeyCode, KeyEvent, KeyEventType, KeyboardState,
-    KeyboardUse,
+    is_other_script, key_name, keymap, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse,
+    Legend, TerminalKeys, TerminalKind,
 };
 use crate::tests::virtual_detect::DiagnosticResult;
 use std::collections::{HashMap, HashSet};
@@ -83,71 +83,34 @@ impl InputSource {
         }
     }
 
-    /// Whether this source can identify `key` at all.
+    /// Whether this source can identify `key` at all, on the layout key names
+    /// follow.
     ///
     /// Evdev sees every scancode. Terminals identify a key by what it types
-    /// (see [`crossterm_to_keycode`]), so keys that type nothing (modifiers,
-    /// CapsLock) are only reported with the kitty keyboard protocol, and keys
-    /// that only exist on ISO/JIS keyboards are never identified. On Windows,
+    /// (see [`TerminalKeys`]), so keys that type nothing (modifiers, CapsLock)
+    /// are only reported with the kitty keyboard protocol, and numpad keys
+    /// are only told from the main block's there. On Windows,
     /// `TerminalWithRelease` is the console API, which drops Shift/Ctrl/Alt and
     /// gives CapsLock and the Windows key no character.
     pub fn can_report(&self, key: KeyCode) -> bool {
         match self {
             Self::Evdev => true,
-            Self::TerminalWithRelease => terminal_can_report(key, !cfg!(windows)),
-            Self::TerminalPressOnly => terminal_can_report(key, false),
+            _ => self.terminal_keys().can_report(key),
         }
     }
-}
 
-/// Whether a terminal can identify `key`; `kitty` is whether it speaks the
-/// kitty keyboard protocol (which reports keys that type no character).
-fn terminal_can_report(key: KeyCode, kitty: bool) -> bool {
-    use crossterm::event::{KeyCode as Ct, ModifierKeyCode as Mk};
-    // Everything a legacy terminal can deliver: printable ASCII and the keys
-    // with their own escape sequences.
-    let mut codes: Vec<Ct> = (' '..='~').map(Ct::Char).collect();
-    codes.extend([
-        Ct::Esc,
-        Ct::Backspace,
-        Ct::Tab,
-        Ct::Enter,
-        Ct::Up,
-        Ct::Down,
-        Ct::Left,
-        Ct::Right,
-        Ct::Home,
-        Ct::End,
-        Ct::PageUp,
-        Ct::PageDown,
-        Ct::Insert,
-        Ct::Delete,
-    ]);
-    codes.extend((1..=12).map(Ct::F));
-    if kitty {
-        codes.extend([
-            Ct::CapsLock,
-            Ct::NumLock,
-            Ct::ScrollLock,
-            Ct::PrintScreen,
-            Ct::Pause,
-            Ct::Menu,
-        ]);
-        codes.extend(
-            [
-                Mk::LeftShift,
-                Mk::RightShift,
-                Mk::LeftControl,
-                Mk::RightControl,
-                Mk::LeftAlt,
-                Mk::RightAlt,
-                Mk::LeftSuper,
-                Mk::RightSuper,
-            ]
-            .map(Ct::Modifier),
-        );
+    /// How the terminal names keys, before anything is typed. (With evdev it
+    /// is only read for commands, in its normal mode.)
+    pub fn terminal_keys(&self) -> TerminalKeys {
+        let kind = match self {
+            Self::TerminalWithRelease if cfg!(windows) => TerminalKind::Console,
+            Self::TerminalWithRelease => TerminalKind::Kitty,
+            Self::TerminalPressOnly | Self::Evdev => TerminalKind::PressOnly,
+        };
+        // Key names follow the US legend also where no layout is known
+        let set = Some(Legend::active()).filter(|l| *l != Legend::us());
+        TerminalKeys::new(kind, set.as_slice())
     }
-    codes.into_iter().any(|c| crossterm_to_keycode(c) == key)
 }
 
 // ============================================================================
@@ -317,6 +280,7 @@ pub const SWEEP_GRACE: Duration = Duration::from_secs(30);
 pub const SWEEP_SETTLE: Duration = Duration::from_secs(10);
 const GRAVE: KeyCode = KeyCode(41);
 const CAPS_LOCK: KeyCode = KeyCode(58);
+const NUMPAD_ENTER: KeyCode = KeyCode(96);
 
 /// Rollover considered good (typical gaming/mechanical keyboards). It is also
 /// the USB boot-protocol limit, so every keyboard should reach it.
@@ -377,6 +341,8 @@ pub struct AnalysisContext<'a> {
 /// The automatic diagnostic test.
 pub struct AutoTest {
     input_source: InputSource,
+    /// Which keys the terminal's events stand for, unless the input is evdev
+    terminal_keys: TerminalKeys,
     state: AutoTestState,
     steps: Vec<StepKind>,
     current: usize,
@@ -438,6 +404,7 @@ impl AutoTest {
     pub fn new(input_source: InputSource) -> Self {
         let mut test = Self {
             input_source,
+            terminal_keys: input_source.terminal_keys(),
             state: AutoTestState::Idle,
             steps: Vec::new(),
             current: 0,
@@ -474,7 +441,58 @@ impl AutoTest {
     /// Change the input source (e.g. once the main loop knows what it got).
     pub fn set_input_source(&mut self, source: InputSource) {
         self.input_source = source;
+        self.terminal_keys = source.terminal_keys();
         self.filter_expected_keys();
+    }
+
+    /// Take over what the terminal listener knows about the layout, which
+    /// decides what the sweep can check.
+    ///
+    /// The characters typed so far are placed anew when the layout turns out
+    /// to be another one: a `-` credited to the key next to the 0 before an
+    /// `ü` arrived was the key next to the right Shift.
+    pub fn set_terminal_keys(&mut self, keys: &TerminalKeys) {
+        if self.terminal_keys == *keys {
+            return;
+        }
+        let known = |k: &TerminalKeys| (k.legend(), k.stray_char().is_some());
+        let changed = known(keys) != known(&self.terminal_keys);
+        self.terminal_keys = keys.clone();
+        if changed && self.input_source != InputSource::Evdev && !self.seen_keys.is_empty() {
+            for key in Legend::typing_keys() {
+                self.seen_keys.remove(&key);
+            }
+            self.seen_keys.extend(keys.typed_keys());
+        }
+        self.filter_expected_keys();
+    }
+
+    /// Which keys the terminal's events stand for.
+    pub fn terminal_keys(&self) -> &TerminalKeys {
+        &self.terminal_keys
+    }
+
+    /// Whether the input source can report `key`, on the layout in use.
+    fn can_report(&self, key: KeyCode) -> bool {
+        self.input_source == InputSource::Evdev || self.terminal_keys.can_report(key)
+    }
+
+    /// Whether numpad keys arrive as the main block's: `5` is `5`. Then they
+    /// cannot be checked, and they would vouch for keys nobody pressed.
+    fn numpad_looks_like_main_block(&self) -> bool {
+        self.plan.iter().any(|s| s.section == KeySection::Numpad) && !self.can_report(NUMPAD_ENTER)
+    }
+
+    /// Instruction for `step`, for what the input source can tell.
+    pub fn instruction(&self, step: StepKind) -> String {
+        match step {
+            StepKind::Sweep if self.numpad_looks_like_main_block() => {
+                "Press every key except the numpad once, in any order (use the main block's \
+                 digits and Enter)."
+                    .to_string()
+            }
+            _ => step.instruction().to_string(),
+        }
     }
 
     /// The input source this test assumes.
@@ -523,7 +541,7 @@ impl AutoTest {
             .keys
             .iter()
             .copied()
-            .filter(|k| self.input_source.can_report(*k))
+            .filter(|k| self.can_report(*k))
             .collect()
     }
 
@@ -555,7 +573,7 @@ impl AutoTest {
         self.plan
             .iter()
             .flat_map(|s| s.keys.iter().copied())
-            .filter(|k| !self.input_source.can_report(*k))
+            .filter(|k| !self.can_report(*k))
             .collect()
     }
 
@@ -1176,13 +1194,19 @@ impl AutoTest {
                     || coverage.iter().any(|c| c.swept());
                 findings.extend(borrowed_keys_finding(borrowed, &self.sweep_chords, judged));
             }
-            findings.extend(sweep_findings(
-                self.input_source,
-                outcome,
-                &coverage,
-                !other_keys.is_empty() || !self.sweep_chords.is_empty(),
-                &held_down,
-            ));
+            // Where all that arrived is characters of an unknown layout, the
+            // keys do work, and the finding on that says all there is to say
+            let untraced = self.untraced_finding();
+            if untraced.is_none() || coverage.iter().any(|c| c.verified > 0) {
+                findings.extend(sweep_findings(
+                    self.input_source,
+                    outcome,
+                    &coverage,
+                    !other_keys.is_empty() || !self.sweep_chords.is_empty(),
+                    &held_down,
+                    self.terminal_keys.layout_known(),
+                ));
+            }
             // Pressing the key would have corrected the guess; a dead one
             // goes unnoticed unless the user is told to look for it
             if let Some(layout) = self.guessed_layout.filter(|l| !l.has_iso_key()) {
@@ -1222,6 +1246,8 @@ impl AutoTest {
                 );
             }
         }
+        findings.extend(self.untraced_finding());
+
         // --- Stuck keys (continuous) --------------------------------------
         // Only a key that is *still* down past the threshold is stuck; one
         // that was held long and then released is a normal long hold. The
@@ -1513,7 +1539,10 @@ impl AutoTest {
         if !findings.iter().any(Finding::is_issue) {
             let scope = if self.state == AutoTestState::Complete {
                 self.clean_run_summary()
-            } else if self.presses_during_run > 0 || ctx.keyboard_state.total_events() > 0 {
+            } else if self.presses_during_run > 0
+                || ctx.keyboard_state.total_events() > 0
+                || self.untraced().is_some()
+            {
                 "No issues detected so far".to_string()
             } else {
                 "No input yet".to_string()
@@ -1538,10 +1567,102 @@ impl AutoTest {
         findings
     }
 
+    /// Characters that arrived but are on no key of the layout, if any: a
+    /// limitation of the setup, not of the keyboard.
+    fn untraced_finding(&self) -> Option<Finding> {
+        let (chars, presses) = self.untraced()?;
+        let layout = self.terminal_keys.legend().name;
+        Some(Finding::new(
+            Severity::Info,
+            "Layout",
+            format!("{presses} key press(es) could not be traced to a key: {chars}"),
+            format!(
+                "No key of the {layout} layout types that, with or without Shift, so these \
+                 presses are in no count and no check."
+            ),
+            match self.layout_advice() {
+                Some(advice) => format!(
+                    "The keyboard types another layout, so only the keys that are the same on \
+                     both were checked: {advice}."
+                ),
+                None if self
+                    .terminal_keys
+                    .unplaced()
+                    .0
+                    .iter()
+                    .any(|c| is_other_script(*c)) =>
+                {
+                    "They were typed while another layout was switched on, and are missing from \
+                     the checks: press those keys again."
+                        .to_string()
+                }
+                None => "Characters typed with AltGr cannot be traced: press each key by itself. \
+                         If you did, choose your layout in Settings (Key Labels)."
+                    .to_string(),
+            },
+        ))
+    }
+
+    /// The characters that could not be traced to a key, for display, and how
+    /// many key presses typed them.
+    fn untraced(&self) -> Option<(String, u32)> {
+        const LISTED: usize = 12;
+        if self.input_source == InputSource::Evdev {
+            return None;
+        }
+        let (chars, presses) = self.terminal_keys.unplaced();
+        if chars.is_empty() {
+            return None;
+        }
+        let mut list: Vec<String> = chars.iter().take(LISTED).map(char::to_string).collect();
+        if chars.len() > LISTED {
+            list.push("...".to_string());
+        }
+        Some((list.join(" "), presses))
+    }
+
+    /// How to tell the program the layout, once something typed shows that it
+    /// has the wrong one.
+    pub fn layout_advice(&self) -> Option<String> {
+        let c = self.terminal_keys.stray_char()?;
+        let types = |l: &&'static Legend| l.key_for_char(c, None).is_some();
+        // Settings has the layouts that keyboards are sold with
+        Some(if Legend::printed().any(|l| types(&l)) {
+            "choose your layout in Settings (Key Labels)".to_string()
+        } else if let Some(legend) = Legend::known().find(types) {
+            format!(
+                "restart with --legends and your layout ({} for {})",
+                legend.id(),
+                legend.name
+            )
+        } else {
+            "switch the system to a US layout for the test".to_string()
+        })
+    }
+
+    /// The row on characters that could not be traced to a key, for the
+    /// Dashboard and the sweep.
+    pub fn untraced_row(&self) -> Option<TestResult> {
+        let (chars, presses) = self.untraced()?;
+        let layout = self.terminal_keys.legend().name;
+        let mut value = format!("{chars} - on no {layout} key ({presses} pressed)");
+        if let Some(advice) = self.layout_advice() {
+            value.push_str(&format!(": {advice}"));
+        }
+        Some(TestResult::new("Not traced", value, ResultStatus::Warning))
+    }
+
     /// The sweep's progress: a row per section, and when it ends.
     fn sweep_rows(&self, now: Instant) -> Vec<TestResult> {
         let mut rows = Vec::new();
         for section in self.coverage() {
+            if section.section == KeySection::Numpad && self.numpad_looks_like_main_block() {
+                rows.push(TestResult::info(
+                    section.section.name(),
+                    "not checkable here: this terminal reports its keys as the main block's",
+                ));
+                continue;
+            }
             if section.checkable == 0 {
                 continue;
             }
@@ -1580,6 +1701,18 @@ impl AutoTest {
                 },
             ));
         }
+        // (Terminals report nothing while another window has the focus)
+        let windows_key = [keymap::KEY_LSUPER, keymap::KEY_RSUPER];
+        if self.input_source != InputSource::Evdev
+            && !cfg!(target_os = "macos")
+            && self.can_report(keymap::KEY_LSUPER)
+            && !windows_key.iter().any(|k| self.seen_keys.contains(k))
+        {
+            rows.push(TestResult::info(
+                "Windows key",
+                "press it last: the menu it opens takes the keyboard away from this window",
+            ));
+        }
         rows.push(TestResult::info(
             "Ends",
             match self.sweep_settles_at() {
@@ -1590,6 +1723,7 @@ impl AutoTest {
                 None => "when every key is checked, or press Ctrl+N if some do nothing".to_string(),
             },
         ));
+        rows.extend(self.untraced_row());
         let unreportable = self.unreportable_keys().len();
         if unreportable > 0 {
             rows.push(TestResult::info(
@@ -1642,7 +1776,7 @@ impl AutoTest {
                 ));
                 rows.push(TestResult::new(
                     "Do this",
-                    step.instruction(),
+                    self.instruction(step),
                     ResultStatus::Warning,
                 ));
                 let remaining = self
@@ -1816,12 +1950,15 @@ fn absence_is_normal(key: KeyCode) -> bool {
 ///
 /// `others_seen` is whether keys registered that the sweep does not check.
 /// `held_down` are keys that were down throughout: they did register.
+/// `layout_known` is whether a terminal's characters tell for certain which
+/// digit and punctuation keys they came from.
 fn sweep_findings(
     source: InputSource,
     outcome: StepOutcome,
     coverage: &[SectionCoverage],
     others_seen: bool,
     held_down: &HashSet<KeyCode>,
+    layout_known: bool,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let cut_short = matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted);
@@ -1976,7 +2113,7 @@ fn sweep_findings(
         }
     } else {
         dead.extend(unusual);
-        findings.extend(terminal_missing_findings(dead));
+        findings.extend(terminal_missing_findings(dead, layout_known));
     }
 
     if !not_reached.is_empty() {
@@ -2083,13 +2220,13 @@ fn borrowed_keys_finding(keys: Vec<KeyCode>, chords: &[Chord], judged: bool) -> 
 
 /// Keys that never registered through a terminal, which may just not pass
 /// them on.
-fn terminal_missing_findings(missing: Vec<KeyCode>) -> Vec<Finding> {
-    // Letters and the named keys reach the terminal on any Latin layout;
-    // digits and punctuation type other characters on non-US layouts, and
-    // the desktop may keep modifier and function keys to itself.
-    let (definite, uncertain): (Vec<KeyCode>, Vec<KeyCode>) = missing
-        .into_iter()
-        .partition(|k| reported_on_any_layout(*k));
+fn terminal_missing_findings(missing: Vec<KeyCode>, layout_known: bool) -> Vec<Finding> {
+    // Letters and the named keys reach the terminal on any Latin layout,
+    // digits and punctuation on one we know. The desktop may keep modifier
+    // and function keys to itself.
+    let (definite, uncertain): (Vec<KeyCode>, Vec<KeyCode>) = missing.into_iter().partition(|k| {
+        reported_on_any_layout(*k) || (layout_known && reported_on_a_known_layout(*k))
+    });
     let better = if cfg!(target_os = "linux") {
         " Run with sudo (or join the 'input' group) so evdev can tell for certain."
     } else {
@@ -2113,17 +2250,16 @@ fn terminal_missing_findings(missing: Vec<KeyCode>) -> Vec<Finding> {
         findings.push(finding(
             Severity::Warning,
             definite,
-            "If you pressed them, the keys may be dead (unless a non-Latin layout such \
-             as Cyrillic was active); check them in a text editor.",
+            "If you pressed them, the keys may be dead; check them in a text editor.",
         ));
     }
     if !uncertain.is_empty() {
         findings.push(finding(
             Severity::Info,
             uncertain,
-            "Not evidence of a fault: on non-US layouts these keys type characters the \
-             terminal cannot map back, the desktop or the terminal may keep function and \
-             modifier keys to itself, or they were not pressed.",
+            "Not evidence of a fault: the desktop or the terminal may keep function and \
+             modifier keys to itself, accent keys type nothing by themselves, not every \
+             keyboard has all of these, or they were not pressed.",
         ));
     }
     findings
@@ -2177,13 +2313,20 @@ fn reported_on_any_layout(key: KeyCode) -> bool {
     )
 }
 
+/// Digits and punctuation: what they type depends on the layout. The two that
+/// are accent keys on US-International, and the keys only some keyboards have,
+/// are not among them.
+fn reported_on_a_known_layout(key: KeyCode) -> bool {
+    matches!(key.0, 2..=13 | 26 | 27 | 39 | 43 | 51..=53)
+}
+
 /// What to do about keys the input source cannot report.
 fn unreportable_advice(source: InputSource) -> &'static str {
     if cfg!(target_os = "linux") {
         "Run with sudo (or add your user to the 'input' group) so evdev can check them."
     } else if source == InputSource::TerminalPressOnly {
         "A terminal with the kitty keyboard protocol (kitty, Ghostty, Alacritty 0.13+, \
-         or WezTerm with enable_kitty_keyboard = true) reports modifier keys."
+         or WezTerm with enable_kitty_keyboard = true) reports modifier and numpad keys."
     } else {
         "This console does not report them; check them in another application."
     }
@@ -3955,20 +4098,155 @@ mod tests {
         }
 
         // The kitty protocol reports modifiers and CapsLock too
+        let can_report = |k, kind| TerminalKeys::new(kind, &[Legend::us()]).can_report(k);
         for k in &modifiers_and_caps {
-            assert!(terminal_can_report(*k, true), "{:?}", k);
-            assert!(!terminal_can_report(*k, false), "{:?}", k);
+            assert!(can_report(*k, TerminalKind::Kitty), "{:?}", k);
+            assert!(!can_report(*k, TerminalKind::PressOnly), "{:?}", k);
         }
 
-        // No terminal can identify the ISO and JIS extra keys
-        for k in [86u16, 92, 93, 94] {
-            assert!(!terminal_can_report(KeyCode(k), true), "{}", k);
+        // No terminal can identify the JIS extra keys, which type nothing
+        for k in [92, 93, 94] {
+            assert!(!can_report(KeyCode(k), TerminalKind::Kitty), "{}", k);
             assert!(InputSource::Evdev.can_report(KeyCode(k)));
         }
-        let mut t = AutoTest::new(InputSource::TerminalWithRelease);
+    }
+
+    #[test]
+    fn the_key_only_iso_keyboards_have_is_checked_where_it_types_a_character_of_its_own() {
+        // '<' on a German keyboard, a backslash on a British one; on a US
+        // layout '<' is Shift+Comma unless the terminal names the key
+        let iso = |source: InputSource, legend: &str| {
+            let mut t = AutoTest::new(source);
+            t.set_expected_keys(expected_keys_for_layout(KeyboardLayout::Iso));
+            let legend = Legend::for_xkb(legend).unwrap();
+            let kind = source.terminal_keys().kind();
+            t.set_terminal_keys(&TerminalKeys::new(kind, &[legend]));
+            let expected = t.expected_keys().contains(&KeyCode(86));
+            assert_eq!(t.unreportable_keys().contains(&KeyCode(86)), !expected);
+            expected
+        };
+        for source in [
+            InputSource::TerminalPressOnly,
+            InputSource::TerminalWithRelease,
+        ] {
+            assert!(iso(source, "de"));
+            assert!(iso(source, "gb"));
+        }
+        assert!(!iso(InputSource::TerminalPressOnly, "us"));
+    }
+
+    /// A sweep fed through what a terminal of the source's kind reports, one
+    /// plain press per character of `typed`.
+    fn terminal_sweep(source: InputSource, legends: &[&str], typed: &str) -> AutoTest {
+        use crossterm::event::{KeyCode as Ct, KeyEvent as CtEvent, KeyModifiers};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut listener = crate::keyboard::KeyboardListener::new(tx);
+        listener.set_release_reporting(source.has_release_events());
+        let legends: Vec<_> = legends
+            .iter()
+            .map(|id| Legend::for_xkb(id).unwrap())
+            .collect();
+        listener.set_legends(&legends);
+        let mut t = AutoTest::new(source);
         t.set_expected_keys(expected_keys_for_layout(KeyboardLayout::Iso));
-        assert!(!t.expected_keys().contains(&KeyCode(86)));
-        assert!(t.unreportable_keys().contains(&KeyCode(86)));
+        t.set_terminal_keys(listener.terminal_keys());
+        t.start();
+        t.tick_at(Instant::now() + IDLE_DURATION);
+        t.step_started = Some(Instant::now());
+        for c in typed.chars() {
+            let modifiers = if c.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            listener.send_event(&CtEvent::new(Ct::Char(c), modifiers));
+            while let Ok(event) = rx.try_recv() {
+                t.process_event(&event);
+            }
+            t.set_terminal_keys(listener.terminal_keys());
+        }
+        t
+    }
+
+    const DE_KEYS: &str = "1234567890ßqwertzuiopü+asdfghjklöä#<yxcvbnm,.- ";
+
+    #[test]
+    fn a_dead_key_of_a_german_keyboard_is_found_through_a_terminal() {
+        // Both the ISO key and the '-' key are tested by what they type
+        let parts = ctx_parts();
+        for source in [
+            InputSource::TerminalPressOnly,
+            InputSource::TerminalWithRelease,
+        ] {
+            for (legends, dead) in [(&["de"][..], 53), (&["us", "de"], 53), (&["de"], 8)] {
+                let typed: String = DE_KEYS
+                    .chars()
+                    .filter(|c| *c != if dead == 53 { '-' } else { '7' })
+                    .collect();
+                let mut t = terminal_sweep(source, legends, &typed);
+                t.finish_step(StepKind::Sweep, StepOutcome::TimedOut, Instant::now());
+                assert_eq!(t.terminal_keys().legend().name, "German");
+                let findings = t.analyze(&ctx!(parts));
+                let warned: Vec<u16> = findings
+                    .iter()
+                    .filter(|f| f.category == "Not registered" && f.is_issue())
+                    .flat_map(|f| f.keys.iter().map(|k| k.0))
+                    // Enter, the arrows and so on were not pressed either
+                    .filter(|k| Legend::typing_keys().any(|t| t.0 == *k))
+                    .collect();
+                assert_eq!(warned, [dead], "{source:?} {legends:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layout_nobody_set_blames_no_key() {
+        // A French keyboard where the system says US: only the letters say
+        // which key was pressed
+        let typed = "²&é\"'(-è_çà)=azertyuiop$qsdfghjklmù*<wxcvbn,;:! ";
+        let t = terminal_sweep(InputSource::TerminalPressOnly, &["us"], typed);
+        for key in [2, 7, 12, 39, 51] {
+            assert!(!t.expected_keys().contains(&KeyCode(key)), "{key}");
+        }
+        let missing = t.sweep_missing();
+        assert!(
+            !missing
+                .iter()
+                .any(|k| Legend::typing_keys().any(|t| t == *k)),
+            "{missing:?}"
+        );
+        let rows = t.results(&[]);
+        let row = rows.iter().find(|r| r.label == "Not traced").unwrap();
+        assert!(row.value.contains("é"), "{}", row.value);
+        assert!(row.value.contains("choose your layout"), "{}", row.value);
+
+        // Settings has no Cyrillic layouts
+        let t = terminal_sweep(InputSource::TerminalWithRelease, &["us"], "ф");
+        let advice = t.layout_advice().unwrap();
+        assert!(advice.contains("(ru for Russian)"), "{advice}");
+        // Switched back to the layout that is set: the key is still to press
+        let t = terminal_sweep(InputSource::TerminalWithRelease, &["us"], "фq");
+        assert_eq!(t.layout_advice(), None);
+        assert!(!t.verified_keys().contains(&KeyCode(30)));
+        let advice = t.untraced_finding().unwrap().advice;
+        assert!(advice.contains("press those keys again"), "{advice}");
+        // Not the user's layout, but no key of it either
+        let t = terminal_sweep(InputSource::TerminalPressOnly, &["de"], "@");
+        assert_eq!(t.layout_advice(), None);
+        assert!(t.untraced_row().is_some());
+    }
+
+    #[test]
+    fn choosing_the_layout_after_the_sweep_places_what_was_typed() {
+        let mut t = terminal_sweep(InputSource::TerminalPressOnly, &["us"], DE_KEYS);
+        assert!(!t.verified_keys().contains(&KeyCode(53)));
+        let mut keys = t.terminal_keys().clone();
+        keys.set_legends(&[Legend::for_xkb("de").unwrap()]);
+        t.set_terminal_keys(&keys);
+        for key in [12, 21, 26, 53, 86] {
+            assert!(t.verified_keys().contains(&KeyCode(key)), "{key}");
+        }
+        assert!(t.untraced_row().is_none());
     }
 
     #[test]
