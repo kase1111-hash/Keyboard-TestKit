@@ -9,7 +9,8 @@ use crate::config::{
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::remap::FnKeyMode;
 use crate::keyboard::{
-    key_plan, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse, Legend, SystemKeyboard,
+    key_plan, main_keyboard, InputPath, KeyCode, KeyEvent, KeyEventType, KeySource, KeyboardId,
+    KeyboardState, KeyboardUse, Legend, Link, NoRawInput, PressKind, SystemKeyboard,
 };
 use crate::report::{ReportInput, SessionReport};
 use crate::tests::{
@@ -19,6 +20,7 @@ use crate::tests::{
 };
 use crate::ui::theme::ThemeColors;
 use crate::ui::widgets::SettingsItem;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -84,6 +86,45 @@ impl DisconnectLog {
     /// A keyboard came back: the next node lost is a new disconnect.
     fn node_found(&mut self) {
         self.last = None;
+    }
+}
+
+/// Which keys were typed on which keyboard since the tests were last reset.
+#[derive(Debug, Default)]
+struct TypedKeys {
+    /// When that was: earlier presses, read late, are not part of it
+    since: Option<Instant>,
+    /// The keys pressed on each keyboard, and when one was last
+    keyboards: Vec<(KeyboardId, HashSet<KeyCode>, Instant)>,
+}
+
+impl TypedKeys {
+    /// A key was pressed on `keyboard` at `at`.
+    fn add(&mut self, keyboard: &KeyboardId, key: KeyCode, at: Instant) {
+        match self.keyboards.iter_mut().find(|(id, ..)| id == keyboard) {
+            Some((_, keys, last)) => {
+                keys.insert(key);
+                *last = at.max(*last);
+            }
+            None => self
+                .keyboards
+                .push((keyboard.clone(), HashSet::from([key]), at)),
+        }
+    }
+
+    /// The keys pressed on other keyboards but not on `main`.
+    fn elsewhere(&self, main: &KeyboardId) -> Vec<KeyCode> {
+        let (on_main, others): (Vec<_>, Vec<_>) =
+            self.keyboards.iter().partition(|(id, ..)| id == main);
+        let mut keys: Vec<KeyCode> = others
+            .iter()
+            .flat_map(|(_, keys, _)| keys)
+            .filter(|key| !on_main.iter().any(|(_, keys, _)| keys.contains(key)))
+            .copied()
+            .collect();
+        keys.sort_unstable_by_key(|k| k.0);
+        keys.dedup();
+        keys
     }
 }
 
@@ -315,6 +356,13 @@ pub struct App {
     /// The keyboards the input came from since the tests were last reset
     /// (evdev only)
     pub keyboards: Vec<KeyboardUse>,
+    /// The way keys take to this program
+    pub input_path: InputPath,
+    /// What was typed on each of `keyboards`
+    typed_on: TypedKeys,
+    /// The source to change to at the next run or reset (see
+    /// [`App::offer_input_source`])
+    next_input_source: Option<InputSource>,
     /// Guided automatic diagnostic
     pub auto_test: AutoTest,
     /// Where key events come from (affects what the diagnostics can judge)
@@ -402,6 +450,9 @@ impl App {
             keyboard_layout: KeyboardLayout::default(),
             system_keyboard,
             keyboards: Vec::new(),
+            input_path: InputPath::default(),
+            typed_on: TypedKeys::default(),
+            next_input_source: None,
             auto_test,
             input_source,
             findings: Vec::new(),
@@ -545,6 +596,188 @@ impl App {
         self.rollover_test.set_input_source(source);
         self.shortcut_test.set_input_source(source);
         self.virtual_test.set_input_source(source);
+    }
+
+    /// Change to another source of key events while the app runs.
+    ///
+    /// Data of two sources must not be judged together, so the tests start
+    /// over. A run in progress is left alone, and so is the result of one:
+    /// the change then waits until the next run or reset. Returns whether it
+    /// was made at once.
+    pub fn offer_input_source(&mut self, source: InputSource) -> bool {
+        self.next_input_source = (source != self.input_source).then_some(source);
+        if self.next_input_source.is_none() {
+            return true;
+        }
+        if self.auto_test.is_running() || self.auto_test.finished_at().is_some() {
+            return false;
+        }
+        self.change_input_source();
+        self.refresh_findings();
+        true
+    }
+
+    /// Make the change [`App::offer_input_source`] put off, if there is one.
+    fn change_input_source(&mut self) {
+        if let Some(source) = self.next_input_source.take() {
+            // Keys that are down for one source are not for the other
+            self.keyboard_state.reset();
+            self.set_input_source(source);
+            for test in self.all_tests_mut() {
+                test.reset();
+            }
+            self.clear_recorded_input();
+            if source == InputSource::Evdev {
+                self.input_path.no_raw_input = None;
+                // No key read directly was noted yet: the one that asked for
+                // the change is the first
+                self.typed_on.since = None;
+            }
+        }
+    }
+
+    /// What the user types reaches the terminal, but none of the devices that
+    /// are read sent it (see [`crate::keyboard::SourceWatch`]): take the keys
+    /// from there, as `terminal`. A run in progress has heard nothing and
+    /// would call every key dead, so it stops.
+    pub fn typing_only_in_terminal(&mut self, terminal: InputSource) {
+        let stopped = self.auto_test.is_running();
+        self.abort_auto_test();
+        self.input_path.no_raw_input = Some(NoRawInput::OnlyTerminal);
+        let status = if self.offer_input_source(terminal) {
+            "Your keys only reach the terminal: they are read from there now"
+        } else if stopped {
+            "Your keys only reach the terminal: auto test stopped, press Enter, then A"
+        } else {
+            "Your keys only reach the terminal: the next auto test reads them from there"
+        };
+        self.refresh_findings();
+        self.set_status(status.to_string());
+    }
+
+    /// The user types on a keyboard that is read directly: take the keys from
+    /// there.
+    pub fn typing_on_devices(&mut self) {
+        if self.input_source == InputSource::Evdev {
+            // Nothing to change after all
+            self.next_input_source = None;
+            self.input_path.no_raw_input = None;
+        } else if self.offer_input_source(InputSource::Evdev) {
+            self.set_status("The keyboard you type on is read directly now".to_string());
+        } else {
+            self.set_status(if self.auto_test.is_running() {
+                "This run reads the terminal: Ctrl+C, Enter, then A tests this keyboard directly"
+                    .to_string()
+            } else {
+                "The next auto test reads this keyboard directly".to_string()
+            });
+        }
+    }
+
+    /// Forget what was counted for the tests, along with them.
+    fn clear_recorded_input(&mut self) {
+        self.total_events = 0;
+        self.keyboards.clear();
+        self.typed_on = TypedKeys {
+            since: Some(Instant::now()),
+            ..TypedKeys::default()
+        };
+    }
+
+    /// Note which keyboard the keys about to be processed are on (see
+    /// `EvdevListener::take_key_sources`).
+    pub fn note_key_sources(&mut self, sources: &[KeySource]) {
+        for source in sources {
+            if source.kind != PressKind::AlsoHeldElsewhere {
+                self.input_path
+                    .held_on
+                    .insert(source.key, source.keyboard.name.clone());
+            }
+            let counts = source.kind != PressKind::FoundDown
+                && self.state == AppState::Running
+                && self.typed_on.since.is_none_or(|since| source.at >= since);
+            if !counts {
+                continue;
+            }
+            self.typed_on.add(&source.keyboard, source.key, source.at);
+            match self.keyboards.iter_mut().find(|k| k.id == source.keyboard) {
+                Some(keyboard) => keyboard.presses += 1,
+                None => self.keyboards.push(KeyboardUse {
+                    id: source.keyboard.clone(),
+                    presses: 1,
+                }),
+            }
+        }
+    }
+
+    /// Process an event of a device that sends hotkeys only (see
+    /// `EvdevListener::take_hotkeys`). Such a key counts as registered, but
+    /// its driver made up the release, and nobody typed it on the keyboard
+    /// under test: it says nothing about switches, rollover or timing.
+    pub fn process_hotkey(&mut self, event: &KeyEvent) {
+        if self.state != AppState::Running {
+            return;
+        }
+        self.total_events += 1;
+        self.oem_test.process_event(event);
+        if self.auto_test.current_step() == Some(StepKind::Sweep) {
+            self.auto_test.process_event(event);
+        }
+    }
+
+    /// The keyboards for display: the one typed on, or those that could be.
+    fn keyboard_rows(&self) -> Vec<TestResult> {
+        if self.input_source != InputSource::Evdev {
+            return Vec::new();
+        }
+        let attached = &self.input_path.attached;
+        let mut rows = Vec::new();
+        match main_keyboard(&self.keyboards) {
+            Some(main) => {
+                rows.push(TestResult::info(
+                    "Keyboard",
+                    format!("{}, {}", main.id, main.count()),
+                ));
+                for other in self.keyboards.iter().filter(|k| k.id != main.id) {
+                    rows.push(TestResult::info(
+                        "Also typed on",
+                        format!("{}, {}", other.id, other.count()),
+                    ));
+                }
+            }
+            None => {
+                // Remote desktops and remappers have one ready, unused
+                let mut choice: Vec<&KeyboardId> = attached
+                    .iter()
+                    .filter(|k| k.link != Link::Virtual)
+                    .collect();
+                if choice.is_empty() {
+                    choice.extend(attached);
+                }
+                let real: Vec<String> = choice.iter().map(|k| k.to_string()).collect();
+                let hint = match real.len() {
+                    0 => "none connected".to_string(),
+                    1 => real[0].clone(),
+                    n => format!("{n} connected: {} - use one at a time", real.join(", ")),
+                };
+                rows.push(TestResult::info("Keyboard", hint));
+            }
+        }
+        if let Some(notes) = self.input_path.silent_keyboards() {
+            rows.push(TestResult::info("Not read", notes));
+        }
+        rows
+    }
+
+    /// The input source for display, and why it is not the keyboard itself.
+    fn input_summary(&self) -> String {
+        let name = self.input_source.name();
+        match self.input_path.reason() {
+            Some(reason) if self.input_source != InputSource::Evdev => {
+                format!("{name} - {reason}")
+            }
+            _ => name.to_string(),
+        }
     }
 
     /// Returns mutable references to all 8 test modules for batch operations.
@@ -709,6 +942,14 @@ impl App {
 
     /// Recompute the diagnostic findings now.
     pub fn refresh_findings(&mut self) {
+        let main = main_keyboard(&self.keyboards).map(|k| &k.id);
+        let typed = &self.typed_on;
+        self.input_path.elsewhere = main.map_or(Vec::new(), |main| typed.elsewhere(main));
+        self.input_path.last_press = typed
+            .keyboards
+            .iter()
+            .find(|(id, ..)| Some(id) == main)
+            .map(|(.., last)| *last);
         self.findings = self.auto_test.analyze(&self.analysis_context());
         self.findings_updated = Some(Instant::now());
     }
@@ -725,6 +966,7 @@ impl App {
             oem_keys: &self.oem_test,
             keyboard_state: &self.keyboard_state,
             keyboards: &self.keyboards,
+            input: &self.input_path,
             keyboard_disconnects: self.disconnects.count,
             disconnected_devices: &self.disconnects.devices,
         }
@@ -801,9 +1043,10 @@ impl App {
         // (a keyboard replugged before the run is not a fault of the run).
         // Keys down right now (a jammed key, the Shift used to type 'A') are
         // kept: the idle step is there to catch a key stuck before the run.
+        self.change_input_source();
         self.reset_tests_keeping_held_keys(&[], Instant::now());
         self.disconnects = DisconnectLog::default();
-        self.total_events = 0;
+        self.clear_recorded_input();
         self.stickiness_test
             .set_threshold(self.config.stickiness.stuck_threshold_ms);
         self.last_auto_step = None;
@@ -941,13 +1184,14 @@ impl App {
     /// [`App::reset_all`] asked for by a command keystroke made of `chord`
     /// (see [`App::reset_current_on_chord`]).
     pub fn reset_all_on_chord(&mut self, chord: &[KeyCode]) {
+        self.change_input_source();
         self.reset_tests_keeping_held_keys(chord, Instant::now());
         self.auto_test.reset();
         self.stickiness_test
             .set_threshold(self.config.stickiness.stuck_threshold_ms);
         self.last_auto_step = None;
         self.disconnects = DisconnectLog::default();
-        self.total_events = 0;
+        self.clear_recorded_input();
         self.refresh_findings();
         self.set_status("All tests reset".to_string());
     }
@@ -970,6 +1214,7 @@ impl App {
     fn reset_current_on_chord_at(&mut self, chord: &[KeyCode], now: Instant) {
         if self.view == AppView::AutoTest {
             self.auto_test.reset();
+            self.change_input_source();
             // Restores the stuck-key threshold if a step had relaxed it
             self.apply_auto_step_transition();
             self.refresh_findings();
@@ -1027,6 +1272,11 @@ impl App {
                         .map_or(0, |i| i + 1);
                     rows.insert(at, TestResult::warning("Keys", AFTER_RUN_HINT));
                 }
+                let at = rows
+                    .iter()
+                    .position(|r| r.label.is_empty())
+                    .unwrap_or(rows.len());
+                rows.splice(at..at, self.keyboard_rows());
                 rows
             }
             AppView::Help | AppView::Settings => Vec::new(),
@@ -1090,7 +1340,14 @@ impl App {
 
         results.push(TestResult::info("Layout", self.layout_summary()));
 
-        results.push(TestResult::info("Input", self.input_source.name()));
+        results.push(TestResult::info("Input", self.input_summary()));
+        results.extend(self.keyboard_rows());
+        if !self.input_path.hotkey_devices.is_empty() {
+            results.push(TestResult::info(
+                "Hotkeys from",
+                self.input_path.hotkey_devices.join(", "),
+            ));
+        }
 
         if !self.config_notes.is_empty() {
             results.push(TestResult::info("", ""));
@@ -2348,5 +2605,166 @@ mod tests {
             app.settings_items()[2].value,
             BOUNCE_WINDOW_MS_MIN.to_string()
         );
+    }
+
+    fn keyboard(name: &str, link: Link) -> KeyboardId {
+        KeyboardId {
+            name: name.to_string(),
+            link,
+            ..KeyboardId::default()
+        }
+    }
+
+    fn source_of(id: &KeyboardId, key: u16, at: Instant, kind: PressKind) -> KeySource {
+        KeySource {
+            keyboard: id.clone(),
+            key: KeyCode(key),
+            at,
+            kind,
+        }
+    }
+
+    fn evdev_app() -> App {
+        let mut app = App::default();
+        app.set_input_source(InputSource::Evdev);
+        app
+    }
+
+    #[test]
+    fn the_keyboard_typed_on_is_named() {
+        let laptop = keyboard("Laptop", Link::Internal);
+        let k2 = keyboard("K2", Link::Bluetooth);
+        let mut app = evdev_app();
+        app.input_path.attached = vec![laptop.clone(), k2.clone()];
+        let row = |app: &App, label: &str| {
+            let rows = app.dashboard_results();
+            rows.into_iter().find(|r| r.label == label).map(|r| r.value)
+        };
+        assert!(row(&app, "Keyboard").unwrap().starts_with("2 connected"));
+
+        let now = Instant::now();
+        let pressed = |id, key| source_of(id, key, now, PressKind::Pressed);
+        app.note_key_sources(&[pressed(&laptop, 30), pressed(&k2, 30), pressed(&k2, 31)]);
+        // A key found down was not typed; one held elsewhere too was
+        app.note_key_sources(&[
+            source_of(&laptop, 14, now, PressKind::FoundDown),
+            source_of(&laptop, 42, now, PressKind::AlsoHeldElsewhere),
+        ]);
+        app.note_key_sources(&[pressed(&k2, 32), pressed(&k2, 33)]);
+        assert_eq!(main_keyboard(&app.keyboards).unwrap().id, k2);
+        assert_eq!(app.keyboards.len(), 2);
+        assert_eq!(app.input_path.held_on[&KeyCode(14)], "Laptop");
+        app.refresh_findings();
+        assert_eq!(app.input_path.elsewhere, vec![KeyCode(42)]);
+        assert_eq!(app.input_path.last_press, Some(now));
+        assert_eq!(row(&app, "Keyboard").unwrap(), "K2 (Bluetooth), 4 presses");
+        assert!(row(&app, "Also typed on").unwrap().contains("2 presses"));
+
+        // A run counts anew, without the A that started it, read late
+        app.start_auto_test();
+        assert!(app.keyboards.is_empty());
+        app.note_key_sources(&[pressed(&laptop, 30)]);
+        assert!(app.keyboards.is_empty());
+        let later = Instant::now();
+        app.note_key_sources(&[source_of(&k2, 30, later, PressKind::Pressed)]);
+        assert_eq!(app.keyboards.len(), 1);
+        app.reset_all();
+        assert!(app.keyboards.is_empty());
+    }
+
+    #[test]
+    fn hotkeys_of_a_driver_are_captured_but_not_judged() {
+        // Brightness and the ROG key, released by the driver at once
+        let tap = |app: &mut App, key| {
+            let now = Instant::now();
+            app.process_hotkey(&event_at(key, KeyEventType::Press, now));
+            app.process_hotkey(&event_at(key, KeyEventType::Release, now));
+        };
+        let mut app = evdev_app();
+        app.start_auto_test();
+        // The idle check hears a lid or power button driver, too
+        tap(&mut app, 224);
+        while app.auto_test.current_step() != Some(StepKind::Sweep) {
+            app.skip_auto_step();
+        }
+        tap(&mut app, 148);
+        tap(&mut app, 148);
+        app.refresh_findings();
+        assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+        assert_eq!(app.oem_test.detected_oem_keys().len(), 2);
+        assert_eq!(app.total_events, 6);
+        assert!(app.auto_test.verified_keys().contains(&KeyCode(148)));
+        assert!(app.hold_release_test.bouncy_keys().is_empty());
+        assert_eq!(app.keyboard_state.total_events(), 0);
+        assert_eq!(app.rollover_test.max_keys(), 0);
+    }
+
+    #[test]
+    fn keys_that_only_reach_the_terminal_stop_the_run_and_start_over_there() {
+        // Over SSH: the sweep would time out and call every key dead
+        let mut app = app_at_auto_step(StepKind::Sweep);
+        app.typing_only_in_terminal(InputSource::TerminalPressOnly);
+        assert!(!app.auto_test_running());
+        // Keys typed on stay test input until the user presses Enter
+        assert!(app.auto_result_pending());
+        let path = app
+            .findings
+            .iter()
+            .find(|f| f.category == "Input path")
+            .expect("an explanation");
+        assert!(path.is_issue());
+        assert!(!app
+            .findings
+            .iter()
+            .any(|f| f.severity == crate::tests::Severity::Critical));
+        // The result is that of the run; the next one reads the terminal
+        assert_eq!(app.input_source, InputSource::Evdev);
+        app.start_auto_test();
+        assert_eq!(app.input_source, InputSource::TerminalPressOnly);
+        assert_eq!(app.auto_test.input_source(), InputSource::TerminalPressOnly);
+        assert!(app.auto_test_running());
+        assert!(app.input_summary().contains("terminal (press only) - "));
+    }
+
+    #[test]
+    fn the_input_source_follows_the_user() {
+        let terminal = InputSource::TerminalPressOnly;
+        let mut app = App::default();
+        app.set_input_source(terminal);
+        app.input_path.no_raw_input = Some(NoRawInput::NoKeyboard);
+        app.process_event(&press(30, 0));
+        // A keyboard is plugged in and typed on: read it, from scratch
+        app.typing_on_devices();
+        assert_eq!(app.input_source, InputSource::Evdev);
+        assert_eq!(app.input_path.no_raw_input, None);
+        assert_eq!(app.total_events, 0);
+        assert!(app.keyboard_state.pressed_keys().is_empty());
+        // The press that showed it is counted
+        let usb = keyboard("USB", Link::Usb);
+        let before = Instant::now() - Duration::from_millis(5);
+        app.note_key_sources(&[source_of(&usb, 30, before, PressKind::Pressed)]);
+        assert_eq!(app.keyboards[0].presses, 1);
+
+        // Not in the middle of a run, nor under its result
+        let mut app = App::default();
+        app.set_input_source(terminal);
+        app.start_auto_test();
+        app.typing_on_devices();
+        assert!(app.auto_test_running());
+        assert_eq!(app.input_source, terminal);
+        app.abort_auto_test();
+        app.typing_on_devices();
+        assert_eq!(app.input_source, terminal);
+        app.reset_all();
+        assert_eq!(app.input_source, InputSource::Evdev);
+
+        // Back at the keyboard before the change to the terminal was made
+        let mut app = evdev_app();
+        app.start_auto_test();
+        app.typing_only_in_terminal(terminal);
+        app.typing_on_devices();
+        app.start_auto_test();
+        assert_eq!(app.input_source, InputSource::Evdev);
+        assert_eq!(app.input_path.no_raw_input, None);
     }
 }
