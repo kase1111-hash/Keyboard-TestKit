@@ -405,11 +405,14 @@ impl NodeInfo {
     }
 
     fn keyboard_id(&self) -> KeyboardId {
+        // On other buses the numbers name no product: every keyboard behind
+        // the i8042 controller is 0001:0001
+        let numbered = matches!(self.bus, Some(BUS_USB | BUS_BLUETOOTH));
         KeyboardId {
             name: product_name(&self.name),
             link: link_of(self),
-            vendor: self.vendor,
-            product: self.product,
+            vendor: if numbered { self.vendor } else { 0 },
+            product: if numbered { self.product } else { 0 },
         }
     }
 
@@ -3047,7 +3050,7 @@ mod tests {
         assert_eq!(
             list,
             "Keyboards:\n  \
-             /dev/input/event3     AT Translated Set 2 keyboard (built-in or PS/2, 0001:0001)  \
+             /dev/input/event3     AT Translated Set 2 keyboard (built-in or PS/2)  \
              - in use by another program (a key remapper?)\n  \
              /dev/input/event7     Keychron V3 (USB, 3434:0331), with event9  \
              - not readable without sudo\n\n\

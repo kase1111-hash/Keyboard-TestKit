@@ -465,6 +465,9 @@ impl SectionEntry {
                 "not tested (if the keyboard has it)".to_string()
             };
         }
+        if self.registered.is_empty() && self.missing.is_empty() && !terminal {
+            return format!("none of its {checkable} keys registered (if the keyboard has it)");
+        }
         // Without a sweep nearly every key is one nobody pressed: too many
         // for a sentence to name
         const NAMED: usize = 12;
@@ -1389,6 +1392,22 @@ mod tests {
         ] {
             assert_eq!(rfc3339(secs), expected);
         }
+    }
+
+    #[test]
+    fn a_numpad_is_not_listed_as_a_keyboard_with_dozens_of_keys_missing() {
+        let keys = |codes: &[u16]| codes.iter().map(|k| KeyCode(*k).into()).collect();
+        let main = SectionEntry {
+            section: "Main block".into(),
+            expected: true,
+            unconfirmed: keys(&(2..40).collect::<Vec<_>>()),
+            not_tested: keys(&[126]),
+            ..SectionEntry::default()
+        };
+        assert_eq!(
+            main.describe(true, false),
+            "none of its 39 keys registered (if the keyboard has it)"
+        );
     }
 
     #[test]

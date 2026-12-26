@@ -1526,8 +1526,11 @@ impl AutoTest {
             }
             // Pressing the key would have corrected the guess; a dead one
             // goes unnoticed unless the user is told to look for it
+            let main_block = coverage
+                .iter()
+                .any(|c| c.section == KeySection::Main && c.verified > 0);
             if let Some(layout) = self.guessed_layout.filter(|l| !l.has_iso_key()) {
-                if self.input_source == InputSource::Evdev && self.sweep_seen_count() > 0 {
+                if self.input_source == InputSource::Evdev && main_block {
                     findings.push(Finding::new(
                         Severity::Info,
                         "Not checked",
@@ -2547,7 +2550,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
                     Severity::Info,
                     "Not registered",
                     format!(
-                        "{} key(s) that not every keyboard has never registered",
+                        "{} key(s) never registered that many keyboards do not have",
                         rare.len()
                     ),
                     format!("Keys: {}", key_list(rare.iter().copied())),

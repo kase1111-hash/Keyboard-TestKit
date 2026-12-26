@@ -268,7 +268,7 @@ const HELP_LEFT: [HelpSection; 3] = [
             ("Esc", "Quit (Ctrl+C too)"),
             ("Ctrl+P", "Pause / resume"),
             ("Ctrl+R", "Reset current test"),
-            ("Ctrl+E", "Save a report (.txt + .json)"),
+            ("Ctrl+E", "Save a report"),
             ("Ctrl+D U", "Scroll (or mouse wheel)"),
         ],
     ),

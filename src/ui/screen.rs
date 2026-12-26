@@ -409,7 +409,7 @@ mod tests {
                 "Run auto test",
                 "Space",
                 "r / R",
-                "Export",
+                "Save a report",
                 "Settings",
                 "Skip step",
                 "Abort test",
