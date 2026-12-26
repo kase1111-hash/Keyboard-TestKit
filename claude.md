@@ -223,7 +223,7 @@ Release builds are optimized for size:
 - LTO enabled
 - Symbols stripped
 - `panic = abort`
-- Result: ~700-800 KB static executable
+- Result: one executable of about 1.5 MB that needs only the C library
 
 ## Testing
 

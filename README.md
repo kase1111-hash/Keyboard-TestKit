@@ -61,8 +61,7 @@ for commands
 ### From Source (Recommended)
 
 **Prerequisites:**
-- [Rust](https://rustup.rs/) 1.88 or later
-- Linux: `libx11-dev`, `libxi-dev`, `libxtst-dev`
+- [Rust](https://rustup.rs/) 1.88 or later. No other libraries are needed.
 
 ```bash
 # Clone the repository
@@ -74,19 +73,6 @@ make release
 
 # Run
 ./target/release/keyboard-testkit
-```
-
-### Linux Dependencies
-
-```bash
-# Debian/Ubuntu
-sudo apt install libx11-dev libxi-dev libxtst-dev
-
-# Fedora
-sudo dnf install libX11-devel libXi-devel libXtst-devel
-
-# Arch
-sudo pacman -S libx11 libxi libxtst
 ```
 
 ### System Install (Optional)
@@ -565,8 +551,8 @@ make clean         # Remove build artifacts
 
 The release binary is optimized for portability:
 
-- **Size:** ~700-800 KB (stripped, LTO enabled)
-- **Dependencies:** None (statically linked)
+- **Size:** about 1.5 MB (stripped, LTO enabled)
+- **Dependencies:** Only the C library every system has
 - **Portability:** Single executable, runs from USB drive
 
 ## Platform Support
@@ -605,8 +591,8 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE.md) f
 ## Acknowledgments
 
 - [Ratatui](https://ratatui.rs/) - Terminal UI framework
-- [device_query](https://crates.io/crates/device_query) - Cross-platform keyboard input
 - [Crossterm](https://crates.io/crates/crossterm) - Terminal manipulation
+- [enigo](https://crates.io/crates/enigo) - Virtual key presses (`virtual-send` builds)
 
 ---
 
