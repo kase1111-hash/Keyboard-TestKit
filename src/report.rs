@@ -178,13 +178,31 @@ impl From<&KeyboardUse> for DeviceEntry {
 /// Bluetooth keyboards are often named after the user, by the system or by
 /// hand: "Kim's Magic Keyboard", "Magic Keyboard von Kim".
 pub fn without_owner(name: &str) -> String {
-    let after = ["'s ", "\u{2019}s ", "s' ", "s\u{2019} "]
-        .iter()
-        .find_map(|owned| name.split_once(owned).map(|(_, product)| product));
+    // The last three are Japanese, Korean and Chinese
+    let after = [
+        "'s ",
+        "\u{2019}s ",
+        "s' ",
+        "s\u{2019} ",
+        "\u{306e}",
+        "\u{c758} ",
+        "\u{7684}",
+    ]
+    .iter()
+    .find_map(|owned| name.split_once(owned).map(|(_, product)| product));
     let before = || {
-        [" von ", " de ", " di ", " van "]
-            .iter()
-            .find_map(|of| name.split_once(of).map(|(product, _)| product))
+        [
+            " von ",
+            " de ",
+            " di ",
+            " van ",
+            " da ",
+            " do ",
+            " d'",
+            " d\u{2019}",
+        ]
+        .iter()
+        .find_map(|of| name.split_once(of).map(|(product, _)| product))
     };
     match after.or_else(before).map(str::trim) {
         Some("") => "keyboard".to_string(),
@@ -543,8 +561,11 @@ pub struct FindingEntry {
 impl FindingEntry {
     /// `device_names` are the names of keyboards that the finding may mention.
     pub fn new(finding: &Finding, device_names: &[&str]) -> Self {
+        // The longest first: one name may contain another
+        let mut names: Vec<&str> = device_names.to_vec();
+        names.sort_by_key(|name| std::cmp::Reverse(name.len()));
         let text = |text: &str| {
-            device_names
+            names
                 .iter()
                 .filter(|name| !name.is_empty())
                 .fold(text.to_string(), |text, name| {
@@ -850,7 +871,8 @@ impl SessionReport {
     // What the readable formats show
     // ========================================================================
 
-    /// The summary's rollover for the human-readable formats.
+    /// The summary's rollover for the human-readable formats: once a few keys
+    /// were held, the rating as the section on rollover has it.
     fn max_rollover_text(&self) -> String {
         let rollover = StepKind::Rollover.title();
         let tried = self
@@ -863,8 +885,14 @@ impl SessionReport {
             // keyboard, unless the user was asked for more
             Some(n @ 0..=2) if !tried => format!("not tested (at most {n} held at once)"),
             Some(0) => "no key registered".to_string(),
-            Some(n) if n > GOOD_ROLLOVER => "NKRO".to_string(),
-            Some(n) => format!("{}KRO", n),
+            Some(n) => {
+                let mut rows = self.tests.rollover.iter();
+                match rows.find(|r| r.label == "Max Rollover") {
+                    Some(row) if n > 2 => row.value.clone(),
+                    _ if n > GOOD_ROLLOVER => "NKRO".to_string(),
+                    _ => format!("{n}KRO"),
+                }
+            }
             None => "n/a (terminal input)".to_string(),
         }
     }
@@ -1069,7 +1097,7 @@ impl SessionReport {
             info("Max Rollover", self.max_rollover_text()),
         ];
         if let Some(hz) = self.summary.estimated_polling_rate_hz {
-            report.push(info("Polling Rate", format!("{hz:.0} Hz")));
+            report.push(info("Polling Rate", rate_label(hz)));
         }
         report.retain(|row| !row.value.is_empty());
         let mut diagnostics = Vec::new();
@@ -1869,5 +1897,63 @@ mod tests {
         let report = create_test_report();
         let result = report.export_text(Path::new("/nonexistent/dir/report.txt"));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn owners_are_recognised_in_the_languages_systems_name_keyboards_in() {
+        for (name, expected) in [
+            ("\u{592a}\u{90ce}\u{306e}Magic Keyboard", "Magic Keyboard"),
+            ("\u{c9c0}\u{bbfc}\u{c758} Magic Keyboard", "Magic Keyboard"),
+            (
+                "\u{5c0f}\u{660e}\u{7684}\u{5999}\u{63a7}\u{952e}\u{76d8}",
+                "\u{5999}\u{63a7}\u{952e}\u{76d8}",
+            ),
+            ("Clavier d\u{2019}Anne", "Clavier"),
+            ("Clavier d'Anne", "Clavier"),
+            ("Teclado da Ana", "Teclado"),
+            ("Teclado do Rui", "Teclado"),
+            ("Magic Keyboard de Ana", "Magic Keyboard"),
+            // No product loses a part of its name
+            (
+                "AT Translated Set 2 keyboard",
+                "AT Translated Set 2 keyboard",
+            ),
+            ("Royal Kludge RK61", "Royal Kludge RK61"),
+            ("Adafruit Macropad", "Adafruit Macropad"),
+            ("Dell KB216 Wired Keyboard", "Dell KB216 Wired Keyboard"),
+            ("Do\u{f3}sKeyboard", "Do\u{f3}sKeyboard"),
+        ] {
+            assert_eq!(without_owner(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_contains_another_loses_its_owner_too() {
+        let finding = Finding {
+            severity: crate::tests::Severity::Info,
+            category: "Input path",
+            title: String::new(),
+            detail: "Read here: Keyboard von Kim, Keyboard von Kim Doe".into(),
+            advice: String::new(),
+            keys: Vec::new(),
+        };
+        for names in [
+            ["Keyboard von Kim", "Keyboard von Kim Doe"],
+            ["Keyboard von Kim Doe", "Keyboard von Kim"],
+        ] {
+            let entry = FindingEntry::new(&finding, &names);
+            assert_eq!(entry.detail, "Read here: Keyboard, Keyboard");
+        }
+    }
+
+    #[test]
+    fn every_format_gives_the_polling_rate_as_the_views_do() {
+        let mut report = create_test_report();
+        report.summary.estimated_polling_rate_hz = Some(62.5);
+        assert!(report.to_text().contains("Polling Rate:    62.5 Hz"));
+        assert!(report.to_markdown().contains("| Polling Rate | 62.5 Hz |"));
+        assert!(report.to_csv().contains("Report,Polling Rate,62.5 Hz,info"));
+        report.summary.estimated_polling_rate_hz = Some(1000.0);
+        assert!(report.to_csv().contains("Report,Polling Rate,1000 Hz,info"));
     }
 }

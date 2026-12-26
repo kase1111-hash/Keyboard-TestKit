@@ -3,7 +3,8 @@
 use super::keyboard_visual::{KeyboardVisual, VISUAL_ROWS};
 use super::widgets::{HelpPanel, ResultsPanel, SettingsPanel, ShortcutOverlay, StatusBar, TabBar};
 use super::{App, AppState, AppView};
-use crate::tests::AutoTest;
+use crate::keyboard::KeyCode;
+use crate::tests::{AutoTest, StepKind};
 use ratatui::{
     layout::{Constraint, Layout},
     style::Style,
@@ -11,6 +12,7 @@ use ratatui::{
     widgets::{Block, Borders},
     Frame,
 };
+use std::collections::HashSet;
 
 /// Rows the view's panel needs at least: a window too low for them and the
 /// keyboard is drawn without the keyboard.
@@ -58,10 +60,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .layout(app.keyboard_layout)
             .sections(app.auto_test.key_sections());
         let failed = AutoTest::failed_keys(&app.findings);
-        if app.auto_test.is_running() || app.auto_test.is_complete() {
-            kb_visual = kb_visual
-                .verified(app.auto_test.verified_keys())
-                .missing(&failed);
+        let checked = checked_keys(app);
+        // The colours of a run that was stopped before its sweep would say
+        // less than the plain ones
+        let swept = |(step, _): &(StepKind, _)| *step == StepKind::Sweep;
+        if app.auto_test.is_running() || app.auto_test.outcomes().iter().any(swept) {
+            kb_visual = kb_visual.verified(&checked).missing(&failed);
         }
         let title = " ⌨ Keyboard ";
         let mut kb_block = Block::default()
@@ -107,6 +111,28 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
 }
 
+/// The keys to draw as checked in and after an auto test: those that
+/// registered at any time, but none that the sweep still asks for or a
+/// finding calls not registered, and none that only another key's shortcut or
+/// another keyboard sent.
+fn checked_keys(app: &App) -> HashSet<KeyCode> {
+    let test = &app.auto_test;
+    let mut checked = test.verified_keys().clone();
+    for key in test.unproven_keys() {
+        checked.remove(&key);
+    }
+    if matches!(test.current_step(), Some(StepKind::Idle | StepKind::Sweep)) {
+        return checked;
+    }
+    checked.extend(test.working_keys(&app.keyboard_state, &app.input_path));
+    for finding in &app.findings {
+        if finding.category == "Not registered" {
+            checked.retain(|key| !finding.keys.contains(key));
+        }
+    }
+    checked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +140,7 @@ mod tests {
     use crate::keyboard::coverage::{key_plan, FormFactor};
     use crate::keyboard::layout::KeyboardLayout;
     use crate::keyboard::LayoutChoice;
-    use crate::keyboard::{KeyCode, KeyEvent, KeyEventType};
+    use crate::keyboard::{KeyEvent, KeyEventType};
     use crate::tests::{Finding, InputSource, Severity};
     use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
     use std::time::{Duration, Instant};
@@ -572,5 +598,158 @@ mod tests {
                 assert!(sweep.contains(meaning), "{sweep}");
             }
         }
+    }
+
+    /// The colour behind the key labelled `label` in the drawing.
+    fn key_color(app: &mut App, label: &str) -> ratatui::style::Color {
+        let buffer = render(app, (120, 40));
+        let mut cells = (2..8).flat_map(|y| (1..119).map(move |x| (x, y)));
+        let at = cells.find(|at| buffer[*at].symbol() == label);
+        buffer[at.unwrap_or_else(|| panic!("no key {label}"))].bg
+    }
+
+    /// The line above the drawing.
+    fn color_legend(app: &mut App) -> String {
+        rows(&render(app, (120, 40)))[1].clone()
+    }
+
+    /// The keys of the main block of an ANSI keyboard but those in `dead`,
+    /// tapped in the sweep. Returns when the last one was.
+    fn sweep_without(app: &mut App, dead: &[u16]) -> Instant {
+        app.start_auto_test();
+        let mut now = Instant::now() + crate::tests::IDLE_DURATION;
+        app.auto_test.tick_at(now);
+        let main = key_plan(KeyboardLayout::Ansi, true, FormFactor::Full).remove(0);
+        for key in main.keys.iter().filter(|k| !dead.contains(&k.0)) {
+            now += Duration::from_millis(100);
+            tap(app, key.0, now, 60);
+        }
+        app.refresh_findings();
+        now
+    }
+
+    #[test]
+    fn a_stopped_sweep_is_drawn_with_the_keys_it_missed() {
+        let mut app = app_with(KeyboardLayout::Ansi, "us");
+        let colors = app.theme_colors;
+        sweep_without(&mut app, &[37, 38]);
+        app.abort_auto_test();
+        assert_eq!(AutoTest::failed_keys(&app.findings).len(), 2);
+        assert_eq!(key_color(&mut app, "K"), colors.red);
+        assert_eq!(key_color(&mut app, "L"), colors.red);
+        assert_eq!(key_color(&mut app, "J"), colors.key_verified);
+        let legend = color_legend(&mut app);
+        assert!(legend.contains("never registered"), "{legend}");
+
+        // One stopped before the sweep has no such keys to show
+        let mut app = app_with(KeyboardLayout::Ansi, "us");
+        app.start_auto_test();
+        tap(&mut app, 36, Instant::now(), 60);
+        app.abort_auto_test();
+        assert_eq!(key_color(&mut app, "J"), colors.key_used);
+        assert_eq!(key_color(&mut app, "K"), colors.key_off);
+        let legend = color_legend(&mut app);
+        assert!(legend.contains("pressed before"), "{legend}");
+    }
+
+    #[test]
+    fn a_key_that_registers_after_the_run_is_drawn_as_checked() {
+        let mut app = app_with(KeyboardLayout::Ansi, "us");
+        let colors = app.theme_colors;
+        let now = sweep_without(&mut app, &[37, 38]) + Duration::from_secs(300);
+        app.auto_test.tick_at(now);
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        app.refresh_findings();
+        assert_eq!(key_color(&mut app, "K"), colors.red);
+        tap(&mut app, 37, now, 60);
+        app.refresh_findings();
+        assert_eq!(key_color(&mut app, "K"), colors.key_verified);
+        assert_eq!(key_color(&mut app, "L"), colors.red);
+        // Every colour drawn is one that the line above explains
+        let buffer = render(&mut app, (120, 40));
+        for at in (2..8).flat_map(|y| (1..119).map(move |x| (x, y))) {
+            assert_ne!(buffer[at].bg, colors.key_used, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn keys_the_sweep_still_asks_for_are_not_drawn_as_checked() {
+        let mut app = app_with(KeyboardLayout::Ansi, "us");
+        let colors = app.theme_colors;
+        let checked = |app: &mut App, label| key_color(app, label) == colors.key_verified;
+        app.start_auto_test();
+        // Pressed too early, in the idle check: the sweep wants it again
+        let now = Instant::now();
+        tap(&mut app, 37, now, 60);
+        let mut now = now + crate::tests::IDLE_DURATION;
+        app.auto_test.tick_at(now);
+        // The Copilot key sends left Win and left Shift: it checks neither
+        now += Duration::from_millis(100);
+        for (kind, after) in [(KeyEventType::Press, 0), (KeyEventType::Release, 60)] {
+            for key in [125, 42, 193] {
+                let at = now + Duration::from_millis(after);
+                app.process_event(&KeyEvent::new(KeyCode(key), kind, at, 0));
+            }
+        }
+        now += Duration::from_millis(100);
+        tap(&mut app, 36, now, 60);
+        app.refresh_findings();
+        assert!(checked(&mut app, "J"));
+        assert!(!checked(&mut app, "K"));
+        assert!(app.auto_test.sweep_missing().contains(&KeyCode(42)));
+        let shift = |app: &mut App| {
+            let buffer = render(app, (120, 40));
+            let mut cells = (2..8).flat_map(|y| (1..119).map(move |x| (x, y)));
+            buffer[cells.find(|at| buffer[*at].symbol() == "\u{21e7}").unwrap()].bg
+        };
+        assert_eq!(shift(&mut app), colors.key_off);
+        app.abort_auto_test();
+        assert_ne!(shift(&mut app), colors.key_verified);
+    }
+
+    #[test]
+    fn settings_can_be_read_and_saved_in_a_narrow_window() {
+        for size in [(40, 24), (44, 24), (52, 24), (60, 24), (80, 24), (120, 40)] {
+            let mut app = App::default();
+            app.view = AppView::Settings;
+            let title = panel_title(&mut app, size);
+            for part in ["Settings", "s save", "Esc back"] {
+                assert!(title.contains(part), "{size:?}: {title}");
+            }
+            for selected in 0..app.settings_items().len() {
+                app.settings_selected = selected;
+                // Every value the setting can have (the numbers: a few)
+                for _ in 0..40 {
+                    app.adjust_setting(true);
+                    let shown = panel(&mut app, size);
+                    for (item, row) in app.settings_items().iter().zip(&shown) {
+                        assert!(
+                            row.contains(&item.label) && row.contains(&format!(" {}", item.value)),
+                            "{size:?}: '{} {}' is '{row}'",
+                            item.label,
+                            item.value
+                        );
+                    }
+                }
+            }
+        }
+        // A window as low as it is narrow keeps the selection and the keys
+        let mut app = App::default();
+        app.view = AppView::Settings;
+        app.settings_selected = app.settings_items().len() - 1;
+        for size in [(40, 10), (80, 10)] {
+            let shown = screen(&mut app, size);
+            assert!(shown.contains("\u{25b8} Key Labels"), "{shown}");
+            assert!(shown.contains("s save, Esc back"), "{shown}");
+            assert!(shown.contains("more lines: \u{2191}"), "{shown}");
+        }
+    }
+
+    /// The panel's upper border.
+    fn panel_title(app: &mut App, size: (u16, u16)) -> String {
+        let rows = rows(&render(app, size));
+        rows.iter().rfind(|r| r.starts_with('╭')).unwrap().clone()
     }
 }

@@ -55,6 +55,11 @@ Keyboard TestKit is a comprehensive keyboard testing and diagnostic utility desi
 - Identify intermittent sticking patterns
 - Generate report of problematic keys
 
+> **Current status:** keys that are down past the threshold are listed as
+> stuck, and keys that came up again later as long holds, which are no fault
+> by themselves. A key that is slow to come up on every tap is found by the
+> automatic diagnostic. Incidents are not logged with their time.
+
 ---
 
 ### 3. Hold Down & Release Test
@@ -124,6 +129,13 @@ Physical Fails + Virtual Fails = Software/Driver Issue
 Physical Works + Virtual Fails = API/Permission Issue
 ```
 
+> **Current status:** needs a build with `virtual-send`. The keys are sent to
+> the app itself, and the user's own press of `v` is the physical key, so the
+> results are "Input path OK", "API/Permission Issue" and, when that press
+> did not arrive, "Inconclusive". A verdict on the hardware or the drivers is
+> never given: the automatic diagnostic finds faulty keys. With evdev the
+> view shows "Not available", because injected keys bypass the device.
+
 ---
 
 ### 5. Shortcut Conflict Detection
@@ -146,14 +158,18 @@ Physical Works + Virtual Fails = API/Permission Issue
 
 > **Current status:** the Shortcuts view records the modifier combos that
 > reach the app and flags known system shortcuts; interception itself is not
-> detected. Modifier keys only arrive through evdev or the kitty keyboard
-> protocol, so with other terminal input the view shows "n/a".
+> detected, and no keyboard hook is installed. Modifier keys only arrive
+> through evdev or the kitty keyboard protocol, so with other terminal input
+> the view shows "n/a".
 
 ---
 
 ### 6. Program Shortcut Listing
 
-> **Current status:** This feature is planned but not yet implemented. The current Shortcuts test detects when system hotkeys are pressed during testing, but does not enumerate registered global hotkeys or identify owning processes.
+> **Current status:** on Linux the Shortcuts view lists the shortcuts set up
+> in GNOME (window manager, media keys, shell), as far as `gsettings` has
+> them. Other desktops, Windows and macOS, the owning process, searching and
+> a separate export are not implemented.
 
 **Purpose:** Display all currently registered global hotkeys on the system.
 
@@ -193,9 +209,13 @@ Physical Works + Virtual Fails = API/Permission Issue
 | Display Duration | 2-3 seconds (configurable) |
 | Information Shown | Key combo detected |
 
-> **Current status:** The shortcut detection tracks when system hotkeys are pressed. The floating overlay / system tray indicator described below is planned but not yet implemented. Currently, shortcut conflicts are displayed within the terminal UI's Shortcuts view.
+> **Current status:** a key combination is shown on top of any view, with what
+> it does if it is a known system shortcut, for `ui.warning_duration_secs`
+> (default: 3). The Shortcuts view lists the latest ones. It is part of the
+> terminal UI: an overlay window outside of it, the application that took the
+> shortcut, the fade-out and details on click are not implemented.
 
-**Planned Implementation (not yet available):**
+**Planned Implementation:**
 - Overlay window that appears on shortcut detection
 - Display the captured key combination
 - Show which application consumed the shortcut
@@ -330,8 +350,10 @@ into ranked findings with advice.
 - Settings managed via TOML configuration file
 - Platform-specific config file locations (see README)
 - Threshold configurations editable in config file
-- In-app Settings view (`S`) for the thresholds, refresh rate, theme and FN
-  key mode, saved to the same file
+- In-app Settings view (`S`) for the polling duration, the stuck and bounce
+  thresholds, refresh rate, theme, FN key mode, how long a key combination is
+  shown, keyboard size, layout and key labels, saved to the same file
+- Command-line options for one run (`--help`); unknown ones are refused
 
 ---
 
@@ -345,8 +367,10 @@ into ranked findings with advice.
 | macOS    | macOS 11+ (Big Sur) |
 
 ### Dependencies
-- Low-level keyboard hook access (admin/root may be required)
-- High-resolution timer access (sub-millisecond)
+- Linux: read access to `/dev/input` for all tests (`sudo`, or the `input`
+  group); without it, and on Windows and macOS, the terminal is read, which
+  needs no rights
+- No libraries but the system's own
 
 ### Performance Targets
 | Metric | Target |
@@ -378,8 +402,8 @@ into ranked findings with advice.
 
 **Rules:**
 - `null` stands for what the input could not measure
-- No user name, host name or home folder, also not in the name of a Bluetooth
-  keyboard
+- No user name, host name or home folder; the owner's name is taken out of a
+  keyboard's name where it is recognised ("Kim's Magic Keyboard")
 - Existing files are never overwritten; under `sudo` the files belong to the
   user who called it
 
@@ -395,6 +419,11 @@ into ranked findings with advice.
 - No network transmission of keystroke data
 - Secure local storage with optional encryption
 - Clear indication when logging is active
+
+> **Current status:** no hook is installed and nothing leaves the computer.
+> Reports are written only when the user saves one. They hold numbers per key
+> and the last few key combinations, not the text that was typed. There is no
+> exclusion list, encryption or logging indicator.
 
 ---
 

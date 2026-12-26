@@ -1,7 +1,7 @@
 # Keyboard TestKit
 
 [![CI](https://github.com/kase1111-hash/Keyboard-TestKit/actions/workflows/ci.yml/badge.svg)](https://github.com/kase1111-hash/Keyboard-TestKit/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE.md)
 
 A portable, single-executable keyboard testing and diagnostic utility with a terminal UI. Identify hardware issues, detect software conflicts, and measure keyboard performance—all from a USB drive.
 
@@ -109,9 +109,16 @@ make windows
 # Jump straight into the automatic diagnostic
 ./keyboard-testkit --auto
 
-# Or after installation
-keyboard-testkit
+# Say which keyboard it is (see below; otherwise it is worked out)
+./keyboard-testkit --size tkl --layout iso --legends de
+
+# Use another config file
+./keyboard-testkit --config my-keyboard.toml
 ```
+
+`--help` lists every option. `--size=tkl` works like `--size tkl`. The program
+does not start with an option it does not know or one without its value, and
+says so.
 
 ### Reading the keyboard
 
@@ -127,11 +134,15 @@ What an input cannot measure is shown as "n/a (terminal input)", never as a
 good or a bad result. Without evdev:
 
 - Which key you pressed is worked out from the character it typed, on the
-  layout printed on your keys (`--legends`, Settings > Key Labels). Accent
-  keys and `AltGr` characters cannot be traced; characters on no key of that
-  layout are listed as "Not traced" and count against no key.
-- The numpad, F13-F24, media keys, modifiers and Caps Lock can only be told
-  apart with the kitty protocol (the Windows console reports F13-F24, too).
+  layout printed on your keys (`--legends`, Settings > Key Labels). `AltGr`
+  characters cannot be traced; characters on no key of that layout are listed
+  as "Not traced" and count against no key.
+- Modifiers, Caps Lock, the numpad, PrintScreen, ScrollLock, Pause, Menu,
+  media keys and F13-F24 can only be checked with the kitty protocol (the
+  Windows console reports F13-F24, too).
+- No terminal reports accent keys that type nothing by themselves, the
+  conversion keys of Japanese keyboards, or the Hangul and Hanja keys of
+  Korean ones.
 - In a terminal that only reports presses, a held key is recognised by its
   autorepeat, so press counts and rates are approximate and marked so.
 - tmux and screen hide key releases and modifier keys: start the app outside
@@ -152,10 +163,12 @@ sudo keyboard-testkit --device /dev/input/event7
 
 **Unplugging and replugging.** A keyboard that is unplugged is reported, a
 running auto test stops, and the keyboard is picked up again when it comes
-back. One that you plug in later is read as soon as you type on it. A wireless
-keyboard on a USB receiver can lose its link without the computer noticing:
-if it goes silent in the middle of the sweep, that is reported as a lost
-connection and not as a lot of dead keys.
+back. One that you plug in later is read as soon as you type on it. With
+`--device` the keyboard has to come back the same way, on USB to the same
+port; at another one, start again with its new path. A wireless keyboard on a
+USB receiver can lose its link without the computer noticing: if it goes
+silent in the middle of the sweep, that is reported as a lost connection and
+not as a lot of dead keys.
 
 **SSH, remote desktops, KVM software, on-screen keyboards.** These keys never
 pass through the computer's keyboard devices. The app notices after a few
@@ -251,10 +264,10 @@ Keys you press while testing never trigger a command by accident: in the test
 views (Polling ... OEM/FN, `2`-`9`) every key is test input except `Tab`,
 `Esc` and `Ctrl` chords, and in the Shortcuts view `Ctrl` combos are test
 input too (except `Ctrl+C`, which quits). Single-key commands only work on
-the Dashboard, Auto and Help screens. Commands go
-by the letters printed on your keys, on any layout and with Caps Lock on.
-Holding a command key runs it once, also in terminals that report a held key as repeated presses (only moving
-between views or Settings values may repeat).
+the Dashboard, Auto and Help screens. Commands go by the letters printed on
+your keys, on any layout and with Caps Lock on. Holding a command key runs it
+once, also in terminals that report a held key as repeated presses (only
+moving between views or Settings values may repeat).
 
 | Key | Where | Action |
 |-----|-------|--------|
@@ -283,7 +296,9 @@ between views or Settings values may repeat).
 | `q` | Dashboard, Auto, Help | Quit |
 
 When a view has more lines than fit, its border says how many are above and
-below. Above the keyboard drawing is the meaning of its colours.
+below. Above the keyboard drawing is the meaning of its colours. A key
+combination is shown on top of any view for a few seconds, with what it does
+if it is a known system shortcut.
 
 ### Test Views
 
@@ -293,8 +308,8 @@ below. Above the keyboard drawing is the meaning of its colours.
 4. **Sticky** - Stuck key detection with a configurable threshold (needs real key releases)
 5. **NKRO** - N-key rollover testing (needs real key releases); the rating counts keys other than modifiers, which are shown next to it; watch Active Keys for ghost keys
 6. **Timing** - Informational gaps between key events (the keyboard's report interval is in Polling)
-7. **Shortcuts** - Modifier combos pressed, flagging known system shortcuts (n/a where the terminal does not report modifier keys)
-8. **Virtual** - Physical vs virtual keyboard comparison
+7. **Shortcuts** - Modifier combos pressed, flagging known system shortcuts (n/a where the terminal does not report modifier keys), and the shortcuts set up in GNOME
+8. **Virtual** - Whether injected keys reach the app (see [Diagnostic Logic](#diagnostic-logic))
 9. **OEM/FN** - Media, macro and vendor keys with name and code, and the FN key
 0. **Auto** - Guided automatic diagnostic with ranked findings
 - **Help** - In-app help and key reference (`?`)
@@ -306,8 +321,10 @@ In narrow terminals the tabs have short names (Dash, Poll, Time, Short, Virt).
 The OEM/FN view shows what the keyboard sends for keys beyond the usual ones.
 On laptops many of them come from a separate device (brightness, WMI or media
 keys); these are read as well. The view only shows what a key or combination
-would stand for. To really change what a key does, use `--mapper` with
-`oem_keys.key_mappings`.
+would stand for. To really change what a key does (Linux), list it in
+`oem_keys.key_mappings` and run `sudo keyboard-testkit --mapper`, or
+`--mapper-install` to have it run at every start. `--list-presets` shows
+ready-made mappings for some laptops.
 
 Most keyboards handle FN themselves and send nothing for it, so nothing can
 be shown for it. Where it does send a code, `f` chooses what FN combinations
@@ -335,12 +352,23 @@ Default configuration values (in `src/config.rs`):
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `polling.test_duration_secs` | 10 | Duration for polling rate test |
+| `polling.sample_window_ms` | 100 | How far back the current key rate in the Polling view looks |
 | `stickiness.stuck_threshold_ms` | 2000 | Time before key is considered stuck |
 | `hold_release.bounce_window_ms` | 20 | A same-key press this soon after its release is checked for bounce (20-40, also in Settings; older 5 ms values load as 20) |
 | `ui.refresh_rate_hz` | 60 | UI refresh rate |
+| `ui.theme` | `"Dark"` | `"Dark"` or `"Light"` |
+| `ui.warning_duration_secs` | 3 | How long a key combination stays on the screen |
 | `keyboard.size` | `"auto"` | Which sections the keyboard has: `auto`, `full`, `96`, `tkl`, `75`, `65`, `60`, `laptop`, `numpad` (`--size` overrides) |
 | `keyboard.layout` | `"auto"` | `auto`, `ansi`, `iso`, `jis`, `abnt2`, `ks` (`--layout` overrides) |
 | `keyboard.legends` | `""` | Language printed on the keys, as an xkb name such as `"de"`, `"fr"` or `"ch:fr"`; empty follows the system (`--legends` overrides) |
+| `oem_keys.fn_mode` | `"CaptureOnly"` | What FN combinations stand for: `"Disabled"`, `"CaptureOnly"`, `"MapToFKeys"`, `"MapToMedia"`, `"RestoreWithModifier"` (see [above](#fn-key-and-vendor-keys)) |
+| `oem_keys.fn_scancodes` | `[]` | Codes of further keys to take for FN; `a` in the OEM/FN view adds one |
+| `oem_keys.fn_combos` | `[]` | Your own FN combinations, as `[key, result]` pairs |
+| `oem_keys.key_mappings` | `[]` | Keys to change, as `[from, to]` pairs, such as `[[58, 1]]` for Caps Lock to Escape |
+| `oem_keys.enabled` | `true` | `false` turns the key mappings off |
+
+Keys are given by their Linux key codes: the OEM/FN view shows those of media
+and vendor keys, the JSON report those of every key.
 
 Out-of-range values in a hand-edited `config.toml` are clamped when it is
 loaded (for example `ui.refresh_rate_hz` to 10-240 Hz,
@@ -364,9 +392,8 @@ sticking). While paused (`Space` or `Ctrl+P`) nothing new is recorded, but
 keys that were already down still register their release. Resetting (`r`,
 `R`, `Ctrl+R`) forgets keystrokes, not keys that are still down: a jammed
 key stays listed as stuck. The reset keystroke itself (Ctrl and R) is not
-counted by the tests it clears, as long as R sits where it does on a US
-keyboard (QWERTY, QWERTZ, AZERTY): evdev reports keys by position, so on
-Colemak or Dvorak the key that types R is counted like any other key.
+counted by the tests it clears. On Colemak or Dvorak that takes the layout to
+be known, from the system or from `--legends`.
 
 ## Diagnostic Logic
 
@@ -429,8 +456,9 @@ says so, and shows the interval at which their events arrive if there is one.
 
 Modifiers do not count, since keyboards treat them separately. The result is
 "OK" only when six or more keys registered that can block each other (in at
-least two rows and two columns): keys of a single row prove little. Six is the
-limit of ordinary USB keyboards, seven or more is shown as NKRO.
+least two rows and two columns): keys of a single row prove little, and the
+result then says "not proven yet". Six is the limit of ordinary USB keyboards,
+seven or more is shown as NKRO.
 
 ### Other findings
 
@@ -466,9 +494,11 @@ the folder you started the program in:
 Both say which keyboard was tested and how, which keys registered, did not
 register or were not tested, what was found and what to do about it, and list
 the numbers of all tests. Your user name, home folder and computer name are
-left out, and an existing file is never overwritten. When you quit, a summary
-is printed too: what was tested, skipped or not reached, and the issues with
-their advice.
+left out. A Bluetooth keyboard named after you, as in "Kim's Magic Keyboard",
+is listed as "Magic Keyboard". That does not work in every language, so check
+the keyboard's name before you publish a report. An existing file is never
+overwritten. When you quit, a summary is printed too: what was tested, skipped
+or not reached, and the issues with their advice.
 
 ```json
 {
@@ -559,9 +589,9 @@ The release binary is optimized for portability:
 
 | Platform | Status | Notes |
 |----------|--------|-------|
-| Linux | Full support | Primary development platform |
-| Windows | Cross-compile | Requires MinGW for building |
-| macOS | Cross-compile | Requires toolchain setup |
+| Linux | Full support | Primary development platform. All tests, with evdev |
+| Windows | Built and tested in CI | Reads the console: keys and releases, no switch bounce or polling rate |
+| macOS | Built and tested in CI | Reads the terminal, see [Reading the keyboard](#reading-the-keyboard) |
 
 ## Contributing
 
@@ -578,7 +608,7 @@ The release binary is optimized for portability:
 make fmt
 
 # Run lints
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 
 # Run tests
 cargo test

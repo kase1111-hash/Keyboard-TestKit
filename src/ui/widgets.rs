@@ -619,6 +619,11 @@ impl<'a> SettingsPanel<'a> {
 
 impl<'a> Widget for SettingsPanel<'a> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        // The values line up in a column. In a narrow window it moves left
+        // until they fit, past the ends of the shorter labels
+        let width = area.width.saturating_sub(2) as usize;
+        let widest = self.items.iter().map(|i| columns(&i.value)).max();
+        let label_column = 29.min(width.saturating_sub(2 + 1 + widest.unwrap_or(0)));
         let lines = self
             .items
             .iter()
@@ -637,7 +642,7 @@ impl<'a> Widget for SettingsPanel<'a> {
                 Line::from(vec![
                     Span::styled(cursor, Style::default().fg(self.colors.cyan)),
                     Span::styled(
-                        format!("{:<29} ", item.label),
+                        format!("{:<label_column$} ", item.label),
                         Style::default().fg(label).add_modifier(weight),
                     ),
                     Span::styled(&item.value, Style::default().fg(value).add_modifier(weight)),
@@ -648,8 +653,20 @@ impl<'a> Widget for SettingsPanel<'a> {
         let rows = area.height.saturating_sub(2) as usize;
         let mut scroll = Scroll::default();
         scroll.down((self.selected + 1).saturating_sub(rows));
+        // How to save must be seen, beside the hint that there is more above
+        let more_above = if scroll.first > 0 { 19 } else { 0 };
+        let titles = [
+            "⚙ Settings - ↑↓ select, ←→ change, s save, Esc back",
+            "⚙ Settings: ↑↓←→, s save, Esc back",
+            "s save, Esc back",
+        ];
+        let fits = |title: &&str| columns(title) + 2 + more_above <= width;
         ScrollPanel {
-            title: "⚙ Settings - ↑↓ select, ←→ change, s save, Esc back".to_string(),
+            title: titles
+                .into_iter()
+                .find(fits)
+                .unwrap_or(titles[2])
+                .to_string(),
             lines,
             border: self.colors.cyan,
             colors: self.colors,

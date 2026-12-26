@@ -30,22 +30,9 @@ Thank you for your interest in contributing to Keyboard TestKit! This document p
 ### Prerequisites
 
 - [Rust](https://rustup.rs/) 1.88 or later
-- Platform-specific dependencies:
 
-**Linux (Debian/Ubuntu):**
-```bash
-sudo apt install libx11-dev libxi-dev libxtst-dev
-```
-
-**Linux (Fedora):**
-```bash
-sudo dnf install libX11-devel libXi-devel libXtst-devel
-```
-
-**Linux (Arch):**
-```bash
-sudo pacman -S libx11 libxi libxtst
-```
+No other libraries are needed, also not for `make release-full` (the
+`virtual-send` feature).
 
 ### Building
 
@@ -109,8 +96,11 @@ cargo fmt
 All code must pass `clippy` without warnings:
 
 ```bash
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 ```
+
+CI runs this on every pull request. `make test` runs a shorter check and
+only prints its warnings.
 
 ### Guidelines
 
@@ -118,16 +108,22 @@ cargo clippy --all-targets -- -D warnings
 - Write documentation comments for public APIs
 - Keep functions focused and reasonably sized
 - Prefer clarity over cleverness
-- Handle errors appropriately using `anyhow` or `thiserror`
+- Return errors that say what the user can do about them
 - Avoid `unwrap()` in production code; use proper error handling
 
 ### Module Organization
 
-- `src/keyboard/` - Keyboard input handling and event processing
+- `src/main.rs` - Command line, event loop and which key does what
+- `src/keyboard/` - Keyboard input handling, layouts, sizes and key names
 - `src/tests/` - Individual test implementations
 - `src/ui/` - Terminal UI components and widgets
 - `src/config.rs` - Configuration structures
 - `src/report.rs` - Report generation and export
+- `src/mapper.rs` - Key-mapper daemon (`--mapper`, Linux)
+- `tests/` - Tests of the whole app and of simulated keyboards
+
+See [claude.md](claude.md) for the architecture and the rules that results
+and messages follow.
 
 ## Testing
 
@@ -146,7 +142,9 @@ cargo test test_name
 
 ### Writing Tests
 
-- Place unit tests in the same file as the code being tested
+- Place unit tests in the same file as the code being tested, and tests of
+  views, findings and reports in `tests/`
+- Test each fault next to a healthy keyboard that looks almost like it
 - Use descriptive test names that explain what is being tested
 - Test both success and failure cases
 - Mock external dependencies when appropriate
@@ -155,9 +153,11 @@ cargo test test_name
 
 ### Pull Request Process
 
-1. Ensure your code passes all tests and lints:
+1. Ensure your code passes what CI checks:
    ```bash
-   make test
+   cargo test
+   cargo clippy --all-targets --all-features -- -D warnings
+   cargo fmt --all -- --check
    ```
 
 2. Update documentation if you've changed APIs or added features
@@ -195,6 +195,7 @@ When reporting a bug, please include:
 - Expected behavior
 - Actual behavior
 - Any error messages or logs
+- For a wrong result: the report that `Ctrl+E` saves
 
 ### Feature Requests
 
