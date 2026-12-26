@@ -41,8 +41,8 @@ use crate::keyboard::coverage::{
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
-    is_other_script, key_name, keymap, KeyCode, KeyEvent, KeyEventType, KeyboardState, KeyboardUse,
-    Legend, TerminalKeys, TerminalKind,
+    is_other_script, key_name, keymap, main_keyboard, InputPath, KeyCode, KeyEvent, KeyEventType,
+    KeyboardState, KeyboardUse, Legend, Link, NoRawInput, TerminalKeys, TerminalKind,
 };
 use crate::tests::virtual_detect::DiagnosticResult;
 use std::collections::{HashMap, HashSet};
@@ -278,6 +278,11 @@ pub const SWEEP_GRACE: Duration = Duration::from_secs(30);
 /// keyboard to have is verified: the time to move on to a section it does not
 /// know of yet (a numpad), or to notice there is nothing left to press.
 pub const SWEEP_SETTLE: Duration = Duration::from_secs(10);
+/// A sweep that ends this long after the latest key press ended in silence:
+/// the user gave up on the keys that are missing, or the keyboard did.
+const SWEEP_SILENCE: Duration = Duration::from_secs(20);
+/// The sweep view says that no key arrives after this long.
+const QUIET_HINT: Duration = Duration::from_secs(10);
 const GRAVE: KeyCode = KeyCode(41);
 const CAPS_LOCK: KeyCode = KeyCode(58);
 const NUMPAD_ENTER: KeyCode = KeyCode(96);
@@ -332,6 +337,8 @@ pub struct AnalysisContext<'a> {
     pub keyboard_state: &'a KeyboardState,
     /// The keyboards the input came from (evdev only)
     pub keyboards: &'a [KeyboardUse],
+    /// What is known about the way the keys take to this program
+    pub input: &'a InputPath,
     /// Times the keyboard dropped off (evdev saw its device go away)
     pub keyboard_disconnects: u32,
     /// Names of the devices that went away
@@ -377,6 +384,12 @@ pub struct AutoTest {
     releases_seen: bool,
     /// When a key was last pressed that the sweep had not seen before
     sweep_progress_at: Option<Instant>,
+    /// The latest key press of the sweep, of any key
+    sweep_last_press: Option<(KeyCode, Instant)>,
+    /// When the sweep ended
+    sweep_ended: Option<Instant>,
+    /// The latest key press of the run
+    last_press: Option<Instant>,
     /// Press timestamps for hold measurement
     press_times: HashMap<KeyCode, Instant>,
     /// Longest completed hold in the hold step
@@ -423,6 +436,9 @@ impl AutoTest {
             sweep_chords: Vec::new(),
             releases_seen: false,
             sweep_progress_at: None,
+            sweep_last_press: None,
+            sweep_ended: None,
+            last_press: None,
             press_times: HashMap::new(),
             longest_hold: None,
             hold_pressed: false,
@@ -806,6 +822,9 @@ impl AutoTest {
         self.filter_expected_keys();
         self.releases_seen = false;
         self.sweep_progress_at = None;
+        self.sweep_last_press = None;
+        self.sweep_ended = None;
+        self.last_press = None;
         self.press_times.clear();
         self.longest_hold = None;
         self.hold_pressed = false;
@@ -908,6 +927,9 @@ impl AutoTest {
     }
 
     fn finish_step(&mut self, step: StepKind, outcome: StepOutcome, now: Instant) {
+        if step == StepKind::Sweep {
+            self.sweep_ended = Some(now);
+        }
         self.outcomes.push((step, outcome));
         self.current += 1;
         self.step_started = Some(now);
@@ -945,6 +967,12 @@ impl AutoTest {
             .is_some_and(|start| event.timestamp < start)
         {
             return;
+        }
+        if event.event_type == KeyEventType::Press {
+            self.last_press = Some(event.timestamp);
+            if step == StepKind::Sweep {
+                self.sweep_last_press = Some((event.key, event.timestamp));
+            }
         }
 
         match step {
@@ -1087,6 +1115,18 @@ impl AutoTest {
         )
     }
 
+    /// The silence the sweep ended in, if it did. `heard` is when a key was
+    /// last pressed on the keyboard under test, if that is known.
+    fn silence_at_sweep_end(&self, heard: Option<Instant>) -> Option<Silence> {
+        let (after, at) = self.sweep_last_press?;
+        let ended = self.sweep_ended?;
+        let heard = heard.or(self.last_press);
+        (ended.saturating_duration_since(at) >= SWEEP_SILENCE).then(|| Silence {
+            after,
+            broken: heard.is_some_and(|t| t > ended),
+        })
+    }
+
     // ------------------------------------------------------------------------
     // Analysis
     // ------------------------------------------------------------------------
@@ -1107,6 +1147,18 @@ impl AutoTest {
             ctx.keyboard_disconnects,
             ctx.disconnected_devices,
         ));
+        let main = main_keyboard(ctx.keyboards);
+        findings.extend(input_path_finding(self.input_source, main, ctx.input));
+        if self.state != AutoTestState::Idle {
+            let elsewhere: Vec<KeyCode> = ctx
+                .input
+                .elsewhere
+                .iter()
+                .copied()
+                .filter(|k| self.seen_keys.contains(k))
+                .collect();
+            findings.extend(two_keyboards_finding(ctx.keyboards, &elsewhere));
+        }
 
         // --- Input source limitations -------------------------------------
         if !releases {
@@ -1117,13 +1169,18 @@ impl AutoTest {
                 "Terminal reports key presses only",
                 "Releases are synthesized, so hold, rollover, stuck-key, bounce and \
                  chatter checks are skipped.",
-                if cfg!(target_os = "linux") {
-                    "Run with sudo (or add your user to the 'input' group) for raw evdev \
-                     access, or use a terminal with the kitty keyboard protocol."
-                } else {
-                    "Use a terminal that supports the kitty keyboard protocol \
-                     (kitty, foot, Ghostty, Alacritty 0.13+, or WezTerm with \
-                     enable_kitty_keyboard = true)."
+                // (What to do about keys that only reach the terminal is said
+                // with the finding on the input path)
+                match (ctx.input.raw_input_advice(), ctx.input.release_advice()) {
+                    (_, release)
+                        if !cfg!(target_os = "linux")
+                            || ctx.input.no_raw_input == Some(NoRawInput::OnlyTerminal) =>
+                    {
+                        release.to_string()
+                    }
+                    // The simplest way out first
+                    (raw, release) if ctx.input.multiplexer => format!("{release} {raw}"),
+                    (raw, release) => format!("{raw} {release}"),
                 },
             ));
         }
@@ -1198,14 +1255,17 @@ impl AutoTest {
             // keys do work, and the finding on that says all there is to say
             let untraced = self.untraced_finding();
             if untraced.is_none() || coverage.iter().any(|c| c.verified > 0) {
-                findings.extend(sweep_findings(
-                    self.input_source,
+                findings.extend(sweep_findings(&Sweep {
+                    source: self.input_source,
                     outcome,
-                    &coverage,
-                    !other_keys.is_empty() || !self.sweep_chords.is_empty(),
-                    &held_down,
-                    self.terminal_keys.layout_known(),
-                ));
+                    coverage: &coverage,
+                    others_seen: !other_keys.is_empty() || !self.sweep_chords.is_empty(),
+                    held_down: &held_down,
+                    layout_known: self.terminal_keys.layout_known(),
+                    input: ctx.input,
+                    main,
+                    silence: self.silence_at_sweep_end(ctx.input.last_press),
+                }));
             }
             // Pressing the key would have corrected the guess; a dead one
             // goes unnoticed unless the user is told to look for it
@@ -1240,7 +1300,7 @@ impl AutoTest {
                             self.input_source.name()
                         ),
                         format!("Keys: {}", key_list(unreportable.iter().copied())),
-                        unreportable_advice(self.input_source),
+                        unreportable_advice(self.input_source, ctx.input),
                     )
                     .about(unreportable),
                 );
@@ -1267,7 +1327,14 @@ impl AutoTest {
                 let detail = stuck
                     .iter()
                     .take(6)
-                    .map(|(k, held)| format!("{} ({:.1}s)", key_name(*k), held.as_secs_f64()))
+                    .map(|(k, held)| {
+                        // Which keyboard, if there is a choice
+                        let on = match ctx.input.held_on.get(k) {
+                            Some(name) if ctx.input.attached.len() > 1 => format!(" on {name}"),
+                            _ => String::new(),
+                        };
+                        format!("{}{} ({:.1}s)", key_name(*k), on, held.as_secs_f64())
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 findings.push(Finding::new(
@@ -1338,8 +1405,7 @@ impl AutoTest {
                     "Terminal timestamps are taken when the app reads the event, so a \
                      switch firing twice cannot be told from a fast tap.",
                     if cfg!(target_os = "linux") {
-                        "Use the evdev input path (sudo or the 'input' group) to check for \
-                         chatter and bounce."
+                        ctx.input.raw_input_advice()
                     } else {
                         ""
                     },
@@ -1713,6 +1779,19 @@ impl AutoTest {
                 "press it last: the menu it opens takes the keyboard away from this window",
             ));
         }
+        let heard = self
+            .step_started
+            .max(self.sweep_last_press.map(|(_, at)| at));
+        let quiet = heard.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        if quiet >= QUIET_HINT && !few_missing(&self.coverage(), &HashSet::new()) {
+            rows.push(TestResult::warning(
+                "No input",
+                format!(
+                    "for {}s - if you are pressing keys, check the keyboard's cable or battery",
+                    quiet.as_secs()
+                ),
+            ));
+        }
         rows.push(TestResult::info(
             "Ends",
             match self.sweep_settles_at() {
@@ -1939,6 +2018,25 @@ fn absence_is_normal(key: KeyCode) -> bool {
     !matches!(key, CAPS_LOCK | keymap::KEY_LSUPER)
 }
 
+/// The key sweep as it ended, for [`sweep_findings`].
+struct Sweep<'a> {
+    source: InputSource,
+    outcome: StepOutcome,
+    coverage: &'a [SectionCoverage],
+    /// Whether keys registered that the sweep does not check
+    others_seen: bool,
+    /// Keys that were down throughout: they did register
+    held_down: &'a HashSet<KeyCode>,
+    /// Whether a terminal's characters tell for certain which digit and
+    /// punctuation keys they came from
+    layout_known: bool,
+    input: &'a InputPath,
+    /// The keyboard under test, if known
+    main: Option<&'a KeyboardUse>,
+    /// How the sweep ended
+    silence: Option<Silence>,
+}
+
 /// Findings on the sweep: keys that never registered, and what was checked.
 ///
 /// Only evdev sees every key the keyboard sends, so only there is a missing
@@ -1947,19 +2045,18 @@ fn absence_is_normal(key: KeyCode) -> bool {
 /// not come to. A section is judged once a third of it registered
 /// ([`SectionCoverage::swept`]); the rest is listed as not tested, so that no
 /// key passes unmentioned.
-///
-/// `others_seen` is whether keys registered that the sweep does not check.
-/// `held_down` are keys that were down throughout: they did register.
-/// `layout_known` is whether a terminal's characters tell for certain which
-/// digit and punctuation keys they came from.
-fn sweep_findings(
-    source: InputSource,
-    outcome: StepOutcome,
-    coverage: &[SectionCoverage],
-    others_seen: bool,
-    held_down: &HashSet<KeyCode>,
-    layout_known: bool,
-) -> Vec<Finding> {
+fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
+    let &Sweep {
+        source,
+        outcome,
+        coverage,
+        others_seen,
+        held_down,
+        layout_known,
+        input,
+        main,
+        silence,
+    } = sweep;
     let mut findings = Vec::new();
     let cut_short = matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted);
     let alive = |keys: &[KeyCode]| -> Vec<KeyCode> {
@@ -2000,12 +2097,42 @@ fn sweep_findings(
                 Severity::Warning,
                 "Not registered",
                 "No key registered in the sweep",
-                "Not one key press arrived while the sweep waited.",
-                "If you did press keys, they did not reach this program: check that the \
-                 keyboard is connected and switched on, and that it is the one being read \
-                 (see Input on the Dashboard).",
+                if input.attached.is_empty() {
+                    "Not one key press arrived while the sweep waited.".to_string()
+                } else {
+                    let names: Vec<String> =
+                        input.attached.iter().map(|k| k.name.clone()).collect();
+                    format!(
+                        "Not one key press arrived while the sweep waited for: {}.",
+                        names.join(", ")
+                    )
+                },
+                format!(
+                    "If you did press keys, they did not reach this program: check that the \
+                     keyboard is connected and switched on, and that it is the one being read \
+                     (see Input on the Dashboard). {}",
+                    input.silent_keyboards().unwrap_or_default()
+                )
+                .trim_end(),
             )
         });
+        return findings;
+    }
+    // Too many keys at once, and nothing since: not that many switches
+    let silence = silence.filter(|_| {
+        source == InputSource::Evdev
+            && outcome == StepOutcome::TimedOut
+            && !few_missing(coverage, held_down)
+    });
+    let link = main.map_or(Link::Unknown, |k| k.id.link);
+    if let Some(silence) = silence.filter(|s| !s.broken) {
+        let missing: Vec<KeyCode> = coverage
+            .iter()
+            .filter(|c| c.expected || c.verified > 0)
+            .flat_map(|c| alive(&c.required))
+            .collect();
+        findings.push(went_silent_finding(silence.after, &missing, link));
+        findings.push(coverage_finding(coverage, verified));
         return findings;
     }
 
@@ -2070,7 +2197,14 @@ fn sweep_findings(
 
     if source == InputSource::Evdev {
         if !dead.is_empty() {
-            findings.push(dead_key_finding(outcome, dead));
+            let doubt = if link == Link::Virtual {
+                Some(Doubt::Remapped)
+            } else if silence.is_some() && link.is_wireless() {
+                Some(Doubt::LinkLost)
+            } else {
+                None
+            };
+            findings.push(dead_key_finding(outcome, dead, doubt));
         }
         let (common, rare): (Vec<KeyCode>, Vec<KeyCode>) =
             unusual.into_iter().partition(|k| !absence_is_normal(*k));
@@ -2113,7 +2247,7 @@ fn sweep_findings(
         }
     } else {
         dead.extend(unusual);
-        findings.extend(terminal_missing_findings(dead, layout_known));
+        findings.extend(terminal_missing_findings(dead, layout_known, input));
     }
 
     if !not_reached.is_empty() {
@@ -2133,8 +2267,67 @@ fn sweep_findings(
     findings
 }
 
+/// How a sweep ended that heard no key for its last [`SWEEP_SILENCE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Silence {
+    /// The last key that arrived
+    after: KeyCode,
+    /// Keys arrived again after the sweep
+    broken: bool,
+}
+
+/// Whether so few keys are missing that the switches are the likely reason.
+fn few_missing(coverage: &[SectionCoverage], held_down: &HashSet<KeyCode>) -> bool {
+    let known = coverage.iter().filter(|c| c.expected || c.verified > 0);
+    let (missing, checkable) = known.fold((0, 0), |(missing, checkable), c| {
+        let required = c.required.iter().filter(|k| !held_down.contains(k)).count();
+        (missing + required, checkable + c.checkable)
+    });
+    missing <= (checkable / 10).max(5)
+}
+
+/// The keyboard fell silent in the middle of the sweep: an empty battery, a
+/// lost radio link (a receiver stays connected without its keyboard) or a
+/// cable, as far as anyone can tell from here. Many keys are `missing`.
+fn went_silent_finding(after: KeyCode, missing: &[KeyCode], link: Link) -> Finding {
+    let advice = match link {
+        Link::Bluetooth | Link::Receiver => {
+            "charge the keyboard or change its batteries, bring it closer, or connect its \
+             cable"
+        }
+        Link::Internal => "restart the computer; if it happens again, have it looked at",
+        Link::Virtual => "check the keyboard and the program that remaps its keys",
+        Link::Usb | Link::Unknown => {
+            "check its battery if it has one, and try another cable and another USB port"
+        }
+    };
+    Finding::new(
+        Severity::Warning,
+        "Connection",
+        format!(
+            "No key arrived after {}, with {} still to check",
+            key_name(after),
+            missing.len()
+        ),
+        format!("Not checked: {}", key_list(missing.iter().copied())),
+        format!(
+            "If you went on pressing keys, the keyboard lost its connection or power: \
+             {advice}. Then run the auto test again."
+        ),
+    )
+}
+
+/// Why keys that never registered may not be dead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Doubt {
+    /// A program passes the keys on, and may change them
+    Remapped,
+    /// The radio link went silent for a while
+    LinkLost,
+}
+
 /// Keys the keyboard should have that never registered, seen through evdev.
-fn dead_key_finding(outcome: StepOutcome, keys: Vec<KeyCode>) -> Finding {
+fn dead_key_finding(outcome: StepOutcome, keys: Vec<KeyCode>, doubt: Option<Doubt>) -> Finding {
     let detail = format!("Keys: {}", key_list(keys.iter().copied()));
     let title = format!("{} key(s) never registered", keys.len());
     let finding = if matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted) {
@@ -2148,6 +2341,25 @@ fn dead_key_finding(outcome: StepOutcome, keys: Vec<KeyCode>) -> Finding {
             "If your keyboard has them and you pressed them, they are dead: clean or \
              replace the switch. If it does not have them, choose its size and layout \
              under Settings.",
+        )
+    } else if let Some(doubt) = doubt {
+        Finding::new(
+            Severity::Warning,
+            "Not registered",
+            title,
+            detail,
+            match doubt {
+                Doubt::Remapped => {
+                    "A program that remaps keys delivers them here: a key it turns into \
+                     another one looks like this too. Stop it and run the auto test again; \
+                     keys that are still missing are dead."
+                }
+                Doubt::LinkLost => {
+                    "No key arrived for a while at the end of the sweep: if the keyboard was \
+                     asleep, out of range or low on battery, run the auto test again. Keys \
+                     that are still missing are dead: clean or replace the switch."
+                }
+            },
         )
     } else {
         Finding::new(
@@ -2220,7 +2432,11 @@ fn borrowed_keys_finding(keys: Vec<KeyCode>, chords: &[Chord], judged: bool) -> 
 
 /// Keys that never registered through a terminal, which may just not pass
 /// them on.
-fn terminal_missing_findings(missing: Vec<KeyCode>, layout_known: bool) -> Vec<Finding> {
+fn terminal_missing_findings(
+    missing: Vec<KeyCode>,
+    layout_known: bool,
+    input: &InputPath,
+) -> Vec<Finding> {
     // Letters and the named keys reach the terminal on any Latin layout,
     // digits and punctuation on one we know. The desktop may keep modifier
     // and function keys to itself.
@@ -2228,9 +2444,9 @@ fn terminal_missing_findings(missing: Vec<KeyCode>, layout_known: bool) -> Vec<F
         reported_on_any_layout(*k) || (layout_known && reported_on_a_known_layout(*k))
     });
     let better = if cfg!(target_os = "linux") {
-        " Run with sudo (or join the 'input' group) so evdev can tell for certain."
+        format!(" {}", input.raw_input_advice())
     } else {
-        ""
+        String::new()
     };
     let finding = |severity, keys: Vec<KeyCode>, advice: &str| {
         Finding::new(
@@ -2321,12 +2537,11 @@ fn reported_on_a_known_layout(key: KeyCode) -> bool {
 }
 
 /// What to do about keys the input source cannot report.
-fn unreportable_advice(source: InputSource) -> &'static str {
+fn unreportable_advice(source: InputSource, input: &InputPath) -> &'static str {
     if cfg!(target_os = "linux") {
-        "Run with sudo (or add your user to the 'input' group) so evdev can check them."
+        input.raw_input_advice()
     } else if source == InputSource::TerminalPressOnly {
-        "A terminal with the kitty keyboard protocol (kitty, Ghostty, Alacritty 0.13+, \
-         or WezTerm with enable_kitty_keyboard = true) reports modifier and numpad keys."
+        input.release_advice()
     } else {
         "This console does not report them; check them in another application."
     }
@@ -2359,6 +2574,94 @@ fn disconnect_finding(disconnects: u32, devices: &[String]) -> Option<Finding> {
              (try another port), or the wireless link and batteries.",
         )
     })
+}
+
+/// What stands between the keyboard and this program, if anything does: a
+/// program that remaps its keys, or a terminal on another computer.
+fn input_path_finding(
+    source: InputSource,
+    main: Option<&KeyboardUse>,
+    input: &InputPath,
+) -> Option<Finding> {
+    if let Some(main) = main.filter(|k| k.id.link == Link::Virtual) {
+        let taken = match &input.grabbed[..] {
+            [] => String::new(),
+            names => format!(" It has taken {} for itself.", names.join(", ")),
+        };
+        return Some(Finding::new(
+            Severity::Info,
+            "Input path",
+            "Keys come from a program, not straight from the keyboard",
+            format!("{} delivers them.{}", main.id.name, taken),
+            "Key remappers (keyd, kanata, input-remapper, this program's mapper service) do \
+             this. The results are about the keys it sends: stop it to test the keyboard \
+             itself.",
+        ));
+    }
+    if input.no_raw_input != Some(NoRawInput::OnlyTerminal) {
+        return None;
+    }
+    let attached: Vec<&str> = input.attached.iter().map(|k| k.name.as_str()).collect();
+    Some(Finding::new(
+        // Until the terminal takes over, the tests hear nothing
+        if source == InputSource::Evdev {
+            Severity::Warning
+        } else {
+            Severity::Info
+        },
+        "Input path",
+        "What you type reaches the terminal, but no keyboard that is read here sent it",
+        format!(
+            "Read here: {}. Typing over SSH, a remote desktop, a KVM program or an \
+             on-screen keyboard looks like this.",
+            attached.join(", ")
+        ),
+        match input.silent_keyboards() {
+            Some(notes) => notes,
+            None => input.raw_input_advice().to_string(),
+        },
+    ))
+}
+
+/// So many presses on a second keyboard are more than a command typed on it.
+const SECOND_KEYBOARD_PRESSES: u64 = 10;
+
+/// A run that mixes two keyboards: a key that is dead on one passes when it
+/// is pressed on the other. `elsewhere` are the keys the sweep only heard
+/// from another keyboard than the main one.
+fn two_keyboards_finding(keyboards: &[KeyboardUse], elsewhere: &[KeyCode]) -> Option<Finding> {
+    let main = main_keyboard(keyboards)?;
+    let mut others: Vec<&KeyboardUse> = keyboards
+        .iter()
+        .filter(|k| k.id != main.id && k.presses > 0)
+        .collect();
+    others.sort_by_key(|k| std::cmp::Reverse(k.presses));
+    let most = others.first()?.presses;
+    if most < SECOND_KEYBOARD_PRESSES && elsewhere.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = others.iter().map(|k| k.id.name.as_str()).collect();
+    let presses: Vec<String> = std::iter::once(&main)
+        .chain(&others)
+        .map(|k| format!("{} ({})", k.id.name, k.count()))
+        .collect();
+    let mut detail = format!("{}.", presses.join(", "));
+    if !elsewhere.is_empty() {
+        detail.push_str(&format!(
+            " Not pressed on {}: {}.",
+            main.id.name,
+            key_list(elsewhere.iter().copied())
+        ));
+    }
+    Some(Finding::new(
+        Severity::Warning,
+        "Two keyboards",
+        format!("Keys also came from {}", names.join(", ")),
+        detail,
+        "If these are not the halves of one keyboard or its separate numpad, the results \
+         mix them. Run the auto test again and use one only, or start with --device to \
+         read just that one (--list-devices shows them).",
+    ))
 }
 
 /// Keys whose last event in `events` is a press: still down at the end.
@@ -2685,6 +2988,7 @@ fn progress_bar(fraction: f64, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keyboard::KeyboardId;
     use crate::tests::test_helpers::{make_event, press, release};
     use crate::tests::KeyboardTest;
 
@@ -2728,6 +3032,7 @@ mod tests {
                 oem_keys: &$p.7,
                 keyboard_state: &$p.8,
                 keyboards: &[],
+                input: &InputPath::default(),
                 keyboard_disconnects: $disconnects,
                 disconnected_devices: $devices,
             }
@@ -4940,5 +5245,272 @@ mod tests {
         assert_eq!(progress_bar(0.5, 4), "[##--]");
         assert_eq!(progress_bar(1.0, 4), "[####]");
         assert_eq!(progress_bar(7.0, 4), "[####]");
+    }
+
+    fn keyboard(name: &str, link: Link, presses: u64) -> KeyboardUse {
+        KeyboardUse {
+            id: KeyboardId {
+                name: name.to_string(),
+                link,
+                ..KeyboardId::default()
+            },
+            presses,
+        }
+    }
+
+    /// Analyse `t` with input from `keyboards` over `input`.
+    fn analyze_with(t: &AutoTest, keyboards: &[KeyboardUse], input: &InputPath) -> Vec<Finding> {
+        let parts = ctx_parts();
+        t.analyze(&AnalysisContext {
+            keyboards,
+            input,
+            ..ctx!(parts)
+        })
+    }
+
+    #[test]
+    fn input_that_stops_mid_sweep_is_not_dozens_of_dead_keys() {
+        // The battery runs out after 30 keys. The receiver's device stays, so
+        // nothing says that the keyboard is gone
+        let keys = keys_of(KeyboardLayout::Ansi, FormFactor::Compact60);
+        for size in [FormFactor::Auto, FormFactor::Compact60, FormFactor::Tkl] {
+            let (mut t, findings, _) = sweep((KeyboardLayout::Ansi, size), &keys[..30]);
+            let issues: Vec<&Finding> = findings.iter().filter(|f| f.is_issue()).collect();
+            assert_eq!(issues.len(), 1, "{issues:#?}");
+            assert_eq!(issues[0].category, "Connection");
+            assert_eq!(issues[0].severity, Severity::Warning);
+            let last = key_name(KeyCode(keys[29]));
+            assert!(issues[0].title.contains(&*last), "{}", issues[0].title);
+            assert!(AutoTest::failed_keys(&findings).is_empty());
+            // What to check depends on the connection
+            let advice = |link| {
+                let used = [keyboard("K", link, 30)];
+                let findings = analyze_with(&t, &used, &InputPath::default());
+                findings[0].advice.clone()
+            };
+            assert!(advice(Link::Receiver).contains("batteries"));
+            assert!(advice(Link::Usb).contains("another cable"));
+
+            // Keys arrive again after the sweep: the user had gone through
+            // them all, and half the keyboard is dead. Over a radio link it
+            // may as well have been gone for a while
+            let after = t.sweep_ended.unwrap() + Duration::from_secs(3);
+            let used = |link| [keyboard("K", link, 30)];
+            // (what is typed on another keyboard does not show that)
+            let last_press = InputPath {
+                last_press: t.sweep_last_press.map(|(_, at)| at),
+                ..InputPath::default()
+            };
+            t.process_event(&evt(30, KeyEventType::Press, after, 0));
+            let other = analyze_with(&t, &used(Link::Usb), &last_press);
+            assert_eq!(other[0].category, "Connection");
+            let wired = analyze_with(&t, &used(Link::Usb), &InputPath::default());
+            assert_eq!(wired[0].category, "Dead keys");
+            assert_eq!(wired[0].severity, Severity::Critical);
+            let radio = analyze_with(&t, &used(Link::Bluetooth), &InputPath::default());
+            let missing = radio.iter().find(|f| f.keys.len() > 20).unwrap();
+            assert_eq!(missing.severity, Severity::Warning);
+            assert!(missing.advice.contains("out of range"));
+        }
+        // A few missing keys are switches, however long the user looked for
+        // them before giving up
+        let (t, _, waited) = sweep(
+            (KeyboardLayout::Ansi, FormFactor::Compact60),
+            &without(&keys, &[30, 31, 32]),
+        );
+        assert!(waited >= SWEEP_SILENCE);
+        let findings = analyze_with(
+            &t,
+            &[keyboard("K", Link::Bluetooth, 58)],
+            &InputPath::default(),
+        );
+        assert_eq!(findings[0].category, "Dead keys");
+        assert_eq!(findings[0].severity, Severity::Critical);
+    }
+
+    #[test]
+    fn the_sweep_view_says_when_nothing_arrives() {
+        let mut t = AutoTest::new(InputSource::Evdev);
+        let t0 = Instant::now();
+        t.start_at(t0);
+        let s = t0 + IDLE_DURATION;
+        t.tick_at(s);
+        let secs = Duration::from_secs;
+        let quiet = |t: &AutoTest, at| {
+            let rows = t.sweep_rows(at);
+            rows.iter().any(|r| r.label == "No input")
+        };
+        assert!(!quiet(&t, s + secs(5)));
+        assert!(quiet(&t, s + secs(12)));
+        t.process_event(&evt(30, KeyEventType::Press, s + secs(12), 0));
+        assert!(!quiet(&t, s + secs(13)));
+        assert!(quiet(&t, s + secs(23)));
+    }
+
+    #[test]
+    fn keys_from_a_remapper_are_not_judged_as_switches() {
+        // CapsLock sends Esc and Backspace nothing at all, by software
+        let keys = without(
+            &keys_of(KeyboardLayout::Ansi, FormFactor::Compact60),
+            &[14, 58],
+        );
+        let (t, direct, _) = sweep((KeyboardLayout::Ansi, FormFactor::Compact60), &keys);
+        assert_eq!(direct[0].category, "Dead keys");
+        let input = InputPath {
+            grabbed: vec!["Keychron V3".to_string()],
+            ..InputPath::default()
+        };
+        let findings = analyze_with(
+            &t,
+            &[keyboard("keyd virtual keyboard", Link::Virtual, 60)],
+            &input,
+        );
+        assert!(
+            !findings.iter().any(|f| f.severity == Severity::Critical),
+            "{findings:#?}"
+        );
+        let missing = findings.iter().find(|f| f.keys == [KeyCode(14)]).unwrap();
+        assert!(missing.advice.contains("remaps"), "{}", missing.advice);
+        let path = findings
+            .iter()
+            .find(|f| f.category == "Input path")
+            .unwrap();
+        assert_eq!(path.severity, Severity::Info);
+        assert!(path.detail.contains("keyd") && path.detail.contains("Keychron V3"));
+    }
+
+    #[test]
+    fn a_sweep_without_any_key_says_which_keyboards_are_not_heard() {
+        let (t, _, _) = sweep((KeyboardLayout::Ansi, FormFactor::Compact60), &[]);
+        let input = InputPath {
+            attached: vec![keyboard("USB Keyboard", Link::Usb, 0).id],
+            grabbed: vec!["K2".to_string()],
+            unreadable: vec!["Keychron V3".to_string()],
+            ..InputPath::default()
+        };
+        let findings = analyze_with(&t, &[], &input);
+        let none = &findings[0];
+        assert_eq!(none.severity, Severity::Warning);
+        assert!(none.detail.contains("USB Keyboard"), "{}", none.detail);
+        assert!(none.advice.contains("K2: in use by another program"));
+        assert!(none.advice.contains("Keychron V3: may not be read"));
+    }
+
+    #[test]
+    fn a_run_on_two_keyboards_says_so() {
+        // N is dead on the keyboard under test, and Ctrl+N typed on the
+        // laptop to skip the sweep makes it look checked
+        let keys = without(&keys_of(KeyboardLayout::Ansi, FormFactor::Compact60), &[49]);
+        let (mut t, _, _) = sweep((KeyboardLayout::Ansi, FormFactor::Compact60), &keys);
+        t.seen_keys.insert(KeyCode(49));
+        let used = [
+            keyboard("Keychron V3", Link::Usb, 61),
+            keyboard("Laptop", Link::Internal, 2),
+        ];
+        let mixed = |t: &AutoTest, used: &[KeyboardUse], elsewhere: &[u16]| {
+            let input = InputPath {
+                elsewhere: elsewhere.iter().map(|k| KeyCode(*k)).collect(),
+                ..InputPath::default()
+            };
+            analyze_with(t, used, &input)
+                .into_iter()
+                .find(|f| f.category == "Two keyboards")
+        };
+        let finding = mixed(&t, &used, &[49]).expect("a finding");
+        assert_eq!(finding.severity, Severity::Warning);
+        assert!(
+            finding.detail.contains("Not pressed on Keychron V3: N."),
+            "{}",
+            finding.detail
+        );
+        // Commands typed on it with keys the first one sent too, or keys
+        // outside the sweep, spoil nothing
+        assert_eq!(mixed(&t, &used, &[]), None);
+        assert_eq!(mixed(&t, &used, &[200]), None);
+        assert_eq!(mixed(&t, &used[..1], &[]), None);
+        // Much typing on both does: rollover and timing are mixed
+        let both = [used[0].clone(), keyboard("Laptop", Link::Internal, 30)];
+        assert!(mixed(&t, &both, &[]).is_some());
+        // Without a run there is no verdict to spoil
+        t.reset();
+        assert_eq!(mixed(&t, &both, &[49]), None);
+    }
+
+    #[test]
+    fn a_stuck_key_is_found_on_the_right_keyboard() {
+        let mut parts = ctx_parts();
+        let jammed = Instant::now() - Duration::from_secs(5);
+        parts
+            .2
+            .process_event(&evt(14, KeyEventType::Press, jammed, 0));
+        let mut input = InputPath {
+            attached: vec![
+                keyboard("Laptop", Link::Internal, 0).id,
+                keyboard("USB Keyboard", Link::Usb, 0).id,
+            ],
+            ..InputPath::default()
+        };
+        input
+            .held_on
+            .insert(KeyCode(14), "USB Keyboard".to_string());
+        let t = AutoTest::new(InputSource::Evdev);
+        let detail = |input: &InputPath| {
+            let findings = t.analyze(&AnalysisContext {
+                input,
+                ..ctx!(parts)
+            });
+            findings[0].detail.clone()
+        };
+        assert!(detail(&input).starts_with("Backspace on USB Keyboard ("));
+        // With one keyboard there is nothing to tell apart
+        input.attached.pop();
+        assert!(detail(&input).starts_with("Backspace ("));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sudo_is_only_suggested_where_it_helps() {
+        // A run through a terminal without releases, with keys missing
+        let mut t = AutoTest::new(InputSource::TerminalPressOnly);
+        let t0 = Instant::now();
+        t.start_at(t0);
+        t.tick_at(t0 + IDLE_DURATION);
+        let mut at = t0 + IDLE_DURATION;
+        for k in 16..=40 {
+            at += Duration::from_millis(100);
+            t.process_event(&evt(k, KeyEventType::Press, at, 0));
+        }
+        t.tick_at(at + StepKind::Sweep.timeout());
+        t.process_event(&evt(
+            30,
+            KeyEventType::Press,
+            at + Duration::from_secs(200),
+            0,
+        ));
+        let sudo = |input: InputPath| {
+            let findings = analyze_with(&t, &[], &input);
+            findings
+                .iter()
+                .filter(|f| f.advice.contains("sudo"))
+                .count()
+        };
+        let because = |reason| InputPath {
+            no_raw_input: Some(reason),
+            ..InputPath::default()
+        };
+        assert!(sudo(because(NoRawInput::PermissionDenied { root: false })) >= 3);
+        for reason in [
+            NoRawInput::PermissionDenied { root: true },
+            NoRawInput::NoInputDevices,
+            NoRawInput::NoKeyboard,
+            NoRawInput::OnlyTerminal,
+        ] {
+            assert_eq!(sudo(because(reason)), 0, "{reason:?}");
+        }
+        let remote = InputPath {
+            remote: true,
+            ..because(NoRawInput::PermissionDenied { root: false })
+        };
+        assert_eq!(sudo(remote), 0);
     }
 }

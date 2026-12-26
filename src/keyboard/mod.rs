@@ -58,7 +58,10 @@ pub mod evdev_listener;
 
 pub use coverage::{key_plan, FormFactor, KeySection, SectionPlan};
 pub use detect::SystemKeyboard;
-pub use device::{main_keyboard, KeyboardId, KeyboardUse, Link};
+pub use device::{
+    main_keyboard, InputPath, KeySource, KeyboardId, KeyboardUse, Link, NoRawInput, PressKind,
+    SourceWatch,
+};
 pub use event::{KeyEvent, KeyEventType, KeyboardListener, AUTO_RELEASE_TIMEOUT};
 pub use keymap::{get_key_info, key_name, KeyCode, KeyInfo, KEYMAP};
 pub use layout::{KeyboardLayout, LayoutChoice};
