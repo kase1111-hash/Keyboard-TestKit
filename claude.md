@@ -4,7 +4,7 @@ A portable, single-executable keyboard testing and diagnostic utility with a ter
 
 ## Project Overview
 
-Keyboard TestKit helps identify keyboard hardware issues, detect software conflicts and system hotkey interception, measure keyboard performance metrics, and provide real-time keyboard visualization. It targets keyboard enthusiasts, professionals, and support teams.
+Keyboard TestKit helps identify keyboard hardware issues, flag key combinations that are known system shortcuts, measure keyboard performance metrics, and provide real-time keyboard visualization. It targets keyboard enthusiasts, professionals, and support teams.
 
 ## Tech Stack
 
@@ -20,7 +20,7 @@ Keyboard TestKit helps identify keyboard hardware issues, detect software confli
 
 ```
 src/
-├── main.rs              # Entry point, event loop, key -> command mapping
+├── main.rs              # Command line, event loop, key -> command mapping
 ├── lib.rs               # Library exports
 ├── mapper.rs            # Linux key-mapper daemon (--mapper)
 ├── config.rs            # Configuration management (TOML, clamped on load)
@@ -32,11 +32,11 @@ src/
 │   ├── keymap.rs        # Key codes & names
 │   ├── layout.rs        # ANSI/ISO/JIS/ABNT2/KS keys & rows
 │   ├── coverage.rs      # Sections, keyboard sizes, which keys to expect
-│   ├── legends.rs       # What is printed on the keys, per language (xkb names)
+│   ├── legends.rs       # What each layout types, tables by xkb name, and which share one
 │   ├── detect.rs        # Layout and language from the system settings
 │   ├── terminal.rs      # Which key a terminal event stands for
 │   ├── device.rs        # Keyboard identity, connection, input path, SourceWatch
-│   ├── chord.rs         # Keys that send a whole shortcut (Copilot)
+│   ├── chord.rs         # Keys that send a whole shortcut (Copilot), or two fingers
 │   ├── remap.rs         # OEM/FN key remapping
 │   └── evdev_listener.rs # Linux evdev support (reconnects, SYN_DROPPED, hotkey nodes)
 ├── tests/               # Test implementations
@@ -46,7 +46,7 @@ src/
 │   ├── stickiness.rs    # Stuck key detection
 │   ├── rollover.rs      # NKRO counting (ghost keys shown, not detected)
 │   ├── latency.rs       # Gaps between key events (informational, "Timing")
-│   ├── shortcuts.rs     # Hotkey conflict detection
+│   ├── shortcuts.rs     # Key combinations & known system shortcuts
 │   ├── virtual_detect.rs # Physical vs virtual comparison
 │   ├── oem_keys.rs      # OEM key capture & FN restoration
 │   └── auto_test.rs     # Guided automatic diagnostic + findings analysis
@@ -84,7 +84,12 @@ make install          # Install to /usr/local/bin
 
 ### Event Loop (main.rs)
 
-1. Initialize terminal (raw mode, alternate screen)
+The command line goes through `check_args` first: it splits `--option=value`
+and refuses what the program does not know or gets twice, so a new option has to be added
+to `VALUE_OPTIONS` or `FLAGS` (a test compares them with `--help`). Mistakes
+in it are printed, with exit code 2, before the screen is taken over.
+
+1. Initialize terminal (raw mode, alternate screen, bracketed paste)
 2. Create keyboard listener & event channels
 3. Try evdev listener on Linux; otherwise use terminal input (kitty keyboard
    protocol for key releases where supported, synthesized releases otherwise).
@@ -96,13 +101,15 @@ make install          # Install to /usr/local/bin
    evdev listener, its event channel and the `SourceWatch` that decides
 4. Main loop: poll evdev (keyboards that were typed on and vanish or come
    back are reported to `App::keyboard_disconnected` / `keyboard_connected`
-   and stop a running auto test; other nodes only reach the status line),
+   and stop a running auto test; other nodes only reach the status line; a
+   keyboard given with `--device` is known by its port and not looked for on
+   another one),
    `app.tick()` (auto-test timers, stuck keys, live findings), render
    at the configured refresh rate, drain all queued terminal events. The
    keystroke that starts the auto test is swallowed by the terminal listener
    (with its autorepeat and release) so it is never phantom input.
-5. Cleanup terminal on exit (also from the panic hook: flags popped, cursor
-   shown) and print the findings summary (the same `App::findings` the
+5. Cleanup terminal on exit (also from the panic hook: flags popped,
+   bracketed paste off, cursor shown) and print the findings summary (the same `App::findings` the
    Dashboard and the exported report show). Nothing is printed to stderr
    while the TUI is drawn: messages go to the status line.
 
@@ -147,6 +154,10 @@ trait KeyboardTest {
    `analyze()` turns the data from all tests (plus keyboard disconnects) into
    ranked `Finding`s. It is fed from `App::process_event` and driven by
    `App::tick`; `InputSource` tells it what the capture path can measure.
+   Which keyboard is under test, and whose presses count, is worked out per
+   `KeyboardId` in App (`TypedKeys::describe`) and passed on in `InputPath`:
+   use `InputPath::main_keyboard`, not the free function, for the keyboard
+   under test, and `AutoTest::working_keys` for the keys known to work
 
 ## Configuration
 
@@ -164,7 +175,8 @@ so the app can show them; saving over a file that did not load keeps it as
 
 ### Code Patterns
 
-- Use `anyhow::Result<T>` for recoverable errors
+- Recoverable errors are enums per module (`ConfigError`, `EvdevError`,
+  `MapperError`); main.rs boxes them (`Result<T>`)
 - Platform-specific code uses `#[cfg(target_os = "...")]`
 - KeyCode uses Linux evdev scancodes as universal identifiers
 - Per-key metrics tracked separately in KeyboardState
@@ -184,6 +196,9 @@ so the app can show them; saving over a file that did not load keeps it as
   are made with `TestResult::hint`, so that reports leave them out
 - Terminal events go through `KeyboardListener::send_event` and
   `TerminalKeys`; `crossterm_to_keycode` is only the US fallback
+- `Legend::for_xkb` returns `None` for a variant without a table: do not fall
+  back to the base layout to judge keys (`LayoutTrust` says how far the layout
+  is known). `App::legend()` is the only source for the legend in effect
 - Advice on how to get raw input comes from `InputPath`, never from a fixed
   "run with sudo"
 - Key names are unique, short and without commas, and labels fit the drawing
@@ -201,17 +216,15 @@ so the app can show them; saving over a file that did not load keeps it as
   view's own action keys (v on Virtual; a, f, c on OEM/FN)
 - Dashboard, Auto and Help also take single keys: 1-9, 0 jump to a view,
   A starts the auto test, Space pause, r/R reset current/all, e report,
-  Up/Down/PgUp/PgDn scroll,
-  q quit, S settings, t theme, m number keys, ? help
+  Up/Down/PgUp/PgDn scroll, q quit, S settings, t theme, m number keys, ? help
 - While the auto test runs every key is test input except Ctrl+N (skip a
-  step) and Ctrl+C (abort); Ctrl+U/Ctrl+D scroll and count as input as well; after it ends plain keys stay test input until
-  the user presses Enter after 2 s without typing (`App::auto_result_pending`,
-  `App::auto_test_just_ended`)
+  step) and Ctrl+C (abort); Ctrl+U/Ctrl+D scroll and count as input as well;
+  after it ends plain keys stay test input until the user presses Enter after
+  2 s without typing (`App::auto_result_pending`, `App::auto_test_just_ended`)
 - A reset (Ctrl+R, r, R) does not count its own keystroke: its keys are not
   carried over as held keys nor fed to the cleared tests
-  (`App::reset_current_on_chord`). The keys are mapped from the terminal's
-  character by US position (`keystroke_keys`), so with evdev on Colemak or
-  Dvorak the key that typed R still counts
+  (`App::reset_current_on_chord`). The keys are traced from the terminal's
+  character on the layouts set (`keystroke_keys`)
 - A held key fires its command once, even where autorepeat arrives as
   presses (`HeldKeyFilter`); only view and Settings navigation repeats
 - Key handling is decided by `command_for_key` in main.rs (unit-tested)
@@ -231,7 +244,8 @@ Tests are inline with `#[cfg(test)]` modules; app-level behaviour (views,
 findings, reports through `App`) is tested in `tests/integration.rs` and
 `tests/manual_views.rs`, whole simulated keyboards (each fault next to a
 healthy near miss) in `tests/measurements.rs`, reports in `tests/report.rs`
-and the OEM/FN view in `tests/oem_view.rs`. CI runs on Ubuntu, Windows, and macOS with:
+and the OEM/FN view in `tests/oem_view.rs`. CI builds and tests on Ubuntu,
+Windows and macOS, and checks the lints and the format on Ubuntu:
 - `cargo test --verbose`
 - `cargo clippy --all-targets --all-features -- -D warnings`
 - `cargo fmt --all -- --check`

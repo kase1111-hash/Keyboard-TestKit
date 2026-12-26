@@ -29,7 +29,7 @@ Keyboard TestKit is a diagnostic utility that interacts with keyboard input at a
 
 - We do not log passwords or sensitive input in persistent storage
 - We do not transmit any data externally
-- We do not install background services or daemons
+- We do not install background services or daemons, except the Linux key mapper if you ask for it with `--mapper-install`
 - We do not modify system keyboard settings
 
 ## Reporting a Vulnerability

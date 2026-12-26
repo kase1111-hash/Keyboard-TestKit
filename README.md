@@ -134,9 +134,17 @@ What an input cannot measure is shown as "n/a (terminal input)", never as a
 good or a bad result. Without evdev:
 
 - Which key you pressed is worked out from the character it typed, on the
-  layout printed on your keys (`--legends`, Settings > Key Labels). `AltGr`
-  characters cannot be traced; characters on no key of that layout are listed
-  as "Not traced" and count against no key.
+  layout your system is set to or the one you choose (`--legends`, Settings >
+  Key Labels). Accent keys and `AltGr` characters cannot be traced; characters
+  on no key of that layout are listed as "Not traced" and count against no
+  key.
+- If your system uses a layout this program has no table for, no typing key
+  is called faulty. To have them judged, switch the system to a US layout,
+  start the program again and choose US (`--legends us`).
+- Leave Caps Lock off during the sweep: with it on, some keys of a few layouts
+  type the same as another key, or nothing.
+- The Yen and Ro keys of a Japanese keyboard type the same character, so they
+  are listed as not checked.
 - Modifiers, Caps Lock, the numpad, PrintScreen, ScrollLock, Pause, Menu,
   media keys and F13-F24 can only be checked with the kitty protocol (the
   Windows console reports F13-F24, too).
@@ -151,7 +159,9 @@ good or a bad result. Without evdev:
 **Which keyboard?** The Dashboard and the Auto view name the keyboard you type
 on and how it is connected. If keys came from two keyboards in one run, a
 warning says so, because a key that is dead on one passes when you press it
-on the other. To test one of several:
+on the other. What you type on another keyboard after the sweep does not
+change the result, so you can use a laptop's own keys for the commands if
+Enter is dead on the one you test. To test one of several:
 
 ```bash
 keyboard-testkit --list-devices
@@ -168,12 +178,16 @@ back. One that you plug in later is read as soon as you type on it. With
 port; at another one, start again with its new path. A wireless keyboard on a
 USB receiver can lose its link without the computer noticing: if it goes
 silent in the middle of the sweep, that is reported as a lost connection and
-not as a lot of dead keys.
+not as a lot of dead keys. It stays that way when the keyboard comes back
+later: run the auto test again.
 
 **SSH, remote desktops, KVM software, on-screen keyboards.** These keys never
 pass through the computer's keyboard devices. The app notices after a few
 keys and reads the terminal instead. For a full test, run it on the computer
-the keyboard is plugged into.
+the keyboard is plugged into. Over SSH the layout is taken from the computer
+you are connected to, which may not be that of your keyboard. Letters are
+judged all the same; choose your layout with `--legends` or in Settings > Key
+Labels to have digits and punctuation judged as well.
 
 **Key remappers** (keyd, kanata, input-remapper, this program's own mapper
 service) take over the keyboard, so the results are about the keys the
@@ -206,7 +220,8 @@ was not tested is listed as not tested.
 
 Keys that send a whole shortcut are recognised: a Copilot key arrives as Left
 Shift + Win + F23, which does not count as a test of Left Shift and Win.
-Press those on their own.
+Press those on their own. Win and another key pressed at the same moment look
+the same, so the sweep asks for each of them again.
 
 #### Any keyboard size
 
@@ -218,20 +233,29 @@ checked, and a section you never touched is listed as not tested instead of
 as dead. The sweep ends by itself 10 s after the last key when every section
 you started is complete, or when only keys are left that many keyboards do
 not have (the second Windows key, Menu, Right Ctrl, a Chromebook's missing
-Caps Lock). If more is missing it waits, and lists the missing keys
-for you to press again.
+Caps Lock, or Print Screen, Scroll Lock and Pause together). If more is
+missing it waits, and lists the missing keys for you to press again. If you
+leave the sweep with `Ctrl+N` while it lists the last missing keys, the result
+names them in a warning: if you pressed them, they are dead.
 
 Telling the app the size (Settings > Keyboard Size, or `--size`) makes it
 stricter: then every section that size has must work, and one that does
-nothing at all is a finding.
+nothing at all is a finding. If F1-F12 send media keys instead, hold Fn or
+turn Fn Lock on for the sweep.
+
+**Do set the size for a keyboard smaller than 60%, half of a split keyboard or
+a one-handed keypad.** Otherwise the keys it does not have are listed in a
+warning, which names the size to choose.
 
 | `--size` | Keyboard |
 |----------|----------|
 | `auto` | Work it out from the keys pressed (default) |
 | `full` / `96` | Full size, or 96%/1800 with a numpad squeezed in |
-| `tkl` / `75` / `65` / `60` | Without a numpad, down to no function row, navigation or arrow keys |
+| `tkl` / `75` / `65` / `60` | Without a numpad, down to no function row, navigation or arrow keys (`60`) |
+| `40` | Letters, Space, Enter, Backspace, Tab, Esc and the left-hand modifiers must work; the number row, punctuation and right-hand modifiers may be missing or on a layer |
 | `laptop` | Function row and arrows, no navigation block |
 | `numpad` | A numpad on its own |
+| `pad` | Macro pad, one-handed keypad, half of a split keyboard: only the keys you press in the sweep are checked, and the result lists them for you to compare |
 
 #### Any layout or language
 
@@ -243,8 +267,11 @@ corrected as soon as you press a key the guessed layout does not have.
 
 Keys are named after what is printed on them, so on a German keyboard a dead
 key next to left Shift reads "Y", not "Z". The names follow the system's
-language; `--legends de` (or `fr`, `gb`, `es`, `jp`, ...; an unknown value
-prints the list) or Settings > Key Labels sets another.
+language, and in a terminal the layout you turn out to type on; `--legends de`
+(or `fr`, `gb`, `es`, `jp`, `bg:phonetic`, `us:dvorak`, ...; an unknown value
+prints the list) or Settings > Key Labels sets another. Variants such as BEPO,
+Neo or Programmer Dvorak are used to trace what you type; the keys keep the
+names of the keyboard they are typed on.
 
 While the auto test runs every key is treated as test input, so `q`, `r`,
 `Esc` and the other shortcuts can be verified like any other key. `Ctrl+N`
@@ -358,9 +385,9 @@ Default configuration values (in `src/config.rs`):
 | `ui.refresh_rate_hz` | 60 | UI refresh rate |
 | `ui.theme` | `"Dark"` | `"Dark"` or `"Light"` |
 | `ui.warning_duration_secs` | 3 | How long a key combination stays on the screen |
-| `keyboard.size` | `"auto"` | Which sections the keyboard has: `auto`, `full`, `96`, `tkl`, `75`, `65`, `60`, `laptop`, `numpad` (`--size` overrides) |
+| `keyboard.size` | `"auto"` | Which sections the keyboard has: `auto`, `full`, `96`, `tkl`, `75`, `65`, `60`, `40`, `laptop`, `numpad`, `pad` (`--size` overrides) |
 | `keyboard.layout` | `"auto"` | `auto`, `ansi`, `iso`, `jis`, `abnt2`, `ks` (`--layout` overrides) |
-| `keyboard.legends` | `""` | Language printed on the keys, as an xkb name such as `"de"`, `"fr"` or `"ch:fr"`; empty follows the system (`--legends` overrides) |
+| `keyboard.legends` | `""` | Language printed on the keys, as an xkb name such as `"de"`, `"fr"` or `"ch:fr"`; empty follows the system, and an unknown name is reported and ignored (`--legends` overrides) |
 | `oem_keys.fn_mode` | `"CaptureOnly"` | What FN combinations stand for: `"Disabled"`, `"CaptureOnly"`, `"MapToFKeys"`, `"MapToMedia"`, `"RestoreWithModifier"` (see [above](#fn-key-and-vendor-keys)) |
 | `oem_keys.fn_scancodes` | `[]` | Codes of further keys to take for FN; `a` in the OEM/FN view adds one |
 | `oem_keys.fn_combos` | `[]` | Your own FN combinations, as `[key, result]` pairs |

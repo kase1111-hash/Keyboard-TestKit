@@ -8,11 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Every keyboard size: the key sweep, the coverage and the drawing cover the function row, navigation keys, arrows and numpad. A section counts once a third of it was pressed, so 60% boards, TKLs, laptops, numpads and macro pads all pass or fail on the keys they have. `--size`, Settings > Keyboard Size and `keyboard.size` set the size, and then a section that does nothing at all is a finding
+- Every keyboard size: the key sweep, the coverage and the drawing cover the function row, navigation keys, arrows and numpad. A section counts once a third of it was pressed, so 60% boards, TKLs, laptops, numpads and macro pads all pass or fail on the keys they have. Sizes `40` and `pad` are for 40% keyboards and for macro pads, one-handed keypads and halves of split keyboards; tested as `auto` or `60`, those get one warning that names the size to choose. `--size`, Settings > Keyboard Size and `keyboard.size` set the size, and then a section that does nothing at all is a finding
 - Every physical layout: ANSI, ISO, JIS (Apple's too), ABNT2 and KS, taken from the system and corrected by the keys pressed, or set with `--layout`
-- Keys are named and drawn as they are printed on the keyboard, for about 50 national layouts (`--legends`, Settings > Key Labels)
+- Keys are named and drawn as they are printed on the keyboard, for about 50 national layouts and some 30 variants (`--legends`, Settings > Key Labels)
 - Terminal input is traced on that layout, too, instead of assuming a US keyboard. Characters on no key of it are listed as "Not traced". F13-F24 and media keys are read with the kitty protocol
-- The keyboard under test is named, with its connection and IDs, on the Dashboard, in the Auto view, in reports and on exit. Keys from two keyboards in one run give a warning
+- The keyboard under test is named, with its connection and IDs, on the Dashboard, in the Auto view, in reports and on exit. Keys from two keyboards in one run give a warning, and what is typed on another one after the sweep changes nothing
 - `--device <path>` tests one keyboard and ignores the others, `--list-devices` says which keyboard is which
 - A keyboard plugged in after the start is read once it is typed on. Over SSH, a remote desktop or an on-screen keyboard the app notices that no device sends the keys and reads the terminal instead
 - Hotkeys that laptops send through separate devices (WMI, brightness, media) are read. Names for G1-G18, Prog1-Prog4 and about 55 more keys. Keys that send a whole shortcut, such as the Copilot key, are named and do not vouch for the keys of the shortcut
@@ -23,12 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Polling-rate estimate inferred from event timestamp quantization when evdev timestamps are available
 - Key-release reporting through the kitty keyboard protocol on supporting terminals; on other terminals releases are synthesized after a short timeout so keys no longer look permanently pressed
 - Shifted symbols (`!@#$%^&*()_+{}|:"<>?~`) and kitty-reported modifier keys are mapped to their physical keys instead of being dropped
-- `--version` flag
+- `--version` flag. `--option=value` works like `--option value`
 - OEM key detection and remapping support
 - Keyboard shortcuts for OEM/FN (9) and Auto (0) views; Help remains on `?`
 - evdev-based keyboard listener for improved Linux support
 
 ### Changed
+- An unknown option, a stray word, a missing value, an option given twice, or `--mapper-install` with `--device` ends the program with a message and exit code 2 instead of being ignored. `--help` and `--version` come before everything else, so `--mapper-install --help` installs nothing
 - The JSON report has a new layout (`schema_version` 2): RFC 3339 time, explanation rows left out, `tests.diagnostics` with titles only, and file names with date and time instead of Unix seconds
 - The polling rate shown is the report interval really found (1000 to 20 Hz). Bluetooth, built-in, PS/2 and virtual keyboards say that they have none
 - The rollover step asks for Q, W, E, A, S and D, keeps open for a second attempt, and passes only on six keys that can block each other. Seven or more keys are NKRO
@@ -48,8 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Renamed "Latency" view to "Timing": it measures the time between key events, not end-to-end input latency
 
 ### Fixed
-- Healthy keyboards accused: volume knobs, macro, security and layer-tap keys reported as switch bounce; rapid trigger reported as a faulty switch; a link lost in mid-sweep or a remapped key reported as dead keys; a key that registered after the sweep still reported as dead; Caps Lock on macOS and keys held while the window lost the focus shown as stuck
-- Faulty keyboards passed: chatter 20-60 ms after a release; contacts that drop out in the hold step; rollover passed with modifiers or with one row of keys; dead keys outside the main block; Left Shift and Win passed by a Copilot key; "no issues" and "none detected" in green before anything was tested
+- Healthy keyboards accused: volume knobs, macro, security and layer-tap keys reported as switch bounce; rapid trigger reported as a faulty switch; a link lost in mid-sweep or a remapped key reported as dead keys, also when the keyboard came back later; the last keys before a disconnect reported as dead; a key that registered after the sweep still reported as dead; Caps Lock on macOS and keys held while the window lost the focus shown as stuck
+- Faulty keyboards passed: chatter 20-60 ms after a release; contacts that drop out in the hold step; rollover passed with modifiers or with one row of keys; missing keys passed by leaving the sweep with `Ctrl+N`; dead keys outside the main block; Left Shift and Win passed by a Copilot key; "no issues" and "none detected" in green before anything was tested
+- Through a terminal, healthy keys called dead or the wrong key named: on layout variants, over SSH, after switching the layout in the sweep, with Caps Lock on. Pasted text is not taken for keystrokes. An unknown `keyboard.legends` is reported
+- Reports named the owner of a keyboard whose Bluetooth name contains it ("Kim's Magic Keyboard")
 - Numpad keys counted as main block keys. A second rollover attempt counted as rapid taps. 500 Hz claimed for slower keyboards
 - Input and commands on Cyrillic, Greek and other non-Latin layouts were lost, `Ctrl+C` and `Ctrl+N` included. Caps Lock left on by the sweep changed or disabled commands
 - Results, tabs, help and status messages cut off or overlapping in an 80-column terminal, and lists of faulty keys cut after 5, 6 or 8 keys

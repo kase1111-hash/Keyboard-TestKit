@@ -283,20 +283,43 @@ into ranked findings with advice.
 |---------------|---------|
 | Steps | Idle check, key sweep, hold & release, rollover, rapid tap |
 | Severity | Critical (a proven fault, red), Warning (worded as a condition when it may be the user), Info (no issue) |
-| Key sweep | By section (main block, function row, navigation, arrows, numpad); a section counts once a third of it was pressed, or when the chosen size has it |
+| Key sweep | By section (main block, function row, navigation, arrows, numpad); a section counts once a third of it was pressed, or when the chosen size has it. Size `pad` has no sections: the keys pressed are listed |
 
 **Rules:**
 - A dead key is Critical only over evdev and only when the user finished or
   timed out the sweep; keys that many keyboards lack are Info
-- A key pressed after the sweep is not dead
+- A key pressed after the sweep is not dead, if the press came from a keyboard
+  that had a part in the sweep (or the input does not say which it came from)
+- A sweep left with Ctrl+N gives a warning on the missing keys of a section
+  when most of it registered and the view listed them (14 or fewer), unless a
+  whole row at the end was still to go. Other keys not reached are Info
+- A main block without any digit, without most punctuation or without the keys
+  of one hand is taken for a smaller keyboard (sizes `auto` and `60`; `40` for
+  a missing hand): one warning names the keys and the size to choose. Letters
+  and other keys that every size has stay Critical
+- With a size chosen, arrow keys or a main block that do nothing are a
+  warning. A function row that does nothing is Info on a laptop, or when at
+  least two media, brightness or vendor keys (not volume) registered instead
+- On full size and TKL, Print Screen, Scroll Lock and Pause may be missing
+  together, or the last two; Insert missing alone is a warning; any other gap
+  is a dead key
 - Silence is not a dead keyboard: a sweep that times out after 20 s without
   any key, with more than 5 keys and more than a tenth of them missing, is a
-  "Connection" warning
+  "Connection" warning. Only a key within 20 s after the sweep shows that the
+  keyboard was working; one that comes back later keeps the warning. Hotkeys
+  from separate devices and a few keys (fewer than 10) tried on another
+  keyboard do not break the silence
+- Keys not reached because the keyboard disconnected are listed as not tested
 - A key that takes over 400 ms, and four times as long as the others, to come
-  up on every tap is a slow release
-- A key that sends a whole shortcut (the Copilot key) is named and does not
-  vouch for the keys of that shortcut
-- Keys pressed on a second keyboard are reported ("Two keyboards")
+  up on every tap is a slow release, however long it takes; it is not listed
+  as a long hold as well
+- A key that sends a whole shortcut does not vouch for the keys of that
+  shortcut, in the sweep or after it. Only a chord with F23 (the Copilot key)
+  or of all four modifiers is named as a special key; any other may be two
+  fingers, and the user is asked to press each key by itself
+- Keys pressed on a second keyboard during the run are a warning ("Two
+  keyboards"); one used only after the run is information. The keyboard under
+  test is the one most presses of the sweep came from
 - Dead keys behind a virtual keyboard (a key remapper) are warnings: the
   remapper may have swallowed them
 
@@ -318,11 +341,21 @@ into ranked findings with advice.
 - When five different keys reach the terminal while the devices stay silent
   for 2 s, the terminal becomes the source (SSH, remote desktops, on-screen
   keyboards); when a device sends keys, it becomes the source again
-- Terminal characters are traced to keys on the layout printed on the keys.
-  With an unknown layout only the keys that are the same everywhere are
-  asked for. Characters on no key of the layout are listed as "Not traced"
-- Digits and punctuation that never arrive are a warning only when the user
-  set the layout and it fits everything typed
+- Terminal characters are traced to keys on the layout in use when they were
+  typed. A variant counts as its base layout only if it types the same plain
+  characters. On a Latin layout without a table no typing key is called dead,
+  letters included. Characters on no key of the layout are listed as "Not
+  traced"
+- Letters that never arrive are a warning on any Latin layout there is a table
+  for. Digits and punctuation are a warning only when the layout is known (set
+  on this computer or chosen by the user, not guessed over SSH) and fits
+  everything typed. If another layout that is set fits as well, both possible
+  keys are named, or none
+- Keys that type the same as another one (Yen and Ro on a Japanese keyboard)
+  are neither credited nor accused
+- A sweep in which the input can tell no key ends as "not possible with this
+  input"
+- Bracketed paste is on, so pasted text is not taken for keys
 - When the terminal loses the focus, held keys are released
 
 ---
