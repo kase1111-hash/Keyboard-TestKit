@@ -584,12 +584,14 @@ impl App {
 
     fn update_key_plan(&mut self) {
         let keyboard = &self.config.keyboard;
+        self.auto_test.set_size(keyboard.size);
         self.auto_test.set_key_plan(key_plan(
             self.keyboard_layout,
             keyboard.layout.layout().is_some(),
             keyboard.size,
         ));
-        let guessed = keyboard.layout.layout().is_none() && keyboard.size != FormFactor::Numpad;
+        let guessed = keyboard.layout.layout().is_none()
+            && !matches!(keyboard.size, FormFactor::Numpad | FormFactor::Pad);
         self.auto_test
             .set_guessed_layout(guessed.then_some(self.keyboard_layout));
     }
@@ -956,6 +958,9 @@ impl App {
             self.learn_layout(event.key);
         }
         self.keyboard_state.process_event(event);
+
+        self.shortcut_test
+            .set_key_sweep(self.auto_test.current_step() == Some(StepKind::Sweep));
 
         // Dispatch to all tests, but not the keystroke that reset them
         let hidden_from = if self.reset_chord.hides(event) {
@@ -1542,7 +1547,7 @@ impl App {
     fn issue_rows(&self) -> Vec<TestResult> {
         let issues = self.issue_count();
         let complete = self.auto_test.is_complete();
-        let checked: usize = self.auto_test.coverage().iter().map(|c| c.verified).sum();
+        let checked = self.auto_test.checked_keys();
         let skipped = self.auto_test.skipped_steps().len();
         let run = match skipped {
             0 => "auto test complete".to_string(),
@@ -3216,5 +3221,49 @@ mod tests {
         app.start_auto_test();
         assert_eq!(app.input_source, InputSource::Evdev);
         assert_eq!(app.input_path.no_raw_input, None);
+    }
+
+    #[test]
+    fn print_screen_pressed_for_the_sweep_is_no_shortcut_conflict() {
+        const PRINT_SCREEN: u16 = 99;
+        let tap = |app: &mut App, key| {
+            app.process_event(&press(key, 0));
+            app.process_event(&release(key, 0));
+        };
+        let mut app = app_at_auto_step(StepKind::Sweep);
+        tap(&mut app, PRINT_SCREEN);
+        assert!(app
+            .auto_test
+            .verified_keys()
+            .contains(&KeyCode(PRINT_SCREEN)));
+        app.refresh_findings();
+        assert!(!app.findings.iter().any(|f| f.category == "Shortcuts"));
+        let rows = app.shortcut_test.get_results();
+        assert!(!rows.iter().any(|r| r.status == ResultStatus::Warning));
+
+        // A combination is one, and so is the key at any other time
+        app.process_event(&press(29, 0));
+        tap(&mut app, 17); // Ctrl+W
+        app.process_event(&release(29, 0));
+        assert_eq!(app.shortcut_test.conflict_count(), 1);
+        let mut app = evdev_app();
+        tap(&mut app, PRINT_SCREEN);
+        assert_eq!(app.shortcut_test.conflict_count(), 1);
+    }
+
+    #[test]
+    fn choosing_a_size_changes_what_the_sweep_expects() {
+        let mut config = Config::default();
+        config.keyboard.size = FormFactor::Compact40;
+        let app = App::new(config.clone());
+        assert_eq!(app.auto_test.key_sections().len(), 2);
+        config.keyboard.size = FormFactor::Pad;
+        let mut app = App::new(config);
+        assert_eq!(app.auto_test.coverage(), []);
+        // Any of its keys may light up in the drawing
+        assert_eq!(app.auto_test.key_sections().len(), 5);
+        app.config.keyboard.size = FormFactor::Tkl;
+        app.update_key_plan();
+        assert_eq!(app.auto_test.coverage().len(), 4);
     }
 }

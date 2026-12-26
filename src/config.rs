@@ -307,7 +307,8 @@ pub struct Config {
 pub struct KeyboardConfig {
     /// Size, which decides which key sections the auto test expects: `auto`
     /// (the ones a key is pressed of), `full`, `96`, `tkl`, `75`, `65`, `60`,
-    /// `laptop` or `numpad`
+    /// `40`, `laptop`, `numpad`, or `pad` (a macro pad, a one-handed keypad,
+    /// half of a split keyboard: only the keys pressed are checked)
     pub size: FormFactor,
     /// Physical layout: `auto` (from the system's settings and the keys
     /// pressed), `ansi`, `iso`, `jis`, `abnt2` or `ks`

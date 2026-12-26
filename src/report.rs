@@ -920,8 +920,10 @@ impl SessionReport {
             })
             .collect();
         if !self.keys.other.is_empty() {
+            // Where any key may be missing they are all there is to list
+            let pad = self.keyboard.size == FormFactor::Pad.id();
             rows.push(ResultEntry::new(
-                "Other keys",
+                if pad { "Keys" } else { "Other keys" },
                 format!("registered: {}", names(&self.keys.other)),
                 "info",
             ));

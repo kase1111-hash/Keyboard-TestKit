@@ -9,7 +9,8 @@
 //! nobody pressed a key of is reported as not tested, never as fine or dead.
 //!
 //! A [`FormFactor`] chosen in Settings (or `keyboard.size` in config.toml)
-//! says exactly what to expect instead.
+//! says exactly what to expect instead, or with [`FormFactor::Pad`] that there
+//! is nothing to expect.
 
 use super::keymap;
 use super::layout::{layout_rows, KeyboardLayout};
@@ -73,18 +74,25 @@ pub enum FormFactor {
     /// 65%: arrows, no function row
     #[serde(rename = "65")]
     Compact65,
-    /// 60% and smaller: the main block only
+    /// 60%: the main block only
     #[serde(rename = "60")]
     Compact60,
+    /// 40%: letters, Space and the like, the rest of the main block on a
+    /// layer
+    #[serde(rename = "40")]
+    Compact40,
     /// Laptop: no separate navigation block, maybe a numpad
     Laptop,
+    /// A macro pad, a one-handed keypad, half of a split keyboard: no telling
+    /// which keys it has, so only those that are pressed are checked
+    Pad,
     /// A numeric keypad on its own
     Numpad,
 }
 
 impl FormFactor {
     /// Every size, in the order Settings steps through them.
-    pub const ALL: [FormFactor; 9] = [
+    pub const ALL: [FormFactor; 11] = [
         Self::Auto,
         Self::Full,
         Self::Compact96,
@@ -92,7 +100,9 @@ impl FormFactor {
         Self::Compact75,
         Self::Compact65,
         Self::Compact60,
+        Self::Compact40,
         Self::Laptop,
+        Self::Pad,
         Self::Numpad,
     ];
 
@@ -105,8 +115,10 @@ impl FormFactor {
             Self::Tkl => "Tenkeyless (80%)",
             Self::Compact75 => "75%",
             Self::Compact65 => "65%",
-            Self::Compact60 => "60% or smaller",
+            Self::Compact60 => "60%",
+            Self::Compact40 => "40%",
             Self::Laptop => "Laptop",
+            Self::Pad => "Macro/game pad, split half",
             Self::Numpad => "Numpad only",
         }
     }
@@ -121,7 +133,9 @@ impl FormFactor {
             Self::Compact75 => "75",
             Self::Compact65 => "65",
             Self::Compact60 => "60",
+            Self::Compact40 => "40",
             Self::Laptop => "laptop",
+            Self::Pad => "pad",
             Self::Numpad => "numpad",
         }
     }
@@ -151,11 +165,37 @@ pub struct SectionPlan {
     /// The section's keys
     pub keys: Vec<KeyCode>,
     /// Those of `keys` that a healthy keyboard with this section may simply
-    /// not have (or not send)
+    /// not have (or not send), some of them only together with others (see
+    /// [`SectionPlan::lacked`])
     pub may_lack: Vec<KeyCode>,
     /// The keyboard is known to have the section. Otherwise it is expected
     /// only once one of its keys has been pressed.
     pub expected: bool,
+}
+
+impl SectionPlan {
+    /// Those of the `missing` keys that a healthy keyboard may not have.
+    ///
+    /// A keyboard with a whole navigation block has Print Screen, Scroll Lock
+    /// and Pause, only the first of them, or none; and it may have another
+    /// key in place of Insert. Any other gap in the block is a dead key.
+    pub fn lacked(&self, missing: &[KeyCode]) -> Vec<KeyCode> {
+        let gone = |keys: &[u16]| keys.iter().all(|k| missing.contains(&KeyCode(*k)));
+        let edit_keys_gone = missing.iter().filter(|k| EDIT_KEYS.contains(&k.0)).count();
+        // (Where Home need not be there, no key of the block tells anything
+        // about another)
+        let whole_block = self.section == KeySection::Navigation && !self.may_lack.contains(&HOME);
+        let lacks = |key: KeyCode| {
+            !whole_block
+                || match key.0 {
+                    99 => gone(&SYSTEM_KEYS),
+                    70 | 119 => gone(&[70, 119]),
+                    _ => edit_keys_gone == 1,
+                }
+        };
+        let may_lack = |k: &KeyCode| self.may_lack.contains(k) && lacks(*k);
+        missing.iter().copied().filter(may_lack).collect()
+    }
 }
 
 const ESC: KeyCode = KeyCode(1);
@@ -163,6 +203,9 @@ const GRAVE: KeyCode = KeyCode(41);
 const CAPS_LOCK: KeyCode = KeyCode(58);
 const MENU: KeyCode = KeyCode(127);
 const DELETE: KeyCode = KeyCode(111);
+const HOME: KeyCode = KeyCode(102);
+/// Not on every full-size keyboard: some have an Fn key there.
+pub const INSERT: KeyCode = KeyCode(110);
 
 const FUNCTION_ROW: [u16; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88];
 /// Insert, Delete, Home, End, Page Up, Page Down
@@ -202,13 +245,75 @@ pub fn may_be_absent(key: KeyCode) -> bool {
             .any(|l| l.extra_keys().contains(&key))
 }
 
-/// The keys to check on a keyboard of `size` with `layout`, by section.
+/// Whether `key` is a letter on a US keyboard.
+pub fn is_letter(key: KeyCode) -> bool {
+    matches!(key.0, 16..=25 | 30..=38 | 44..=50)
+}
+
+/// Whether every keyboard with letters has `key`, down to a 40% one, which
+/// leaves out the number row, punctuation, Caps Lock and the right-hand
+/// modifiers or has them on a layer: the letters, Esc, Tab, Enter, Backspace,
+/// Space, left Ctrl, left Shift and left Alt.
+pub fn on_every_size(key: KeyCode) -> bool {
+    is_letter(key) || matches!(key.0, 1 | 14 | 15 | 28 | 29 | 42 | 56 | 57)
+}
+
+/// The size of a keyboard below 60% that would do without so many of the
+/// `missing` keys, and which of them it would do without.
+///
+/// Hardly a fault takes out every key of one hand, every digit or most of the
+/// punctuation and nothing else. On half a keyboard, a one-handed keypad or a
+/// 40% keyboard they are missing by design. Keys that such a keyboard has, or
+/// some digits but not others, tell nothing about the size.
+pub fn smaller_size(missing: &[KeyCode]) -> Option<(FormFactor, Vec<KeyCode>)> {
+    // Without the columns in the middle, which either half may have
+    const LEFT_HAND: [u16; 11] = [16, 17, 18, 19, 30, 31, 32, 33, 44, 45, 46];
+    const RIGHT_HAND: [u16; 8] = [22, 23, 24, 25, 36, 37, 38, 50];
+    const DIGITS: [u16; 10] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    /// More keys than a few faults explain
+    const MANY: usize = 5;
+    let gone = |keys: &[u16]| keys.iter().all(|k| missing.contains(&KeyCode(*k)));
+    if gone(&LEFT_HAND) || gone(&RIGHT_HAND) {
+        return Some((FormFactor::Pad, missing.to_vec()));
+    }
+    let no_digits = gone(&DIGITS);
+    let (basic, mut others): (Vec<KeyCode>, Vec<KeyCode>) = missing
+        .iter()
+        .filter(|k| section_of(**k) == KeySection::Main)
+        .partition(|k| on_every_size(**k));
+    if no_digits && basic.len() > MANY && !basic.iter().any(|k| is_letter(*k)) {
+        // Letters and little else: 30%
+        return Some((FormFactor::Pad, missing.to_vec()));
+    }
+    if !no_digits {
+        others.retain(|k| !DIGITS.contains(&k.0));
+        if others.len() <= MANY || basic.len() > MANY {
+            return None;
+        }
+    }
+    Some((FormFactor::Compact40, others))
+}
+
+/// Whether `key` is one that a function row sends in place of F1-F12 when its
+/// media functions come first: brightness, tracks, a vendor's key. Volume
+/// keys do not show that, as many keyboards have them, or a knob, besides
+/// the function row; nor do power, Fn and macro keys.
+pub fn replaces_function_key(key: KeyCode) -> bool {
+    keymap::is_oem_key(key)
+        && !matches!(key.0, 113..=116 | 142 | 143 | 183..=189 | 193 | 464 | 656..)
+}
+
+/// The keys to check on a keyboard of `size` with `layout`, by section: none
+/// for a [`FormFactor::Pad`], where any key may be missing.
 ///
 /// `layout_known` is whether the user chose the layout. A guess from the
 /// system's settings does not prove the keyboard has the keys only that
 /// layout has, so they may be missing without a fault.
 pub fn key_plan(layout: KeyboardLayout, layout_known: bool, size: FormFactor) -> Vec<SectionPlan> {
     use FormFactor as F;
+    if size == F::Pad {
+        return Vec::new();
+    }
     let mut main_keys = vec![ESC];
     main_keys.extend(
         layout_rows(layout)
@@ -223,6 +328,9 @@ pub fn key_plan(layout: KeyboardLayout, layout_known: bool, size: FormFactor) ->
     if matches!(size, F::Compact65 | F::Compact60) {
         // Esc sits where the grave key is, which is on the Fn layer
         main_lacks.push(GRAVE);
+    }
+    if size == F::Compact40 {
+        main_lacks.extend(main_keys.iter().filter(|k| !on_every_size(**k)));
     }
 
     let navigation: Vec<KeyCode> = codes(&EDIT_KEYS)
@@ -254,7 +362,7 @@ pub fn key_plan(layout: KeyboardLayout, layout_known: bool, size: FormFactor) ->
     if size != F::Numpad {
         sections.push(plan(KeySection::Main, main_keys, main_lacks, true));
     }
-    if !matches!(size, F::Compact65 | F::Compact60 | F::Numpad) {
+    if !matches!(size, F::Compact65 | F::Compact60 | F::Compact40 | F::Numpad) {
         let expected = size != F::Auto;
         sections.push(plan(
             KeySection::FunctionRow,
@@ -264,14 +372,12 @@ pub fn key_plan(layout: KeyboardLayout, layout_known: bool, size: FormFactor) ->
         ));
     }
     match size {
-        F::Full => sections.push(plan(KeySection::Navigation, navigation, Vec::new(), true)),
-        // Some leave out Scroll Lock and Pause
-        F::Tkl => sections.push(plan(
-            KeySection::Navigation,
-            navigation,
-            codes(&SYSTEM_KEYS),
-            true,
-        )),
+        // (see `SectionPlan::lacked`)
+        F::Full | F::Tkl => {
+            let mut lacks = codes(&SYSTEM_KEYS);
+            lacks.push(INSERT);
+            sections.push(plan(KeySection::Navigation, navigation, lacks, true));
+        }
         F::Compact96 | F::Compact75 | F::Compact65 => {
             let lacks = all_but_delete();
             sections.push(plan(KeySection::Navigation, navigation, lacks, true));
@@ -280,14 +386,15 @@ pub fn key_plan(layout: KeyboardLayout, layout_known: bool, size: FormFactor) ->
             let lacks = navigation.clone();
             sections.push(plan(KeySection::Navigation, navigation, lacks, false));
         }
-        F::Compact60 | F::Numpad => {}
+        F::Compact60 | F::Compact40 | F::Numpad | F::Pad => {}
     }
     if !matches!(size, F::Compact60 | F::Numpad) {
+        // Some 40% keyboards have arrow keys, others a layer with them
         sections.push(plan(
             KeySection::Arrows,
             codes(&ARROWS),
             Vec::new(),
-            size != F::Auto,
+            !matches!(size, F::Auto | F::Compact40),
         ));
     }
     if matches!(
@@ -346,5 +453,94 @@ pub fn section_of(key: KeyCode) -> KeySection {
             KeySection::Numpad
         }
         _ => KeySection::Main,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_size_has_an_id_of_its_own() {
+        for size in FormFactor::ALL {
+            assert_eq!(FormFactor::from_id(size.id()), Some(size));
+            assert_eq!(size.step(true).step(false), size);
+            // It fits the settings of an 80-column terminal
+            assert!(size.name().len() <= FormFactor::Auto.name().len());
+        }
+        assert_eq!(FormFactor::from_id("40%"), Some(FormFactor::Compact40));
+        assert_eq!(FormFactor::from_id("PAD"), Some(FormFactor::Pad));
+    }
+
+    #[test]
+    fn a_forty_percent_keyboard_must_have_letters_and_little_else() {
+        for layout in KeyboardLayout::ALL {
+            let plan = key_plan(layout, true, FormFactor::Compact40);
+            let main = &plan[0];
+            let needed = main.keys.iter().filter(|k| !main.may_lack.contains(k));
+            assert_eq!(needed.count(), 26 + 8, "{layout:?}");
+            // Its arrow keys are checked once one was pressed
+            assert_eq!(plan.len(), 2);
+            assert!(!plan[1].expected);
+            assert_eq!(key_plan(layout, true, FormFactor::Pad), []);
+        }
+    }
+
+    #[test]
+    fn a_gap_in_the_navigation_block_is_told_from_a_smaller_block() {
+        let lacked = |size, missing: &[u16]| {
+            let plan = key_plan(KeyboardLayout::Ansi, true, size);
+            let block = plan.iter().find(|s| s.section == KeySection::Navigation);
+            let lacked = block.unwrap().lacked(&codes(missing));
+            lacked.iter().map(|k| k.0).collect::<Vec<u16>>()
+        };
+        for size in [FormFactor::Full, FormFactor::Tkl] {
+            assert_eq!(lacked(size, &[99, 70, 119]), [99, 70, 119]);
+            assert_eq!(lacked(size, &[70, 119]), [70, 119]);
+            assert_eq!(lacked(size, &[110, 99, 70, 119]), [110, 99, 70, 119]);
+            assert_eq!(lacked(size, &[99]), [0; 0]);
+            assert_eq!(lacked(size, &[99, 119]), [0; 0]);
+            assert_eq!(lacked(size, &[119]), [0; 0]);
+            assert_eq!(lacked(size, &[110, 102]), [0; 0]);
+            assert_eq!(lacked(size, &[104]), [0; 0]);
+        }
+        // Smaller ones have some of the keys, in no set way
+        assert_eq!(
+            lacked(FormFactor::Compact75, &[110, 102, 99]),
+            [110, 102, 99]
+        );
+        assert_eq!(lacked(FormFactor::Compact75, &[111]), [0; 0]);
+        assert_eq!(lacked(FormFactor::Auto, &[111, 99]), [111, 99]);
+    }
+
+    #[test]
+    fn a_smaller_keyboard_is_told_by_what_is_missing() {
+        let main: Vec<KeyCode> = key_plan(KeyboardLayout::Ansi, true, FormFactor::Compact60)[0]
+            .keys
+            .clone();
+        let size = |has: &dyn Fn(u16) -> bool| {
+            let missing: Vec<KeyCode> = main.iter().copied().filter(|k| !has(k.0)).collect();
+            smaller_size(&missing).map(|(size, _)| size)
+        };
+        let digit = |k: u16| (2..=11).contains(&k);
+        assert_eq!(size(&|_| true), None);
+        assert_eq!(size(&|k| !digit(k) || k == 5), None);
+        assert_eq!(size(&|k| !digit(k)), Some(FormFactor::Compact40));
+        // With digits, but no - = [ ] \ and right-hand modifiers: 50%
+        let fifty = |k| !matches!(k, 12 | 13 | 26 | 27 | 43 | 54 | 100);
+        assert_eq!(size(&fifty), Some(FormFactor::Compact40));
+        assert_eq!(size(&|k| fifty(k) || k > 40), None);
+        // Six keys of the numpad say nothing about the main block
+        assert_eq!(smaller_size(&codes(&NUMPAD[..6])), None);
+        assert_eq!(
+            size(&|k| on_every_size(KeyCode(k))),
+            Some(FormFactor::Compact40)
+        );
+        assert_eq!(size(&|k| is_letter(KeyCode(k))), Some(FormFactor::Pad));
+        // A row of letters is dead, not missing
+        assert_eq!(size(&|k| !(16..=25).contains(&k)), None);
+        let left = |k| matches!(k, 1..=6 | 15..=20 | 30..=34 | 42 | 44..=48 | 57);
+        assert_eq!(size(&left), Some(FormFactor::Pad));
+        assert_eq!(size(&|k| !left(k) || k == 57), Some(FormFactor::Pad));
     }
 }

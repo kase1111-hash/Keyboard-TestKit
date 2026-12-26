@@ -366,3 +366,33 @@ fn a_key_that_registers_after_the_sweep_is_not_reported_dead() {
     let finding = app.findings.iter().find(|f| f.category == "Dead keys");
     assert_eq!(finding.unwrap().detail, "Keys: B");
 }
+
+#[test]
+fn half_a_keyboard_is_reported_by_the_keys_that_were_pressed() {
+    let mut config = keyboard_testkit::Config::default();
+    config.keyboard.size = keyboard_testkit::keyboard::FormFactor::Pad;
+    let mut app = App::new(config);
+    app.set_input_source(InputSource::Evdev);
+    // The right half
+    let left: Vec<u16> = (1..=6)
+        .chain(15..=20)
+        .chain(30..=34)
+        .chain(44..=47)
+        .collect();
+    run_with_dead_keys(&mut app, &left);
+    let issues = app.findings.iter().filter(|f| f.is_issue());
+    assert_eq!(issues.count(), 0, "{:?}", app.findings);
+    let report = json(&app);
+    assert_eq!(report["keyboard"]["size"], "pad");
+    assert_eq!(report["summary"]["issues_detected"], 0);
+    let keys = names(&report["keys"]["other"]).len();
+    assert_eq!(keys, MAIN.len() - left.len());
+    let text = app.generate_report().to_text();
+    assert!(text.contains("Keys: registered: "), "{text}");
+    assert!(!text.contains("Other keys"), "{text}");
+    assert!(text.contains(&format!("{keys} key(s) checked in the sweep")));
+    assert!(app
+        .auto_test
+        .clean_run_summary()
+        .contains(&format!("{keys} keys")));
+}

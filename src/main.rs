@@ -522,8 +522,13 @@ fn print_help() {
     println!("  -V, --version                 Show the version");
     println!("  --auto                        Start the guided auto test immediately");
     println!("  --config <path>               Use this config file (TUI and mapper)");
-    println!("  --size <size>                 Keyboard size: full, 96, tkl, 75, 65, 60, laptop,");
-    println!("                                numpad, or auto (from the keys you press)");
+    println!(
+        "  --size <size>                 Keyboard size: full, 96, tkl, 75, 65, 60, 40, laptop,"
+    );
+    println!(
+        "                                numpad, pad (macro pad, one-handed keypad, half of a"
+    );
+    println!("                                split keyboard) or auto (from the keys you press)");
     println!("  --layout <layout>             Physical layout: ansi, iso, jis, abnt2, ks or auto");
     println!("  --legends <language>          What is printed on the keys, for key names and to");
     println!("                                trace what you type to its key: us, gb, de, fr, es,");
@@ -1592,9 +1597,12 @@ mod tests {
         // The config file applies where no option is given
         assert_eq!(parse(&["--size", "60"]).unwrap().legends, "de");
         assert_eq!(parse(&["--legends", "auto"]).unwrap().legends, "");
+        assert_eq!(parse(&["--size", "40"]).unwrap().size.id(), "40");
+        assert_eq!(parse(&["--size", "pad"]).unwrap().size, FormFactor::Pad);
         // A wrong or missing value names the ones there are
         for (args, known) in [
             (&["--size", "huge"][..], "tkl"),
+            (&["--size", "30"], "40, laptop, pad"),
             (&["--size"], "numpad"),
             (&["--layout", "--legends", "de"], "abnt2"),
             (&["--legends", "klingon"], "de"),
