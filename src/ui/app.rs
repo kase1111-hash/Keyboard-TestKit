@@ -12,7 +12,9 @@ use crate::keyboard::{
     KeySource, KeyboardId, KeyboardState, KeyboardUse, Legend, Link, NoRawInput, PressKind,
     SystemKeyboard, TerminalKeys,
 };
-use crate::report::{ReportInput, SessionReport};
+use crate::report::{
+    AutoTestInfo, DeviceEntry, FindingEntry, KeyCoverage, KeyboardInfo, ReportInput, SessionReport,
+};
 use crate::tests::{
     issues_status, AnalysisContext, AutoTest, EventTimingTest, Finding, HoldReleaseTest,
     InputSource, KeyboardTest, OemKeyTest, PollingRateTest, RolloverTest, ShortcutTest, StepKind,
@@ -21,7 +23,7 @@ use crate::tests::{
 use crate::ui::theme::ThemeColors;
 use crate::ui::widgets::SettingsItem;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// How often the live diagnostic findings are recomputed.
@@ -389,6 +391,8 @@ pub struct App {
     config_unreadable: bool,
     /// What the user should know about the config file (see [`ConfigLoad::notes`])
     config_notes: Vec<String>,
+    /// The reports written so far, as text (each has its JSON next to it)
+    saved_reports: Vec<PathBuf>,
 }
 
 impl App {
@@ -465,6 +469,7 @@ impl App {
             config_path: None,
             config_unreadable: false,
             config_notes: Vec::new(),
+            saved_reports: Vec::new(),
         };
         app.set_input_source(input_source);
         app.apply_keyboard_config();
@@ -560,6 +565,19 @@ impl App {
             format!("{name}, guessed from the system language (change it in Settings)")
         } else {
             format!("{name} assumed (change it in Settings)")
+        }
+    }
+
+    /// How the layout is known, for the report.
+    fn layout_source(&self) -> &'static str {
+        if self.config.keyboard.layout.layout().is_some() {
+            "chosen by the user"
+        } else if self.keyboard_layout != self.system_keyboard.layout {
+            "worked out from the keys pressed"
+        } else if self.system_keyboard.configured {
+            "guessed from the system language"
+        } else {
+            "assumed"
         }
     }
 
@@ -1447,8 +1465,34 @@ impl App {
         format!("{:02}:{:02}", mins, secs)
     }
 
-    /// Generate a session report
+    /// The keyboard and what is assumed about it, for the report.
+    fn keyboard_info(&self) -> KeyboardInfo {
+        let mut devices: Vec<DeviceEntry> = self.keyboards.iter().map(DeviceEntry::from).collect();
+        devices.sort_by_key(|d| std::cmp::Reverse(d.presses));
+        KeyboardInfo {
+            input_source: self.input_source.name().to_string(),
+            devices,
+            layout: self.keyboard_layout.name().to_string(),
+            layout_source: self.layout_source().to_string(),
+            size: self.config.keyboard.size.id().to_string(),
+            key_names: self.legend().name.to_string(),
+        }
+    }
+
+    /// Generate a session report from the tests and the latest findings (see
+    /// [`App::refresh_findings`])
     pub fn generate_report(&self) -> SessionReport {
+        // Findings on a lost connection name the keyboard
+        let device_names: Vec<&str> = self
+            .keyboards
+            .iter()
+            .map(|k| k.id.name.as_str())
+            .chain(self.disconnects.devices.iter().map(String::as_str))
+            .collect();
+        let bounces = self
+            .hold_release_test
+            .bounce_measurable()
+            .then(|| self.hold_release_test.bouncy_keys());
         SessionReport::new(ReportInput {
             start_time: self.start_time,
             total_events: self.total_events,
@@ -1457,6 +1501,19 @@ impl App {
                 .rollover_measurable()
                 .then(|| self.rollover_test.max_keys()),
             polling_rate_hz: self.polling_test.estimated_poll_rate_hz(),
+            keyboard: self.keyboard_info(),
+            auto_test: AutoTestInfo::new(&self.auto_test),
+            keys: KeyCoverage::new(
+                &self.auto_test,
+                &self.keyboard_state,
+                &self.findings,
+                bounces.as_deref(),
+            ),
+            findings: self
+                .findings
+                .iter()
+                .map(|f| FindingEntry::new(f, &device_names))
+                .collect(),
             polling: self.polling_test.get_results(),
             hold_release: self.hold_release_test.get_results(),
             stickiness: self.stickiness_test.get_results(),
@@ -1465,21 +1522,32 @@ impl App {
             shortcuts: self.shortcut_test.get_results(),
             virtual_detect: self.virtual_test.get_results(),
             oem_keys: self.oem_test.get_results(),
-            diagnostics: self.findings.iter().flat_map(|f| f.to_results()).collect(),
         })
     }
 
-    /// Export session report to JSON file
+    /// Write the session report as JSON to `filename` (which must not exist)
+    /// and as text next to it, and say so in the status line.
     pub fn export_report(&mut self, filename: &str) -> Result<String, std::io::Error> {
         // The live findings are only refreshed every 500 ms; the file must
         // match what was typed up to the moment of the export
         self.refresh_findings();
-        let report = self.generate_report();
-        let path = Path::new(filename);
-        report.export_json(path)?;
-        let msg = format!("Exported to {}", filename);
+        let json_path = std::path::absolute(filename)?;
+        let text_path = self.generate_report().save(&json_path)?;
+        // The name first: the status line is cut at the end
+        let name = |path: Option<&std::ffi::OsStr>| path.unwrap_or_default().display().to_string();
+        let msg = format!(
+            "Report saved: {} (and .json) in {}",
+            name(text_path.file_name()),
+            name(text_path.parent().map(|dir| dir.as_os_str())),
+        );
+        self.saved_reports.push(text_path);
         self.set_status(msg.clone());
         Ok(msg)
+    }
+
+    /// Paths of the reports written so far (the text versions).
+    pub fn saved_reports(&self) -> &[PathBuf] {
+        &self.saved_reports
     }
 
     /// Count the last key without a name as an FN key, for keyboards whose

@@ -296,6 +296,7 @@ fn report_file_export_json() {
     assert!(contents.contains("\"total_events\""));
 
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("txt"));
 }
 
 // ---------------------------------------------------------------------------
@@ -536,6 +537,7 @@ fn export_includes_findings_from_the_last_moment() {
     app.export_report(&path.to_string_lossy()).unwrap();
     let json = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(path.with_extension("txt"));
     assert!(json.contains("Switch bounce"), "{}", json);
     assert!(json.contains("\"issues_detected\": 1"), "{}", json);
 }

@@ -200,9 +200,9 @@ fn sudo_user() -> Option<SudoUser> {
 }
 
 /// Under sudo, hand a file or directory created in the invoking user's
-/// config directory to that user: owned by root, it could not be saved
-/// again by a run without sudo.
-fn give_to_invoking_user(path: &Path) {
+/// config directory (or a report) to that user: owned by root, it could not
+/// be saved again by a run without sudo.
+pub(crate) fn give_to_invoking_user(path: &Path) {
     #[cfg(target_os = "linux")]
     if let Some(user) = sudo_user() {
         use std::os::unix::ffi::OsStrExt;
