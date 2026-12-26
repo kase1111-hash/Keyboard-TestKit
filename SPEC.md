@@ -301,19 +301,27 @@ into ranked findings with advice.
   and other keys that every size has stay Critical
 - A keyboard of unknown size on which a third of a numpad registered, but no
   letter, no F key and at most six keys of the main block, is a numpad of its
-  own: the main block is not judged. A pad without NumLock and without `/ * - +`
-  is taken for a macro pad: one warning names the size to choose
+  own: the main block is not judged. It is none if Insert and Scroll Lock or
+  Pause registered, or two media keys of a laptop: then a main block that does
+  nothing is a warning. A pad without NumLock and
+  without `/ * - +` is taken for a macro pad: one warning names the size to
+  choose
 - With a size chosen, arrow keys or a main block that do nothing are a
   warning. A function row that does nothing is Info on a laptop, or when at
   least two media, brightness or vendor keys (not volume) registered instead
 - On full size and TKL, Print Screen, Scroll Lock and Pause may be missing
   together, or the last two; Insert, Scroll Lock or Pause missing alone is a
   warning, as is NumLock on a numpad of its own; any other gap is a dead key.
-  On a keyboard of unknown size a gap in the navigation block is one only once
-  Insert and Scroll Lock or Pause have registered and no more than one of the
-  six keys around Home is missing
+  On a keyboard of another or unknown size a gap in the navigation block is one
+  only once Insert and Scroll Lock or Pause have registered and no more than one
+  of the six keys around Home is missing
 - Without a function row (fewer than a third of the F keys) the grave key may
-  be missing, but not on a built-in keyboard, which sends media keys instead
+  be missing, but not on a built-in keyboard that sent two media keys or more
+  instead. (Being built in is not enough: for all the system says, so is any
+  keyboard on PS/2 or in a virtual machine)
+- A Japanese keyboard with Eisu or Kana is Apple's: it may lack Henkan,
+  Muhenkan, Katakana and the key left of the 1, and right Alt if it has no right
+  Ctrl either
 - Silence is not a dead keyboard: a sweep that times out after 20 s without
   any key, with more than 5 keys and more than a tenth of them missing, is a
   "Connection" warning. Only a key within 20 s after the sweep shows that the

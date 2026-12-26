@@ -958,11 +958,15 @@ impl App {
         self.config_path = load.path.clone();
         self.config_unreadable = load.unreadable();
         self.config_notes = load.notes();
+        let file = load.path.as_deref().and_then(std::path::Path::file_name);
+        let file = file.map_or("Config file".into(), |name| name.to_string_lossy());
         if load.error.is_some() {
-            self.set_status("config.toml not used: defaults in effect - see Dashboard".to_string());
+            self.set_status(format!(
+                "{file} not used: defaults in effect - see Dashboard"
+            ));
         } else if !load.adjusted.is_empty() {
             self.set_status(format!(
-                "config.toml: {} value(s) not usable, others in effect - see Dashboard",
+                "{file}: {} value(s) not usable, others in effect - see Dashboard",
                 load.adjusted.len()
             ));
         }
@@ -2284,7 +2288,9 @@ impl App {
 
     /// Save current config to disk. A file that could not be loaded is kept
     /// as `config.toml.bak` first: it holds the user's settings and key
-    /// mappings, which the defaults in effect would otherwise replace.
+    /// mappings, which the defaults in effect would otherwise replace. Once
+    /// saved, the file holds the settings in effect, and what was wrong with
+    /// it before is no longer said.
     pub fn save_config(&mut self) {
         let path = match self.config_path.clone().map_or_else(config_path, Ok) {
             Ok(path) => path,
@@ -2297,6 +2303,7 @@ impl App {
             match self.config.save_to_backing_up(&path) {
                 Ok(backup) => {
                     self.config_unreadable = false;
+                    self.config_notes.clear();
                     self.set_status(format!(
                         "Config saved; the file that could not be read is kept as {}",
                         backup.display()
@@ -2309,7 +2316,10 @@ impl App {
             return;
         }
         match self.config.save_to(&path) {
-            Ok(()) => self.set_status("Config saved".to_string()),
+            Ok(()) => {
+                self.config_notes.clear();
+                self.set_status("Config saved".to_string());
+            }
             Err(e) => self.set_status(format!("Save failed: {}", e)),
         }
     }
@@ -3310,6 +3320,7 @@ mod tests {
         let backup = dir.join("config.toml.bak");
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), original);
         assert_eq!(Config::load_from(&path).unwrap().ui.theme, Theme::Light);
+        assert!(app.config_notes().is_empty());
         // The next save is an ordinary one (the backup is not overwritten)
         app.save_config();
         assert_eq!(app.get_status(), Some("Config saved"));
@@ -3320,6 +3331,39 @@ mod tests {
         let app = App::default();
         assert!(app.config_notes().is_empty());
         assert!(!app.current_results().iter().any(|r| r.label == "Config"));
+    }
+
+    #[test]
+    fn a_config_file_that_was_saved_is_no_longer_called_missing_or_unusable() {
+        let dir = std::env::temp_dir().join(format!("kt-config-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keyboard.toml");
+        for contents in [None, Some("[ui]\nrefresh_rate_hz = 0\n")] {
+            let _ = std::fs::remove_file(&path);
+            if let Some(contents) = contents {
+                std::fs::write(&path, contents).unwrap();
+            }
+            let load = Config::load_reporting_from(&path);
+            let mut app = App::new(load.config.clone());
+            app.set_config_load(&load);
+            let status = app.get_status().unwrap();
+            assert!(status.starts_with("keyboard.toml"), "{status}");
+            assert_eq!(app.config_notes().len(), 1);
+
+            // Nothing is written: the note stays
+            app.config_path = Some(dir.join("no such folder").join("keyboard.toml"));
+            app.save_config();
+            assert!(app.get_status().unwrap().contains("Save failed"));
+            assert_eq!(app.config_notes().len(), 1);
+
+            app.config_path = Some(path.clone());
+            app.save_config();
+            assert!(app.config_notes().is_empty(), "{:?}", app.config_notes());
+            let rows = app.current_results();
+            assert!(!rows.iter().any(|r| r.label.contains("Config File")));
+            assert!(Config::load_reporting_from(&path).notes().is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3653,16 +3697,43 @@ mod tests {
     fn a_laptop_has_the_grave_key_though_its_f_row_sends_media_keys() {
         let laptop = keyboard("Laptop", Link::Internal);
         let usb = keyboard("Anne Pro 2", Link::Usb);
-        for (swept, dead) in [(&laptop, &[41][..]), (&usb, &[])] {
+        // Any keyboard in a virtual machine looks built in
+        let guest = keyboard("AT Translated Set 2 keyboard", Link::Internal);
+        for (swept, media_keys, dead) in [
+            (&laptop, &[224, 225, 190][..], &[41][..]),
+            (&usb, &[224, 225, 190], &[]),
+            (&guest, &[], &[]),
+        ] {
             let (mut app, at) = sweeping_app();
-            for key in [224, 225, 190] {
-                app.process_hotkey(&event_at(key, KeyEventType::Press, at));
+            for key in media_keys {
+                app.process_hotkey(&event_at(*key, KeyEventType::Press, at));
             }
             let at = type_on(&mut app, swept, &SIXTY, at);
             end_run(&mut app, swept, at);
             assert_eq!(dead_keys(&mut app), codes(dead));
             assert_eq!(app.issue_count(), dead.len());
         }
+    }
+
+    #[test]
+    fn a_laptop_with_a_dead_main_block_is_not_taken_for_a_numpad() {
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        for key in [224, 225, 190] {
+            app.process_hotkey(&event_at(key, KeyEventType::Press, at));
+        }
+        // Esc, Tab, Backspace, Delete, the arrow keys and the numpad work
+        let keys = [
+            1, 15, 14, 111, 103, 105, 108, 106, 69, 98, 55, 74, 71, 72, 73, 78, 75, 76, 77, 79, 80,
+            81, 96, 82, 83,
+        ];
+        let at = type_on(&mut app, &laptop, &keys, at);
+        let ended = at + Duration::from_secs(300);
+        app.auto_test.tick_at(ended);
+        type_on(&mut app, &laptop, &[71], ended);
+        let missing = found(&mut app, "Not registered");
+        let main_block = missing.iter().find(|f| f.keys.contains(&KeyCode(30)));
+        assert_eq!(main_block.unwrap().severity, Severity::Warning);
     }
 
     #[test]

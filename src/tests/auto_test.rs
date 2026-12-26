@@ -650,10 +650,17 @@ impl AutoTest {
         self.guessed_layout = layout;
     }
 
-    /// Say whether the keyboard being swept is a laptop's own: that has a
-    /// function row, even if only its media keys arrive.
+    /// Say whether the keyboard being swept is built in. For all the system
+    /// says, so is one on PS/2, and any in a virtual machine.
     pub fn set_built_in(&mut self, built_in: bool) {
         self.built_in = built_in;
+    }
+
+    /// Whether the keyboard being swept is a laptop's own with a function row
+    /// that sends media keys.
+    fn laptop_media_row(&self) -> bool {
+        let media_keys = self.seen_keys.iter().filter(|k| replaces_function_key(**k));
+        self.built_in && media_keys.count() > 1
     }
 
     /// Set a plain list of keys to check, all on a keyboard known to have
@@ -736,13 +743,17 @@ impl AutoTest {
     /// [`AutoTest::coverage`], where keys that `registered` at another time
     /// say what the keyboard has too: with Pause it has Print Screen.
     fn coverage_knowing(&self, registered: &HashSet<KeyCode>) -> Vec<SectionCoverage> {
-        // Japanese Apple keyboards have these two instead of Henkan & co.
-        let apple_jis = [122, 123]
-            .iter()
-            .any(|k| self.seen_keys.contains(&KeyCode(*k)));
+        // Japanese Apple keyboards have these two instead of Henkan & co. (and
+        // so have Korean ones). Their number row starts with the 1, and the
+        // small ones have neither the right Option nor the right Control key.
+        let jis = self.plan.iter().any(|s| s.keys.contains(&KeyCode(124)));
+        let apple_jis = jis
+            && [122, 123]
+                .iter()
+                .any(|k| self.seen_keys.contains(&KeyCode(*k)));
         // Without a function row, Esc usually sits where the grave key is. A few
         // F keys may be on a layer
-        let no_function_row = !self.built_in
+        let no_function_row = !self.laptop_media_row()
             && self.plan.iter().any(|s| {
                 let seen = s.keys.iter().filter(|k| self.seen_keys.contains(k));
                 s.section == KeySection::FunctionRow
@@ -771,7 +782,9 @@ impl AutoTest {
                     lacked.contains(k)
                         || (no_function_row && **k == GRAVE)
                         || (numpad_alone && **k == keymap::KEY_NUMLOCK)
-                        || (apple_jis && matches!(k.0, 92..=94))
+                        || (apple_jis
+                            && (matches!(k.0, 41 | 92..=94)
+                                || (k.0 == 100 && missing.contains(&keymap::KEY_RCTRL))))
                 });
                 SectionCoverage {
                     section: plan.section,
@@ -950,7 +963,8 @@ impl AutoTest {
     /// Whether the keyboard of unknown size is a numpad of its own, as it
     /// looks so far: a third of a numpad was pressed, and of the main block
     /// only a few keys that numpads have too (Esc, Tab, Backspace), if any,
-    /// and no F key.
+    /// no F key, no laptop's media keys and nothing that shows a whole
+    /// navigation block.
     fn numpad_alone(&self) -> bool {
         /// Keys besides those of the numpad
         const FEW: usize = 6;
@@ -961,7 +975,11 @@ impl AutoTest {
             (seen, keys.len())
         };
         let (numpad, all) = seen(KeySection::Numpad);
+        let has = |key| self.seen_keys.contains(&key);
+        let whole_block = has(INSERT) && (has(SCROLL_LOCK) || has(PAUSE));
         self.size == FormFactor::Auto
+            && !whole_block
+            && !self.laptop_media_row()
             && numpad > 0
             && numpad * 3 >= all
             && seen(KeySection::Main).0 <= FEW
@@ -3003,6 +3021,10 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     // wherever such keys did arrive (one alone is a knob's or a button's)
     let laptop = size == FormFactor::Laptop || (size_unknown && link == Link::Internal);
     let media_keys = others.iter().filter(|k| replaces_function_key(**k)).count() > 1;
+    // Neither a numpad nor a macro pad has the whole navigation block or a
+    // laptop's media keys: the keyboard has a main block
+    let more_than_a_pad = (laptop && media_keys)
+        || (seen.contains(&INSERT) && (seen.contains(&SCROLL_LOCK) || seen.contains(&PAUSE)));
     let by_choice = outcome == StepOutcome::Skipped;
     // Keys of the main block that work, but typed another layout
     let untraced = match source {
@@ -3084,7 +3106,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             } else if section.expected {
                 // On a keyboard of unknown size a main block nobody touched
                 // means a numpad or a macro pad
-                if (section.verified == 0 && size_unknown) || section.doubtful {
+                if (section.verified == 0 && size_unknown && !more_than_a_pad) || section.doubtful {
                     Severity::Info
                 } else {
                     Severity::Warning
@@ -3120,7 +3142,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             // from another keyboard: it makes no larger one of this)
             let only_numpad = coverage
                 .iter()
-                .all(|c| c.verified == 0 || c.section == KeySection::Numpad);
+                .all(|c| c.verified == 0 || c.doubtful || c.section == KeySection::Numpad);
             let smaller = smaller_size(&missed)
                 .or_else(|| (only_numpad && digits_only).then(|| (FormFactor::Pad, missed.clone())))
                 .filter(|(smaller, _)| {
@@ -3217,7 +3239,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         .partition(|(section, _)| section.verified > 0);
     for (section, keys) in untouched {
         judged.push(section.section);
-        findings.push(not_reached_finding(section.title(&keys), keys));
+        findings.push(not_reached_finding(section.title(&keys), keys, source));
     }
     let keys: Vec<KeyCode> = started.into_iter().flat_map(|(_, keys)| keys).collect();
     if !keys.is_empty() {
@@ -3225,7 +3247,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             "{} key(s) did not register before the sweep was stopped",
             keys.len()
         );
-        findings.push(not_reached_finding(title, keys));
+        findings.push(not_reached_finding(title, keys, source));
     }
     findings.push(coverage_finding(coverage, verified, &judged, late));
     findings
@@ -3233,11 +3255,18 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
 
 /// Keys that had not registered when the user stopped the sweep, most likely
 /// before coming to them.
-fn not_reached_finding(title: String, keys: Vec<KeyCode>) -> Finding {
-    let mut advice = "If you had not come to them yet, run the auto test again and press every \
-                      key once. If you pressed them, they are dead. If your keyboard does not \
-                      have them, choose its size under Settings."
-        .to_string();
+fn not_reached_finding(title: String, keys: Vec<KeyCode>, source: InputSource) -> Finding {
+    let if_pressed = if source == InputSource::Evdev {
+        "they are dead."
+    } else {
+        "they may be dead: check them in a text editor. (The desktop or the terminal may keep \
+         function and modifier keys to itself.)"
+    };
+    let mut advice = format!(
+        "If you had not come to them yet, run the auto test again and press every key once. If \
+         you pressed them, {if_pressed} If your keyboard does not have them, choose its size \
+         under Settings."
+    );
     if keys
         .iter()
         .any(|k| section_of(*k) == KeySection::FunctionRow)
@@ -6824,6 +6853,25 @@ mod tests {
         keys.extend([122, 123]);
         let (_, findings, _) = sweep((KeyboardLayout::Jis, FormFactor::Full), &keys);
         assert!(!findings.iter().any(Finding::is_issue), "{findings:?}");
+
+        // Nor have they a key left of the 1, and a MacBook has no right Option
+        let macbook = without(
+            &keys_of(KeyboardLayout::Jis, FormFactor::Laptop),
+            &[41, 92, 93, 94, 97, 100],
+        );
+        let macbook = [&macbook[..], &[122, 123]].concat();
+        for keys in [&without(&keys, &[41]), &macbook] {
+            let (_, findings, _) = sweep((KeyboardLayout::Jis, FormFactor::Auto), keys);
+            assert!(!findings.iter().any(Finding::is_issue), "{findings:?}");
+        }
+        // With a right Control there is one, and Korean keyboards have both
+        for (layout, dead) in [(KeyboardLayout::Jis, 100), (KeyboardLayout::Ks, 41)] {
+            let keys = without(&keys_of(layout, FormFactor::Full), &[dead]);
+            let keys = [&keys[..], &[122, 123]].concat();
+            let (_, findings, _) = sweep((layout, FormFactor::Auto), &keys);
+            let critical = findings.iter().find(|f| f.severity == Severity::Critical);
+            assert_eq!(critical.unwrap().keys, [KeyCode(dead)]);
+        }
     }
 
     #[test]
@@ -7748,38 +7796,60 @@ mod tests {
             assert_eq!(issues(&findings)[0].category, "Connection");
             assert!(issues(&findings)[0].title.contains("with 8 still"));
             assert!(issues(&findings)[0].advice.contains("choose its size"));
-            // One with F keys has a main block
-            let findings = sweep_and_go_on(F::Auto, &[&more[..], &FUNCTION_ROW].concat());
+            // A pad that sends digits, with Esc and Backspace or without
+            let digits = without(&numpad, &NUMPAD_OPERATORS.map(|k| k.0));
+            for keys in [&digits, &[&[1, 14][..], &digits].concat()] {
+                let findings = sweep_and_go_on(F::Auto, keys);
+                let found = issues(&findings);
+                assert_eq!(found.len(), 1, "{findings:#?}");
+                assert_eq!(found[0].severity, Severity::Warning);
+                assert_eq!(codes(found[0]), [55, 69, 74, 78, 98]);
+                assert!(found[0].advice.contains("--size pad"), "{found:?}");
+            }
+            // Some numpads have navigation and arrow keys. One with F keys or
+            // the whole navigation block has a main block
+            let more = [&more[..], &EDIT_KEYS, &ARROWS].concat();
+            let findings = sweep_and_go_on(F::Auto, &more);
+            assert!(issues(&findings).is_empty(), "{findings:#?}");
+            for block in [&FUNCTION_ROW[..], &SYSTEM_KEYS] {
+                let findings = sweep_and_go_on(F::Auto, &[&more[..], block].concat());
+                assert_eq!(naming(&findings, 30).severity, Severity::Warning);
+            }
+            // ... even if it does nothing at all
+            let rest = without(&keys_of(ANSI, F::Full), &main_block());
+            let findings = sweep_and_go_on(F::Auto, &without(&rest, &FUNCTION_ROW));
             assert_eq!(naming(&findings, 30).severity, Severity::Warning);
         }
 
         #[test]
         fn a_gap_in_a_whole_navigation_block_is_a_dead_key_on_any_setting() {
             let block = [&EDIT_KEYS[..], &SYSTEM_KEYS].concat();
-            let rest = without(&keys_of(ANSI, F::Tkl), &block);
-            let with = |keys: &[u16]| [&rest[..], keys].concat();
-            for dead in [111u16, 102, 107, 104, 109, 99] {
-                let keys = with(&without(&block, &[dead]));
-                let (t, ..) = sweep((ANSI, F::Auto), &keys);
-                assert_eq!(t.outcome_of(StepKind::Sweep), Some(StepOutcome::TimedOut));
-                assert_eq!(critical(&sweep_and_go_on(F::Auto, &keys)), [dead]);
-                assert_eq!(codes(issues(&ctrl_n(F::Auto, &keys))[0]), [dead]);
-            }
-            for healthy in [
-                &block[..],
-                &EDIT_KEYS,
-                &[&EDIT_KEYS[..], &[99]].concat(),
-                &without(&block, &[110]),
-                // Laptops with the others on Fn and the arrows
-                &[99, 119, 110, 111],
-                &[99, 119, 110, 111, 102, 107],
-                // 75% and 96%
-                &[99, 119, 111, 102, 107, 104, 109],
-                &[110, 111, 104, 109],
-            ] {
-                let (_, findings, waited) = sweep((ANSI, F::Auto), &with(healthy));
-                assert!(issues(&findings).is_empty(), "{healthy:?}: {findings:#?}");
-                assert!(waited <= SWEEP_SETTLE, "{waited:?}");
+            for size in [F::Auto, F::Compact96, F::Compact75] {
+                let rest = without(&keys_of(ANSI, size), &block);
+                let with = |keys: &[u16]| [&rest[..], keys].concat();
+                for dead in [111u16, 102, 107, 104, 109, 99] {
+                    let keys = with(&without(&block, &[dead]));
+                    let (t, ..) = sweep((ANSI, size), &keys);
+                    assert_eq!(t.outcome_of(StepKind::Sweep), Some(StepOutcome::TimedOut));
+                    assert_eq!(critical(&sweep_and_go_on(size, &keys)), [dead]);
+                    assert_eq!(codes(issues(&ctrl_n(size, &keys))[0]), [dead]);
+                }
+                for healthy in [
+                    &block[..],
+                    &EDIT_KEYS,
+                    &[&EDIT_KEYS[..], &[99]].concat(),
+                    &without(&block, &[110]),
+                    // Laptops with the others on Fn and the arrows
+                    &[99, 119, 110, 111],
+                    &[99, 119, 110, 111, 102, 107],
+                    // 75% and 96%
+                    &[99, 119, 111, 102, 107, 104, 109],
+                    &[110, 111, 104, 109],
+                ] {
+                    let (_, findings, waited) = sweep((ANSI, size), &with(healthy));
+                    assert!(issues(&findings).is_empty(), "{healthy:?}: {findings:#?}");
+                    assert!(waited <= SWEEP_SETTLE, "{waited:?}");
+                }
             }
         }
 
@@ -8470,6 +8540,38 @@ mod tests {
                 .unwrap();
             assert!(list.advice.contains("terminal does not report"), "{list:?}");
             assert!(found[0].advice.contains("its size"));
+        }
+
+        #[test]
+        fn keys_not_reached_are_not_called_dead_where_the_desktop_may_keep_them() {
+            // The Windows key was pressed and opened a menu. Then the user left
+            // the sweep, before two of the rows
+            let rows = [&NUMBER_ROW[..], &HOME_ROW].concat();
+            let mut keys = without(&keys_of(ANSI, F::Tkl), &rows);
+            keys.retain(|k| ![125, 126, 127, 97].contains(k));
+            for source in [InputSource::Evdev, InputSource::TerminalWithRelease] {
+                let mut t = AutoTest::new(source);
+                let legend = Legend::for_xkb("us").unwrap();
+                t.set_terminal_keys(&TerminalKeys::new(TerminalKind::Kitty, &[legend]));
+                t.set_key_plan(key_plan(ANSI, true, F::Auto));
+                let mut at = Instant::now() - Duration::from_secs(60);
+                t.start_at(at);
+                at += IDLE_DURATION;
+                t.tick_at(at);
+                for k in &keys {
+                    at += Duration::from_millis(200);
+                    t.process_event(&evt(*k, KeyEventType::Press, at, 0));
+                }
+                t.skip_step();
+                let parts = ctx_parts();
+                let findings = t.analyze(&ctx!(parts));
+                let found = naming(&findings, 125);
+                assert_eq!(found.category, "Not tested", "{findings:#?}");
+                let terminal = source != InputSource::Evdev;
+                let advice = &found.advice;
+                assert_eq!(advice.contains("they are dead"), !terminal, "{advice}");
+                assert_eq!(advice.contains("terminal may keep"), terminal, "{advice}");
+            }
         }
 
         // --- Keys pressed after the sweep ----------------------------------
@@ -9520,6 +9622,58 @@ mod tests {
                 .collect();
             let run = sweep(&(typed + &press("us", &again)));
             assert_eq!(run.missing(true), [0_u16; 0], "{other}");
+        }
+    }
+
+    /// Healthy keyboards on which nobody switches the layout, though two are
+    /// set.
+    fn assert_layout_stays(on: &str, other: &str, typed: &str) {
+        for ids in [[on, other], [other, on]] {
+            let system = layouts(&ids, &[]);
+            let source = InputSource::TerminalPressOnly;
+            let run = sweep_through_terminal(source, system, &InputPath::default(), typed);
+            assert_eq!(run.missing(true), [0_u16; 0], "{ids:?} {typed}");
+            assert_eq!(run.test.terminal_keys().legend().id(), on, "{typed}");
+        }
+    }
+
+    #[test]
+    fn a_numpad_does_not_switch_the_layout() {
+        // It types digits without Shift where the main block does not, and `+`
+        // or `*`; on an ISO keyboard a US layout has a `<` without Shift
+        for (on, other) in [
+            ("fr", "us"),
+            ("be", "us"),
+            ("fr", "de"),
+            ("us", "de"),
+            ("us", "fr"),
+            ("us", "es"),
+        ] {
+            let row = |keys: std::ops::RangeInclusive<u16>| {
+                let mut row = board_of(on);
+                row.retain(|(key, _, _)| keys.contains(&key.0));
+                press_all(&row, &[], false)
+            };
+            let extra = press_all(&board_of(on), &[], false);
+            let iso: String = extra.chars().filter(|c| *c == '<').collect();
+            let rows = [row(2..=13), row(16..=27), row(30..=43), iso + &row(44..=53)];
+            let pad = ["/*-", "789+", "456", "1230."];
+            let across: Vec<String> = rows.iter().zip(pad).map(|(r, p)| r.clone() + p).collect();
+            assert_layout_stays(on, other, &across.concat());
+            assert_layout_stays(on, other, &(rows.concat() + &pad.concat()));
+            assert_layout_stays(on, other, &(pad.concat() + &rows.concat()));
+        }
+    }
+
+    #[test]
+    fn trying_every_key_with_shift_does_not_switch_the_layout() {
+        for on in ["de", "be", "cz", "fr", "ch"] {
+            let keys = board_of(on).into_iter();
+            let typed: String = keys
+                .flat_map(|(_, plain, shifted)| [plain, shifted])
+                .filter(|c| !" ´^¨`~°ˇ".contains(*c))
+                .collect();
+            assert_layout_stays(on, "us", &typed);
         }
     }
 }

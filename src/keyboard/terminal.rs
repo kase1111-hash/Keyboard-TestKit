@@ -410,13 +410,21 @@ impl TerminalKeys {
     /// The layout set that is in use now, although what it types is on the
     /// one that was in use for certain as well: the keys are pressed one by
     /// one, so two symbols that take Shift there, but not here, show that it
-    /// was switched. (Only where the terminal does not report Shift.)
+    /// was switched. Two that a numpad has as well do not: it types them
+    /// without Shift on any layout. (Only where the terminal does not report
+    /// Shift.)
     fn switched_to(&self, c: char) -> Option<usize> {
+        let last = self.typed.last().map(|t| t.c);
+        let tell = |typed: char| match (typed, c) {
+            // One right after the other they are the end of the US bottom row
+            ('.', '/') | ('/', '.') => last == Some(typed),
+            _ => typed != c && !(on_numpad(typed) && on_numpad(c)),
+        };
         (1..self.legends.len()).find(|i| {
             let mut before = self.with_shift_only_here(*i);
             self.kind == TerminalKind::PressOnly
                 && self.takes_shift_only_here(*i, c)
-                && before.any(|typed| typed != c)
+                && before.any(tell)
                 && self.was_in_use(self.legends[0])
         })
     }
@@ -431,12 +439,23 @@ impl TerminalKeys {
 
     fn takes_shift_only_here(&self, other: usize, c: char) -> bool {
         let with_shift = |l: &Legend| {
-            let key = l.key_for_char(c, None)?;
+            // (The key next to the left Shift types a `<` without it)
+            let key = l.key_for_char(c, Some(false))?;
             l.chars(key).map(|(plain, _)| plain != c)
         };
         !c.is_alphabetic()
+            && !self.tried_with_shift(c)
             && with_shift(self.legends[0]) == Some(true)
             && with_shift(self.legends[other]) == Some(false)
+    }
+
+    /// Whether `c` first came right after what its key types without Shift:
+    /// somebody tries every key with Shift as well.
+    fn tried_with_shift(&self, c: char) -> bool {
+        let key = self.legends[0].key_for_char(c, None);
+        let chars = key.and_then(|key| self.legends[0].chars(key));
+        let before = self.typed.iter().take_while(|t| t.c != c).last();
+        before.is_some_and(|t| chars.is_some_and(|(plain, _)| plain == t.c))
     }
 
     /// The keys of the characters typed, as the layout is known by now.
@@ -714,6 +733,11 @@ fn plain_press(kind: TerminalKind, legend: &Legend, key: KeyCode) -> Option<char
         '<' if kind == TerminalKind::Console && legend == Legend::us() => Some('\\'),
         c => Some(c),
     }
+}
+
+/// Whether a numpad types `c`.
+fn on_numpad(c: char) -> bool {
+    matches!(c, '0'..='9' | '/' | '*' | '-' | '+' | '.' | ',' | '=')
 }
 
 /// The key of the Turkish dotless i, on a layout that does not have it: the I

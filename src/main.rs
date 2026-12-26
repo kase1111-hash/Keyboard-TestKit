@@ -1470,17 +1470,18 @@ fn command_for_key(
         };
     }
 
-    // Dashboard, Auto and Help: single-key commands. The sweep leaves Caps
-    // Lock on, so they work as capitals too, but for the two on one letter
-    // (see `command_for_event`)
+    // Dashboard, Auto and Help: single-key commands. They work with and
+    // without Shift ("press A" is the A key to most people, and the sweep
+    // leaves Caps Lock on), but for the two on one letter (see
+    // `command_for_event`)
     match c {
         'q' | 'Q' => Command::Quit,
         ' ' => Command::TogglePause,
         'r' => Command::ResetCurrent,
         'R' => Command::ResetAll,
         'e' | 'E' => Command::Export,
-        'A' => Command::StartAutoTest,
-        'S' => Command::ShowView(AppView::Settings),
+        'a' | 'A' => Command::StartAutoTest,
+        's' | 'S' => Command::ShowView(AppView::Settings),
         '?' => Command::ShowView(AppView::Help),
         'm' | 'M' => Command::ToggleShortcuts,
         't' | 'T' => Command::ToggleTheme,
@@ -1938,9 +1939,12 @@ mod tests {
             assert_eq!(cmd(plain('5'), view), Command::ShowView(AppView::Rollover));
             assert_eq!(cmd(plain('1'), view), Command::ShowView(AppView::Dashboard));
             assert_eq!(cmd(plain('0'), view), Command::ShowView(AppView::AutoTest));
+            // "Press A for the full auto test": the A key, without Shift
+            assert_eq!(cmd(plain('a'), view), Command::StartAutoTest);
+            assert_eq!(cmd(plain('s'), view), Command::ShowView(AppView::Settings));
             // View actions belong to their views only
             assert_eq!(cmd(plain('v'), view), Command::None);
-            assert_eq!(cmd(plain('a'), view), Command::None);
+            assert_eq!(cmd(plain('f'), view), Command::None);
         }
         // Number keys freed with 'm'
         assert_eq!(
@@ -2906,7 +2910,7 @@ mod tests {
         // Switched off again
         t.tap(plain('g'));
         share_layout(&mut t.app, &mut t.listener);
-        assert_eq!(command(&t, dashboard, plain('a')), Command::None);
+        assert_eq!(command(&t, dashboard, legacy_shift('R')), Command::ResetAll);
     }
 
     // (The kitty protocol: Windows types the digit itself)

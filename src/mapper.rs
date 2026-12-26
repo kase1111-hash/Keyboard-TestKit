@@ -770,12 +770,20 @@ KERNEL=="uinput", GROUP="input", MODE="0660"
     .to_string()
 }
 
+/// The config file for the service: `named`, or that of the user who runs the
+/// install. systemd starts the service in `/`, so a path relative to the
+/// current folder would lead nowhere.
+fn service_config(named: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    match named {
+        Some(path) => std::path::absolute(path).map(Some),
+        None => Ok(crate::config::config_path().ok()),
+    }
+}
+
 /// Install the mapper as a systemd service. The service reads `config`, or
 /// the config file of the user who ran the install (through sudo).
 pub fn install_service(preset: Option<&str>, config: Option<&Path>) -> Result<(), MapperError> {
-    let config = config
-        .map(Path::to_path_buf)
-        .or_else(|| crate::config::config_path().ok());
+    let config = service_config(config)?;
     let service_content = generate_systemd_service(preset, config.as_deref());
     let service_path = "/etc/systemd/system/keyboard-testkit-mapper.service";
 
@@ -827,8 +835,13 @@ pub fn install_service(preset: Option<&str>, config: Option<&Path>) -> Result<()
     eprintln!("Service installed to {}", service_path);
     if let Some(config) = &config {
         eprintln!(
-            "The service reads its key mappings from {}",
-            config.display()
+            "The service reads its key mappings from {}{}",
+            config.display(),
+            if config.exists() {
+                ""
+            } else {
+                " (no such file yet)"
+            }
         );
     }
     eprintln!("Udev rule installed to {}", udev_path);
@@ -944,6 +957,14 @@ mod tests {
             "ExecStart=/usr/local/bin/keyboard-testkit --mapper --config \
              \"/home/alice/.config/keyboard-testkit/config.toml\""
         ));
+        // It is started in another folder than the install
+        let relative = service_config(Some(Path::new("my-map.toml"))).unwrap();
+        let here = std::env::current_dir().unwrap().join("my-map.toml");
+        assert_eq!(relative, Some(here));
+        assert_eq!(
+            service_config(Some(config)).unwrap().as_deref(),
+            Some(config)
+        );
     }
 
     #[test]

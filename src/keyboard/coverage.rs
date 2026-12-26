@@ -184,13 +184,10 @@ impl SectionPlan {
         let gone = |keys: &[u16]| keys.iter().all(|k| missing.contains(&KeyCode(*k)));
         let edit_keys_gone = missing.iter().filter(|k| EDIT_KEYS.contains(&k.0)).count();
         // (Where Home need not be there, no key of the block tells anything
-        // about another, unless Insert and Scroll Lock or Pause show that a
-        // keyboard of unknown size has the whole block)
+        // about another, unless Insert and Scroll Lock or Pause show that the
+        // keyboard has the whole block)
         let has = |key: KeyCode| self.keys.contains(&key) && !missing.contains(&key);
-        let shown_whole = self.may_lack.contains(&DELETE)
-            && has(INSERT)
-            && (has(SCROLL_LOCK) || has(PAUSE))
-            && edit_keys_gone <= 1;
+        let shown_whole = has(INSERT) && (has(SCROLL_LOCK) || has(PAUSE)) && edit_keys_gone <= 1;
         let whole_block = self.section == KeySection::Navigation
             && (shown_whole || !self.may_lack.contains(&HOME));
         let lacks = |key: KeyCode| {

@@ -291,7 +291,8 @@ Keys you press while testing never trigger a command by accident: in the test
 views (Polling ... OEM/FN, `2`-`9`) every key is test input except `Tab`,
 `Esc` and `Ctrl` chords, and in the Shortcuts view `Ctrl` combos are test
 input too (except `Ctrl+C`, which quits). Single-key commands only work on
-the Dashboard, Auto and Help screens. Commands go by the letters printed on
+the Dashboard, Auto and Help screens, with or without Shift (only `r` and `R`
+differ). Commands go by the letters printed on
 your keys, on any layout and with Caps Lock on. Holding a command key runs it
 once, also in terminals that report a held key as repeated presses (only
 moving between views or Settings values may repeat).
