@@ -17,11 +17,11 @@ use crate::report::{
 };
 use crate::tests::{
     issues_status, AnalysisContext, AutoTest, EventTimingTest, Finding, HoldReleaseTest,
-    InputSource, KeyboardTest, OemKeyTest, PollingRateTest, RolloverTest, ShortcutTest, StepKind,
-    StickinessTest, TestResult, VirtualKeyboardTest,
+    InputSource, KeyboardTest, OemKeyTest, PollingRateTest, ResultStatus, RolloverTest,
+    ShortcutTest, StepKind, StickinessTest, TestResult, VirtualKeyboardTest,
 };
 use crate::ui::theme::ThemeColors;
-use crate::ui::widgets::SettingsItem;
+use crate::ui::widgets::{Scroll, SettingsItem};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -207,6 +207,28 @@ fn stuck_threshold_for_step(step: Option<StepKind>, configured_ms: u64) -> u64 {
     }
 }
 
+/// How long a status message stays up: 3 seconds, longer if reading it takes
+/// longer (at 17 characters a second).
+fn reading_time(message: &str) -> Duration {
+    Duration::from_millis((60 * message.chars().count() as u64).max(3000))
+}
+
+/// The rows of a test view with what it measured first. The tests put the
+/// explanation of what they measure, up to the first blank row, in front.
+fn explanation_last(mut rows: Vec<TestResult>) -> Vec<TestResult> {
+    let is_blank = |r: &TestResult| r.label.is_empty() && r.value.is_empty();
+    let explained = rows
+        .first()
+        .is_some_and(|r| r.label == "--- What This Measures ---");
+    if let Some(end) = rows.iter().position(is_blank).filter(|_| explained) {
+        // Explanation, blank row, results: turned round the blank row
+        rows.rotate_left(end + 1);
+        let blank = rows.pop().expect("the blank row");
+        rows.insert(rows.len() - end, blank);
+    }
+    rows
+}
+
 /// Current view/tab in the application
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppView {
@@ -239,6 +261,29 @@ impl AppView {
             Self::AutoTest => "Auto",
             Self::Help => "Help",
             Self::Settings => "Settings",
+        }
+    }
+
+    /// The name where the tab bar has no room for the full one
+    pub fn short_name(&self) -> &'static str {
+        match self {
+            Self::Dashboard => "Dash",
+            Self::PollingRate => "Poll",
+            Self::Latency => "Time",
+            Self::Shortcuts => "Short",
+            Self::Virtual => "Virt",
+            Self::OemKeys => "OEM",
+            _ => self.name(),
+        }
+    }
+
+    /// The key that opens the view (Settings has no tab)
+    pub fn tab_key(&self) -> char {
+        match self.index() {
+            index @ 0..=8 => char::from(b'1' + index as u8),
+            9 => '0',
+            10 => '?',
+            _ => 'S',
         }
     }
 
@@ -345,6 +390,11 @@ pub struct App {
     pub theme_colors: ThemeColors,
     /// Selected setting index in Settings view
     pub settings_selected: usize,
+    /// How far the current view's panel is scrolled down
+    pub scroll: Scroll,
+    /// What the panel showed when it was last drawn (see
+    /// [`App::panel_scroll`])
+    scrolled_page: (AppView, Option<StepKind>),
     /// Last detected shortcut for overlay display
     pub last_shortcut_combo: Option<String>,
     /// Last shortcut description for overlay
@@ -448,6 +498,8 @@ impl App {
             shortcuts_enabled: true,
             theme_colors,
             settings_selected: 0,
+            scroll: Scroll::default(),
+            scrolled_page: (AppView::Dashboard, None),
             last_shortcut_combo: None,
             last_shortcut_desc: None,
             last_shortcut_time: None,
@@ -1187,6 +1239,18 @@ impl App {
         }
     }
 
+    /// The scroll position to draw the current view's panel at. It is back
+    /// at the top when the panel shows something else than before: another
+    /// view, or the instructions of the auto test's next step.
+    pub(super) fn panel_scroll(&mut self) -> &mut Scroll {
+        let page = (self.view, self.auto_test.current_step());
+        if page != self.scrolled_page {
+            self.scrolled_page = page;
+            self.scroll = Scroll::default();
+        }
+        &mut self.scroll
+    }
+
     /// Switch to the next view
     pub fn next_view(&mut self) {
         let views = AppView::tab_views();
@@ -1311,10 +1375,10 @@ impl App {
         self.status_time = Some(Instant::now());
     }
 
-    /// Get status message if still valid (within 3 seconds)
+    /// Get the status message while it is still valid
     pub fn get_status(&self) -> Option<&str> {
         match (&self.status_message, self.status_time) {
-            (Some(msg), Some(time)) if time.elapsed().as_secs() < 3 => Some(msg),
+            (Some(msg), Some(time)) if time.elapsed() < reading_time(msg) => Some(msg),
             _ => None,
         }
     }
@@ -1333,6 +1397,13 @@ impl App {
                         .map_or(0, |i| i + 1);
                     rows.insert(at, TestResult::warning("Keys", AFTER_RUN_HINT));
                 }
+                // The findings are what the test was run for: how its steps
+                // went comes after them, and its name is the panel's title
+                if let Some(at) = rows.iter().position(|r| r.label == "Steps") {
+                    let steps = rows.remove(at);
+                    rows.extend([TestResult::info("", ""), steps]);
+                }
+                rows.retain(|r| r.label != "--- Auto Test ---");
                 let at = rows
                     .iter()
                     .position(|r| r.label.is_empty())
@@ -1343,7 +1414,7 @@ impl App {
             AppView::Help | AppView::Settings => Vec::new(),
             other => {
                 if let Some(idx) = Self::test_index_for_view(other) {
-                    self.all_tests()[idx].get_results()
+                    explanation_last(self.all_tests()[idx].get_results())
                 } else {
                     Vec::new()
                 }
@@ -1353,7 +1424,22 @@ impl App {
 
     /// Get dashboard summary results
     fn dashboard_results(&self) -> Vec<TestResult> {
-        let mut results = Vec::new();
+        let mut results = self.issue_rows();
+        if !self.config_notes.is_empty() {
+            results.push(TestResult::info("", ""));
+            results.push(TestResult::info("--- Config File ---", ""));
+            if self.config_unreadable {
+                results.push(TestResult::warning(
+                    "Config",
+                    "not used: defaults in effect; Save keeps it as .bak",
+                ));
+            }
+            for note in &self.config_notes {
+                results.push(TestResult::info("", format!("  {note}")));
+            }
+        }
+        results.push(TestResult::info("", ""));
+        results.push(TestResult::info("--- Session ---", ""));
         // Without releases the terminal listener tells taps from autorepeat
         // by their timing alone (and estimates the releases), as the Bounce
         // and Polling views say of their counts too
@@ -1373,13 +1459,16 @@ impl App {
             format!("{}{}", self.total_events, approximate),
         ));
 
+        // Press-only terminal input guesses releases, so how many keys are or
+        // were down at once is not known (see RolloverTest)
         results.push(TestResult::info(
-            "Keys Pressed",
-            format!("{}", self.keyboard_state.current_rollover()),
+            "Keys Down Now",
+            if self.input_source.has_release_events() {
+                format!("{}", self.keyboard_state.current_rollover())
+            } else {
+                "n/a (terminal input)".to_string()
+            },
         ));
-
-        // Press-only terminal input guesses releases, so how many keys were
-        // down at once is not known (see RolloverTest)
         results.push(TestResult::info(
             "Max Rollover",
             if self.rollover_test.rollover_measurable() {
@@ -1414,46 +1503,56 @@ impl App {
             ));
         }
 
-        if !self.config_notes.is_empty() {
-            results.push(TestResult::info("", ""));
-            results.push(TestResult::info("--- Config File ---", ""));
-            if self.config_unreadable {
-                results.push(TestResult::warning(
-                    "Config",
-                    "not used: defaults in effect; Save keeps it as .bak",
-                ));
-            }
-            for note in self.config_notes.iter().take(4) {
-                results.push(TestResult::info("", note.clone()));
-            }
-        }
+        results
+    }
 
-        // Live diagnostics summary
-        results.push(TestResult::info("", ""));
-        results.push(TestResult::info("--- Auto Diagnostics ---", ""));
+    /// The Dashboard's answer: how many issues there are, and the first ones
+    fn issue_rows(&self) -> Vec<TestResult> {
         let issues = self.issue_count();
+        let complete = self.auto_test.is_complete();
+        let checked: usize = self.auto_test.coverage().iter().map(|c| c.verified).sum();
         // Warnings are worded as conditions (a sleeping wireless keyboard, a
-        // key the laptop does not have): only a Critical finding is red
-        let issue_status = issues_status(&self.findings);
-        results.push(TestResult::new(
+        // key the laptop does not have): only a Critical finding is red. And
+        // no issue is good news only once the keys were checked.
+        let issue_status = match issues_status(&self.findings) {
+            ResultStatus::Ok if !complete || checked == 0 => ResultStatus::Info,
+            status => status,
+        };
+        let mut results = vec![TestResult::new(
             "Issues Found",
             if self.auto_test.is_running() {
-                format!("{} so far (auto test running)", issues)
-            } else if self.auto_test.is_complete() {
-                format!("{} (auto test complete)", issues)
+                format!("{issues} so far (auto test running)")
+            } else if complete && issues == 0 {
+                match checked {
+                    0 => "none, but no key was checked (auto test complete)".to_string(),
+                    n => format!("none in the {n} keys checked (auto test complete)"),
+                }
+            } else if complete {
+                format!("{issues} (auto test complete)")
+            } else if issues == 0 {
+                "none yet: press A for the full auto test".to_string()
             } else {
-                format!("{} (press A for the full auto test)", issues)
+                format!("{issues} (press A for the full auto test)")
             },
             issue_status,
-        ));
-        for finding in self.findings.iter().filter(|f| f.is_issue()).take(4) {
+        )];
+        const LISTED: usize = 4;
+        for finding in self.findings.iter().filter(|f| f.is_issue()).take(LISTED) {
             results.push(TestResult::new(
                 format!("  {}", finding.category),
                 finding.title.clone(),
                 finding.severity.to_status(),
             ));
         }
-
+        if issues > 0 {
+            results.push(TestResult::info(
+                "",
+                match issues.saturating_sub(LISTED) {
+                    0 => "  What to do about them: see the Auto view".to_string(),
+                    n => format!("  {n} more, and what to do about them: see the Auto view"),
+                },
+            ));
+        }
         results
     }
 
@@ -2190,6 +2289,107 @@ mod tests {
         };
         let results = app.current_results();
         assert!(results.is_empty()); // Settings returns empty results (uses settings_items instead)
+    }
+
+    fn row(app: &App, label: &str) -> TestResult {
+        app.current_results()
+            .into_iter()
+            .find(|r| r.label == label)
+            .unwrap_or_else(|| panic!("no {label:?} row"))
+    }
+
+    #[test]
+    fn no_issue_is_green_only_once_the_keys_were_checked() {
+        let mut app = App::default();
+        app.set_input_source(InputSource::Evdev);
+        let issues = |app: &mut App| {
+            app.view = AppView::Dashboard;
+            app.refresh_findings();
+            let row = row(app, "Issues Found");
+            (row.status, row.value)
+        };
+        let (status, value) = issues(&mut app);
+        assert_eq!(status, ResultStatus::Info, "{value}");
+        assert!(value.contains("press A"), "{value}");
+
+        app.start_auto_test();
+        let (status, value) = issues(&mut app);
+        assert_eq!(status, ResultStatus::Info, "{value}");
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        let (status, value) = issues(&mut app);
+        assert_eq!(status, ResultStatus::Info, "{value}");
+        assert!(value.contains("no key was checked"), "{value}");
+
+        // A run in which keys did register
+        app.start_auto_test();
+        app.skip_auto_step();
+        app.process_event(&press(30, 0));
+        app.process_event(&release(30, 0));
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        let (status, value) = issues(&mut app);
+        assert_eq!(status, ResultStatus::Ok, "{value}");
+        assert!(value.starts_with("none in the 1 keys checked"), "{value}");
+    }
+
+    #[test]
+    fn the_dashboard_starts_with_the_issues_and_says_how_many_it_leaves_out() {
+        let mut app = App::default();
+        let finding = |n: usize| Finding {
+            severity: crate::tests::Severity::Warning,
+            category: "Switch bounce",
+            title: format!("title {n}"),
+            detail: String::new(),
+            advice: String::new(),
+            keys: Vec::new(),
+        };
+        app.findings = (0..6).map(finding).collect();
+        let rows = app.current_results();
+        assert_eq!(rows[0].label, "Issues Found");
+        assert_eq!(rows[4].value, "title 3");
+        assert!(rows[5].value.contains("2 more"), "{:?}", rows[5]);
+        assert!(rows[5].value.contains("Auto view"), "{:?}", rows[5]);
+        app.findings = vec![finding(0)];
+        let rows = app.current_results();
+        assert!(!rows[2].value.contains("more"), "{:?}", rows[2]);
+        assert!(rows[2].value.contains("Auto view"), "{:?}", rows[2]);
+    }
+
+    #[test]
+    fn test_views_show_the_answer_before_the_explanation() {
+        let mut app = App::default();
+        app.set_input_source(InputSource::Evdev);
+        let first = |app: &mut App, view| {
+            app.view = view;
+            let rows = app.current_results();
+            let explained = rows
+                .iter()
+                .position(|r| r.label == "--- What This Measures ---")
+                .expect("explained");
+            assert!(explained >= rows.len() - 6, "{view:?}: {rows:?}");
+            assert_eq!(rows[explained - 1].label, "", "{view:?}: {rows:?}");
+            assert_ne!(rows.last().unwrap().label, "", "{view:?}: {rows:?}");
+            rows[0].label.clone()
+        };
+        for view in AppView::all().iter().copied() {
+            if App::test_index_for_view(view).is_some() {
+                first(&mut app, view);
+            }
+        }
+        for source in [InputSource::Evdev, InputSource::TerminalPressOnly] {
+            app.set_input_source(source);
+            assert_eq!(first(&mut app, AppView::HoldRelease), "Bounces Detected");
+            assert_eq!(first(&mut app, AppView::Stickiness), "Stuck Keys");
+        }
+    }
+
+    #[test]
+    fn a_long_status_message_stays_up_longer() {
+        assert_eq!(reading_time("Paused"), Duration::from_secs(3));
+        assert!(reading_time(&"x".repeat(100)) >= Duration::from_secs(5));
     }
 
     #[test]

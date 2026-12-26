@@ -50,7 +50,7 @@ fn run_with_dead_keys(app: &mut App, dead: &[u16]) {
     app.auto_test.tick_at(now);
     // The keyboard still works in the next step, so it did not lose its
     // connection in the sweep
-    tap_at(app, 57, now + Duration::from_secs(1));
+    tap_at(app, 58, now + Duration::from_secs(1));
     while app.auto_test_running() {
         app.skip_auto_step();
     }

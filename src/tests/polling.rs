@@ -537,7 +537,7 @@ impl KeyboardTest for PollingRateTest {
         let mut results = Vec::new();
 
         // Tooltip: Explain what this test measures
-        results.push(TestResult::info("--- What This Measures ---", ""));
+        results.push(TestResult::hint("--- What This Measures ---", ""));
         results.push(TestResult::info(
             "Polling rate = how often",
             "keyboard sends data to PC",
@@ -560,11 +560,11 @@ impl KeyboardTest for PollingRateTest {
         // Poll rate inferred from timestamp quantization (needs kernel timestamps)
         if !self.precise_timestamps {
             results.push(TestResult::info("Est. Poll Rate", "n/a (terminal input)"));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Terminal timestamps",
                 "are read times, too coarse;",
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "poll rate needs",
                 "evdev (Linux, sudo/input group)",
             ));

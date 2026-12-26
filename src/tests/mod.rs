@@ -113,6 +113,9 @@ pub struct TestResult {
     pub value: String,
     /// Status indicator that affects visual styling in the UI
     pub status: ResultStatus,
+    /// A help text for the user in front of the view, or the heading of one:
+    /// not a result, so reports leave it out
+    pub hint: bool,
 }
 
 impl TestResult {
@@ -121,6 +124,7 @@ impl TestResult {
             label: label.into(),
             value: value.into(),
             status,
+            hint: false,
         }
     }
 
@@ -138,6 +142,15 @@ impl TestResult {
 
     pub fn info(label: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(label, value, ResultStatus::Info)
+    }
+
+    /// A help text, or the heading of a block of them that ends at the next
+    /// blank row or heading.
+    pub fn hint(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            hint: true,
+            ..Self::info(label, value)
+        }
     }
 }
 

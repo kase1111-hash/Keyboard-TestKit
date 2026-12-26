@@ -389,7 +389,7 @@ impl KeyboardTest for ShortcutTest {
     fn get_results(&self) -> Vec<TestResult> {
         let mut results = vec![
             // Tooltip: Explain what this test measures
-            TestResult::info("--- What This Measures ---", ""),
+            TestResult::hint("--- What This Measures ---", ""),
             TestResult::info("Detects modifier combos", "(Ctrl/Alt/Shift + keys)"),
             TestResult::info("Flags shortcuts that may", "conflict with apps/system"),
             TestResult::info("Look for: working combos,", "no unexpected conflicts"),
@@ -400,11 +400,11 @@ impl KeyboardTest for ShortcutTest {
             // Ctrl+W arrives as a plain W: "0 conflicts" would be a result
             // this input cannot produce
             results.push(TestResult::info("Known Conflicts", "n/a (terminal input)"));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Modifier keys",
                 "are not reported by this terminal;",
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "combos need evdev",
                 "(Linux) or the kitty protocol",
             ));
@@ -489,7 +489,7 @@ impl KeyboardTest for ShortcutTest {
         }
 
         // Known conflicts reference
-        results.push(TestResult::info("--- Common Conflicts ---", ""));
+        results.push(TestResult::hint("--- Common Conflicts ---", ""));
         for (combo, _) in COMMON_CONFLICTS.iter().take(5) {
             results.push(TestResult::info("  ", combo.to_string()));
         }

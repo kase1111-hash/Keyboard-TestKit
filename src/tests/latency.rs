@@ -185,7 +185,7 @@ impl KeyboardTest for EventTimingTest {
     fn get_results(&self) -> Vec<TestResult> {
         let mut results = Vec::new();
 
-        results.push(TestResult::info("--- What This Measures ---", ""));
+        results.push(TestResult::hint("--- What This Measures ---", ""));
         results.push(TestResult::info(
             "Gap before each press",
             "since the previous key event",

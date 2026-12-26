@@ -222,17 +222,17 @@ impl OemKeyTest {
             },
         ));
         rows.push(TestResult::info("FN Key Held", "n/a (terminal input)"));
-        rows.push(TestResult::info(
+        rows.push(TestResult::hint(
             "Why n/a",
             "terminals do not pass on FN, brightness or vendor keys",
         ));
         rows.push(if cfg!(target_os = "linux") {
-            TestResult::info(
+            TestResult::hint(
                 "To see them",
                 "run with sudo or join the 'input' group (evdev)",
             )
         } else {
-            TestResult::info(
+            TestResult::hint(
                 "To check them",
                 "see whether they work: volume, brightness, ...",
             )
@@ -360,7 +360,7 @@ impl KeyboardTest for OemKeyTest {
         }
 
         results.push(TestResult::info("", ""));
-        results.push(TestResult::info("--- Controls ---", ""));
+        results.push(TestResult::hint("--- Controls ---", ""));
         for (key, what) in [
             ("[a] Add FN key", "count the last key without a name as FN"),
             ("[f] FN mode", "choose which FN combos are shown"),
@@ -369,7 +369,7 @@ impl KeyboardTest for OemKeyTest {
             results.push(TestResult::info(key, what));
         }
         results.push(TestResult::info("", ""));
-        results.push(TestResult::info("--- About ---", ""));
+        results.push(TestResult::hint("--- What This Measures ---", ""));
         results.push(TestResult::info(
             "What it shows",
             "keys beyond the standard ones, with their codes",

@@ -9,6 +9,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::Widget,
 };
 use std::collections::HashSet;
@@ -157,6 +158,34 @@ impl<'a> KeyboardVisual<'a> {
         self
     }
 
+    /// What the colours of the keys mean, as a line: the auto test's while
+    /// it runs and once it is done, else the plain ones.
+    pub fn color_legend(&self) -> Line<'static> {
+        let c = &self.colors;
+        let entries = if self.verified.is_some() {
+            [
+                (c.key_on, "held down"),
+                (c.key_verified, "checked"),
+                (c.red, "never registered"),
+            ]
+        } else {
+            [
+                (c.key_on, "held down"),
+                (c.key_used, "pressed before"),
+                (c.key_off, "not pressed yet"),
+            ]
+        };
+        let mut line = Line::raw(" ");
+        for (color, meaning) in entries {
+            line.push_span(Span::styled("  ", Style::default().bg(color)));
+            line.push_span(Span::styled(
+                format!(" {meaning}  "),
+                Style::default().fg(c.fg),
+            ));
+        }
+        line
+    }
+
     fn key_style(&self, code: KeyCode) -> (Color, Color, bool) {
         let pressed = self.keyboard_state.pressed_keys().contains(&code);
         if pressed {
@@ -164,7 +193,7 @@ impl<'a> KeyboardVisual<'a> {
         } else if self.missing.is_some_and(|m| m.contains(&code)) {
             (self.colors.red, self.colors.key_text_on, true)
         } else if self.verified.is_some_and(|v| v.contains(&code)) {
-            (self.colors.key_verified, self.colors.key_text_on, false)
+            (self.colors.key_verified, self.colors.key_text, false)
         } else if self
             .keyboard_state
             .get_key_state(code)
@@ -306,7 +335,7 @@ impl<'a> Widget for KeyboardVisual<'a> {
             let printed = Legend::active().key_label(key.code);
             let label = printed.as_deref().unwrap_or(key.label);
             // Centred by columns: the CJK labels are two columns wide
-            let columns = ratatui::text::Span::raw(label).width() as u16;
+            let columns = Span::raw(label).width() as u16;
             let pad = key.width.saturating_sub(columns) / 2;
             for column in cell.left()..cell.right() {
                 buf[(column, y)].set_char(' ');

@@ -542,6 +542,44 @@ impl Default for HoldReleaseTest {
     }
 }
 
+impl HoldReleaseTest {
+    /// List the keys that bounced, judged like the bounce finding: faults
+    /// first.
+    fn push_bouncy_keys(&self, results: &mut Vec<TestResult>) {
+        let mut bouncy: Vec<(&KeyCode, &KeyHoldStats)> = self
+            .key_stats
+            .iter()
+            .filter(|(_, stats)| stats.bounce_count > 0)
+            .collect();
+        bouncy.sort_by_key(|(key, stats)| {
+            (
+                !stats.bounce_is_fault(),
+                std::cmp::Reverse(stats.bounce_count),
+                key.0,
+            )
+        });
+        if bouncy.is_empty() {
+            return;
+        }
+        results.push(TestResult::warning("--- Bouncy Keys ---", ""));
+        for (key, stats) in bouncy {
+            let label = format!("  {}", key_name(*key));
+            results.push(if stats.bounce_is_fault() {
+                TestResult::error(label, stats.bounce_summary())
+            } else {
+                TestResult::warning(label, stats.bounce_summary())
+            });
+        }
+        if self.key_stats.values().any(|stats| stats.held_bounces > 0) {
+            results.push(TestResult::hint(
+                "  (while held)",
+                "the contact, or rapid trigger set too fine",
+            ));
+        }
+        results.push(TestResult::info("", ""));
+    }
+}
+
 impl KeyboardTest for HoldReleaseTest {
     fn name(&self) -> &'static str {
         "Hold & Release Test"
@@ -686,48 +724,39 @@ impl KeyboardTest for HoldReleaseTest {
         } else {
             " (approximate: no key releases)"
         };
-        let mut results = Vec::new();
+        let mut results = vec![
+            // Tooltip: Explain what this test measures
+            TestResult::hint("--- What This Measures ---", ""),
+            TestResult::info("Tests key hold/release and", "detects switch bounce"),
+            TestResult::info("Bounce = one keystroke that", "registers twice (chatter)"),
+            TestResult::info("Look for: 0 bounces, stable", "hold times, clean releases"),
+            TestResult::info("", ""),
+        ];
 
-        // Tooltip: Explain what this test measures
-        results.push(TestResult::info("--- What This Measures ---", ""));
-        results.push(TestResult::info(
-            "Tests key hold/release and",
-            "detects switch bounce",
-        ));
-        results.push(TestResult::info(
-            "Bounce = one keystroke that",
-            "registers twice (chatter)",
-        ));
-        results.push(TestResult::info(
-            "Look for: 0 bounces, stable",
-            "hold times, clean releases",
-        ));
-        results.push(TestResult::info("", ""));
-
-        results.push(TestResult::info(
+        // Bounce detection results: the answer first, then which keys
+        let total = TestResult::info(
             "Total Presses",
             format!("{}{}", self.total_presses, approximate),
-        ));
-
-        // Bounce detection results
+        );
         if !self.precise_timestamps {
             results.push(TestResult::info("Bounces Detected", "n/a (terminal input)"));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Terminal timestamps",
                 "are read times, too coarse;",
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "bounce checks need",
                 "evdev (Linux, sudo/input group)",
             ));
+            results.push(total);
         } else {
-            let total = self.total_bounces();
+            let bounces = self.total_bounces();
             if self.total_presses == 0 {
                 results.push(TestResult::info("Bounces Detected", "not tested yet"));
-            } else if total == 0 {
+            } else if bounces == 0 {
                 results.push(TestResult::ok("Bounces Detected", "None"));
             } else if self.key_stats.values().any(KeyHoldStats::bounce_is_fault) {
-                results.push(TestResult::error("Bounces Detected", format!("{total}")));
+                results.push(TestResult::error("Bounces Detected", format!("{bounces}")));
             } else if self
                 .key_stats
                 .values()
@@ -736,13 +765,18 @@ impl KeyboardTest for HoldReleaseTest {
                 // A radio stall can look the same: not a verdict on the switch
                 results.push(TestResult::warning(
                     "Bounces Detected",
-                    format!("{total} (wireless link)"),
+                    format!("{bounces} (wireless link)"),
                 ));
             } else {
                 // Once on a key is worth a look, not yet a pattern
-                results.push(TestResult::warning("Bounces Detected", format!("{total}")));
+                results.push(TestResult::warning(
+                    "Bounces Detected",
+                    format!("{bounces}"),
+                ));
             }
+            self.push_bouncy_keys(&mut results);
             self.push_not_judged(&mut results);
+            results.push(total);
             results.push(TestResult::info(
                 "Bounce Window",
                 format!(
@@ -752,21 +786,21 @@ impl KeyboardTest for HoldReleaseTest {
                 ),
             ));
             // A late radio report can close the gap, not shorten a finger's hold
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Counted only if",
                 format!(
                     "the hold before or after it is <{} ms (no finger),",
                     MIN_FINGER_HOLD_MS
                 ),
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "or if",
                 format!(
                     "held >={} ms before it, or on a PS/2 or laptop bus",
                     HELD_KEY_MS
                 ),
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Counted too",
                 format!("a contact <{LATE_CONTACT_MS} ms up to {LATE_CHATTER_MS} ms after release"),
             ));
@@ -791,44 +825,12 @@ impl KeyboardTest for HoldReleaseTest {
             ));
         }
 
-        // Bouncy keys, judged like the bounce finding: faults first
-        let mut bouncy: Vec<(&KeyCode, &KeyHoldStats)> = self
-            .key_stats
-            .iter()
-            .filter(|(_, stats)| stats.bounce_count > 0)
-            .collect();
-        bouncy.sort_by_key(|(key, stats)| {
-            (
-                !stats.bounce_is_fault(),
-                std::cmp::Reverse(stats.bounce_count),
-                key.0,
-            )
-        });
-        if !bouncy.is_empty() {
-            results.push(TestResult::warning("--- Bouncy Keys ---", ""));
-            for (key, stats) in &bouncy {
-                let key_name = key_name(**key);
-                let label = format!("  {}", key_name);
-                results.push(if stats.bounce_is_fault() {
-                    TestResult::error(label, stats.bounce_summary())
-                } else {
-                    TestResult::warning(label, stats.bounce_summary())
-                });
-            }
-            if bouncy.iter().any(|(_, stats)| stats.held_bounces > 0) {
-                results.push(TestResult::info(
-                    "  (while held)",
-                    "the contact, or rapid trigger set too fine",
-                ));
-            }
-        }
-
         // Currently held keys
         let held = self.held_keys();
         if !held.is_empty() {
             results.push(TestResult::info("--- Held Keys ---", ""));
-            for (key, duration) in &held {
-                let key_name = key_name(*key);
+            for (key, duration) in held {
+                let key_name = key_name(key);
                 results.push(TestResult::info(
                     format!("  {}", key_name),
                     format!("{:.2}s", duration.as_secs_f64()),

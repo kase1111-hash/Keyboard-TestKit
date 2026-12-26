@@ -305,7 +305,7 @@ impl KeyboardTest for RolloverTest {
         let mut results = Vec::new();
 
         // Tooltip: Explain what this test measures
-        results.push(TestResult::info("--- What This Measures ---", ""));
+        results.push(TestResult::hint("--- What This Measures ---", ""));
         results.push(TestResult::info(
             "N-Key Rollover = max keys",
             "pressed simultaneously",
@@ -333,11 +333,11 @@ impl KeyboardTest for RolloverTest {
             // keys of a held chord are let go once autorepeat moves on to
             // the last one. The peak is neither an upper nor a lower bound.
             results.push(TestResult::info("Max Rollover", "n/a (terminal input)"));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Terminal reports",
                 "presses only; releases guessed",
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "rollover needs",
                 "releases: evdev or kitty protocol",
             ));
@@ -373,7 +373,7 @@ impl KeyboardTest for RolloverTest {
                     "too: keys like these rarely block each other",
                 ));
             } else if self.max_keys == GOOD_ROLLOVER {
-                results.push(TestResult::info(
+                results.push(TestResult::hint(
                     "  Held more than 6?",
                     "6 is the usual USB limit (see NKRO mode)",
                 ));
@@ -385,15 +385,15 @@ impl KeyboardTest for RolloverTest {
                 ));
             }
             if status == ResultStatus::Warning {
-                results.push(TestResult::info(
+                results.push(TestResult::hint(
                     format!("  Held more than {} keys?", self.max_keys),
                     "the keyboard limits rollover",
                 ));
-                results.push(TestResult::info(
+                results.push(TestResult::hint(
                     format!("  Held only {}?", self.max_keys),
                     format!("not a fault: hold {}+ keys", GOOD_ROLLOVER),
                 ));
-                results.push(TestResult::info(
+                results.push(TestResult::hint(
                     "  (Modifiers",
                     "do not count toward the limit)",
                 ));

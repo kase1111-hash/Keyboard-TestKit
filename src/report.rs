@@ -592,31 +592,6 @@ impl From<&TestResult> for ResultEntry {
     }
 }
 
-/// Parts of a view that explain it instead of showing what was measured.
-const HELP_SECTIONS: [&str; 4] = ["What This Measures", "Common Conflicts", "Controls", "Tips"];
-
-/// Rows among the measurements that are a hint for the user in front of the
-/// view, or a piece of a sentence that goes on in the next row.
-const HINT_ROWS: [&str; 17] = [
-    "Terminal timestamps",
-    "Terminal reports",
-    "Modifier keys",
-    "poll rate needs",
-    "bounce checks need",
-    "stuck keys need",
-    "rollover needs",
-    "combos need evdev",
-    "Counted only if",
-    "or if",
-    "  Not holding it?",
-    "  Not held that long?",
-    "  Held more than",
-    "  Held only",
-    "  (Modifiers",
-    "Action",
-    "Note",
-];
-
 /// What a view measured: its rows without the headings, explanations and
 /// blank lines that only make sense on the screen. Indented rows belong to
 /// the row or heading above them, whose name they get.
@@ -628,14 +603,14 @@ pub fn measured_rows(view: &[TestResult]) -> Vec<ResultEntry> {
         let label = row.label.trim();
         if label.starts_with("---") || label.starts_with("===") {
             parent = label.trim_matches(['-', '=', ' ']).to_string();
-            in_help = HELP_SECTIONS.contains(&parent.as_str());
+            in_help = row.hint;
             continue;
         }
         if label.is_empty() && row.value.trim().is_empty() {
             in_help = false;
             continue;
         }
-        if in_help || HINT_ROWS.iter().any(|hint| row.label.starts_with(hint)) {
+        if in_help || row.hint {
             continue;
         }
         let mut entry = ResultEntry::from(row);
@@ -1450,20 +1425,20 @@ mod tests {
     #[test]
     fn view_rows_keep_what_they_belong_to_and_lose_the_explanations() {
         let view = [
-            TestResult::info("--- What This Measures ---", ""),
+            TestResult::hint("--- What This Measures ---", ""),
             TestResult::info("Look for: 0 bounces,", "stable hold times"),
             TestResult::info("", ""),
             TestResult::info("Total Presses", "12"),
-            TestResult::info("Terminal timestamps", "are read times, too coarse;"),
+            TestResult::hint("Terminal timestamps", "are read times, too coarse;"),
             TestResult::error("Stuck Keys", "1 still down"),
             TestResult::error("  A", "down 3.2s"),
-            TestResult::info("  Not holding it?", "the switch is stuck"),
+            TestResult::hint("  Not holding it?", "the switch is stuck"),
             TestResult::warning("--- Bouncy Keys ---", ""),
             TestResult::warning("  E", "2 bounces"),
             TestResult::info("--- Recent Shortcuts ---", ""),
             TestResult::info("  ", "Ctrl+C (Copy / Interrupt)"),
-            TestResult::info("--- Tips ---", ""),
-            TestResult::info("Press unknown keys to", "capture their scancodes"),
+            TestResult::hint("--- Tips ---", ""),
+            TestResult::hint("Press unknown keys to", "capture their scancodes"),
         ];
         let rows: Vec<String> = measured_rows(&view)
             .iter()

@@ -28,19 +28,13 @@ use crossterm::{
     event::{
         self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
         Event, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind, KeyModifiers,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+        PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{
-    backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
-    style::Style,
-    symbols::border,
-    widgets::{Block, Borders},
-    Terminal,
-};
+use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::stdout;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -54,11 +48,8 @@ use keyboard_testkit::{
         TerminalKeys, TerminalKind,
     },
     report::{new_file_name, SessionReport},
-    tests::{AutoTest, InputSource},
-    ui::{
-        App, AppState, AppView, HelpPanel, KeyboardVisual, ResultsPanel, SettingsPanel,
-        ShortcutOverlay, StatusBar, TabBar,
-    },
+    tests::InputSource,
+    ui::{draw, App, AppState, AppView},
 };
 
 #[cfg(target_os = "linux")]
@@ -575,6 +566,7 @@ fn print_help() {
     println!("  1-9,0            Jump to view (when shortcuts enabled)");
     println!("  Space            Pause/Resume");
     println!("  r/R  e  q        Reset current/all, save a report, quit");
+    println!("  PgUp/PgDn        Scroll; Ctrl+U/Ctrl+D and the mouse wheel scroll in any view");
     println!("  S  t  m  ?       Settings, theme, number-key shortcuts, help");
     println!();
     println!("REPORT:");
@@ -681,117 +673,38 @@ fn run_app(
         // Timers: auto-test steps, stuck keys, live findings
         app.tick();
 
-        // Get current theme
-        let colors = app.theme_colors;
-
         // Draw UI
-        terminal.draw(|frame| {
-            let size = frame.area();
-
-            // Create layout
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1), // Tab bar
-                    Constraint::Length(8), // Keyboard visual
-                    Constraint::Min(10),   // Main content
-                    Constraint::Length(1), // Status bar
-                ])
-                .split(size);
-
-            // Tab bar
-            let tab_names: Vec<&str> = AppView::all().iter().map(|v| v.name()).collect();
-            let tab_bar = TabBar::new(&tab_names, app.view.index()).theme(colors);
-            frame.render_widget(tab_bar, chunks[0]);
-
-            // Keyboard visual
-            let kb_block = Block::default()
-                .title(" ⌨ Keyboard ")
-                .borders(Borders::ALL)
-                .border_set(border::ROUNDED)
-                .border_style(Style::default().fg(colors.dim));
-            let kb_inner = kb_block.inner(chunks[1]);
-            frame.render_widget(kb_block, chunks[1]);
-            let mut kb_visual = KeyboardVisual::new(&app.keyboard_state)
-                .theme(colors)
-                .layout(app.keyboard_layout)
-                .sections(app.auto_test.key_sections());
-            let failed = AutoTest::failed_keys(&app.findings);
-            if app.auto_test.is_running() || app.auto_test.is_complete() {
-                kb_visual = kb_visual
-                    .verified(app.auto_test.verified_keys())
-                    .missing(&failed);
-            }
-            frame.render_widget(kb_visual, kb_inner);
-
-            // Main content area
-            match app.view {
-                AppView::Help => {
-                    frame.render_widget(HelpPanel::new().theme(colors), chunks[2]);
-                }
-                AppView::Settings => {
-                    let items = app.settings_items();
-                    let panel = SettingsPanel::new(&items, app.settings_selected).theme(colors);
-                    frame.render_widget(panel, chunks[2]);
-                }
-                _ => {
-                    let results = app.current_results();
-                    let panel = ResultsPanel::new(&results, app.view.name()).theme(colors);
-                    frame.render_widget(panel, chunks[2]);
-                }
-            }
-
-            // Shortcut overlay (shown in any view)
-            if let Some((combo, desc)) = app.shortcut_overlay() {
-                let overlay = ShortcutOverlay::new(combo).description(desc).theme(colors);
-                frame.render_widget(overlay, chunks[2]);
-            }
-
-            // Status bar
-            let state_str = match app.state {
-                AppState::Running => {
-                    if app.auto_test.is_running() {
-                        "AUTO TEST"
-                    } else {
-                        "RUNNING"
-                    }
-                }
-                AppState::Paused => "PAUSED",
-                AppState::Quitting => "QUITTING",
-            };
-            let elapsed = app.elapsed_formatted();
-            let status = StatusBar::new(state_str, app.view.name(), &elapsed, app.total_events)
-                .message(app.get_status())
-                .theme(colors);
-            frame.render_widget(status, chunks[3]);
-        })?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
 
         // Handle terminal events (for navigation/control). Drain everything
         // that is queued so a burst of keys is not spread over several frames.
         // The refresh rate is read every frame so Settings changes apply.
         if event::poll(frame_interval(app.config.ui.refresh_rate_hz))? {
             loop {
-                let event = event::read()?;
                 let use_evdev = app.input_source == InputSource::Evdev;
-                if event == Event::FocusLost {
-                    held = HeldKeyFilter::default();
-                    if !use_evdev {
-                        listener.focus_lost();
-                        app.set_status(FOCUS_LOST_STATUS.to_string());
+                match event::read()? {
+                    Event::FocusLost => {
+                        held = HeldKeyFilter::default();
+                        if !use_evdev {
+                            listener.focus_lost();
+                            app.set_status(FOCUS_LOST_STATUS.to_string());
+                        }
                     }
-                }
-                if let Event::Key(key) = event {
-                    #[cfg(target_os = "linux")]
-                    if use_evdev && is_test_input(&key, &app) {
-                        devices.watch.terminal_press(key.code, Instant::now());
+                    Event::Key(key) => {
+                        #[cfg(target_os = "linux")]
+                        if use_evdev && is_test_input(&key, &app) {
+                            devices.watch.terminal_press(key.code, Instant::now());
+                        }
+                        handle_terminal_key(&mut app, &mut listener, &mut held, use_evdev, key);
+                        // The tests see each keystroke before the next key's
+                        // command is decided: an Enter read in the same burst
+                        // as other keys is typing, not a pause (AutoKeys::Ended)
+                        while let Ok(key_event) = event_rx.try_recv() {
+                            app.process_event(&key_event);
+                        }
                     }
-                    handle_terminal_key(&mut app, &mut listener, &mut held, use_evdev, key);
-                    // The tests see each keystroke before the next key's
-                    // command is decided: an Enter read in the same burst
-                    // as other keys is typing, not a pause (AutoKeys::Ended)
-                    while let Ok(key_event) = event_rx.try_recv() {
-                        app.process_event(&key_event);
-                    }
+                    Event::Mouse(mouse) => scroll_with_wheel(&mut app, mouse.kind),
+                    _ => {}
                 }
                 if app.state == AppState::Quitting || !event::poll(Duration::ZERO)? {
                     break;
@@ -1096,6 +1009,10 @@ enum Command {
     NextView,
     PrevView,
     ShowView(AppView),
+    ScrollUp,
+    ScrollDown,
+    PageUp,
+    PageDown,
     StartAutoTest,
     DismissAutoResult,
     TogglePause,
@@ -1118,9 +1035,9 @@ enum Command {
 
 impl Command {
     /// Whether the command may fire again while its key is held: moving
-    /// between views or settings values, which is what holding Tab or an
-    /// arrow key is for, and dismissing a run's result, which does nothing
-    /// once done (Enter pressed again and again on a terminal without
+    /// between views or settings values and scrolling, which is what holding
+    /// Tab or an arrow key is for, and dismissing a run's result, which does
+    /// nothing once done (Enter pressed again and again on a terminal without
     /// releases looks held). Everything else changes state once per
     /// keystroke.
     fn repeats_safely(self) -> bool {
@@ -1131,6 +1048,10 @@ impl Command {
                 | Command::NextView
                 | Command::PrevView
                 | Command::ShowView(_)
+                | Command::ScrollUp
+                | Command::ScrollDown
+                | Command::PageUp
+                | Command::PageDown
                 | Command::SettingsUp
                 | Command::SettingsDown
                 | Command::SettingsIncrease
@@ -1248,6 +1169,12 @@ fn is_key_test_view(view: AppView) -> bool {
     )
 }
 
+/// Whether Page Up and Page Down scroll `view`: where they are not test
+/// input, and in the Shortcuts view, which only tests combos.
+fn scrolls_with_page_keys(key: &CtKeyEvent, view: AppView) -> bool {
+    !is_key_test_view(view) || (view == AppView::Shortcuts && key.modifiers.is_empty())
+}
+
 /// The character a key stands for as a command key.
 ///
 /// Terminals using the kitty keyboard protocol report Shift+a as 'a' with
@@ -1274,11 +1201,14 @@ fn command_char(key: &CtKeyEvent) -> Option<char> {
 /// - while the auto test runs, every key is test input except Ctrl+N (skip
 ///   step) and Ctrl+C (abort), and after it ends plain keys stay test input
 ///   until the user pauses and presses Enter (see [`AutoKeys::Ended`]);
+/// - Ctrl+U / Ctrl+D scroll the panel, at any time and in any view but
+///   Shortcuts, which scrolls with Page Up / Page Down;
 /// - everywhere else Tab / Shift+Tab switch views, Esc and Ctrl+C quit, and
 ///   Ctrl+P / Ctrl+R / Ctrl+E pause, reset the current test and export,
 ///   except in the Shortcuts view, where Ctrl combos are the test input;
 /// - single-key commands (q, Space, r, R, e, A, S, t, m, ?, 1-9/0) only work
-///   on the Dashboard, Auto and Help screens; in the key-test views every
+///   on the Dashboard, Auto and Help screens, as do Page Up / Page Down and
+///   the arrows, which scroll; in the key-test views every
 ///   other key is test input, apart from the view's own action keys (v on
 ///   Virtual; a, f, c on OEM/FN).
 fn command_for_key(
@@ -1307,6 +1237,18 @@ fn command_for_key(
         } else {
             Command::Quit
         };
+    }
+
+    // Ctrl+U / Ctrl+D scroll in every view, a running auto test's included
+    // (its list of missing keys can be long): that changes nothing, so the
+    // keys may count as test input as well. Only the Shortcuts view, where
+    // Ctrl combos are what is tested, scrolls with Page Up / Page Down.
+    if view != AppView::Shortcuts && !key.modifiers.contains(KeyModifiers::ALT) {
+        match ctrl_char {
+            Some('u') => return Command::PageUp,
+            Some('d') => return Command::PageDown,
+            _ => {}
+        }
     }
 
     // While the auto test runs, every key is test input: only the two
@@ -1369,6 +1311,10 @@ fn command_for_key(
         CtKeyCode::BackTab => return Command::PrevView,
         CtKeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => return Command::PrevView,
         CtKeyCode::Tab => return Command::NextView,
+        CtKeyCode::PageUp if scrolls_with_page_keys(key, view) => return Command::PageUp,
+        CtKeyCode::PageDown if scrolls_with_page_keys(key, view) => return Command::PageDown,
+        CtKeyCode::Up if !is_key_test_view(view) => return Command::ScrollUp,
+        CtKeyCode::Down if !is_key_test_view(view) => return Command::ScrollDown,
         _ => {}
     }
 
@@ -1461,6 +1407,19 @@ fn share_layout(app: &mut App, listener: &mut KeyboardListener) {
     app.set_terminal_keys(listener.terminal_keys());
 }
 
+/// Lines a notch of the mouse wheel scrolls.
+const WHEEL_LINES: usize = 3;
+
+/// The mouse wheel scrolls the panel whatever the keyboard is being used
+/// for.
+fn scroll_with_wheel(app: &mut App, kind: MouseEventKind) {
+    match kind {
+        MouseEventKind::ScrollUp => app.scroll.up(WHEEL_LINES),
+        MouseEventKind::ScrollDown => app.scroll.down(WHEEL_LINES),
+        _ => {}
+    }
+}
+
 /// Feed a terminal key event to the test pipeline and handle UI controls.
 fn handle_terminal_key(
     app: &mut App,
@@ -1551,6 +1510,10 @@ fn apply_command(app: &mut App, command: Command) {
         Command::NextView => app.next_view(),
         Command::PrevView => app.prev_view(),
         Command::ShowView(view) => app.view = view,
+        Command::ScrollUp => app.scroll.up(1),
+        Command::ScrollDown => app.scroll.down(1),
+        Command::PageUp => app.scroll.up(app.scroll.page()),
+        Command::PageDown => app.scroll.down(app.scroll.page()),
         Command::StartAutoTest => app.start_auto_test(),
         Command::DismissAutoResult => app.dismiss_auto_result(),
         Command::TogglePause => app.toggle_pause(),
@@ -1741,6 +1704,70 @@ mod tests {
         assert_eq!(cmd(plain('a'), AppView::OemKeys), Command::AddOemMapping);
         assert_eq!(cmd(plain('f'), AppView::OemKeys), Command::CycleFnMode);
         assert_eq!(cmd(plain('c'), AppView::OemKeys), Command::ClearOemMappings);
+    }
+
+    #[test]
+    fn every_view_can_be_scrolled() {
+        let page_up = press(CtKeyCode::PageUp, KeyModifiers::NONE);
+        let page_down = press(CtKeyCode::PageDown, KeyModifiers::NONE);
+        let views =
+            TEST_VIEWS
+                .into_iter()
+                .chain([AppView::Dashboard, AppView::AutoTest, AppView::Help]);
+        for view in views {
+            let page_keys = view == AppView::Shortcuts || !is_key_test_view(view);
+            let ctrl_keys = view != AppView::Shortcuts;
+            for (key, works, command) in [
+                (page_up, page_keys, Command::PageUp),
+                (page_down, page_keys, Command::PageDown),
+                (ctrl('u'), ctrl_keys, Command::PageUp),
+                (ctrl('d'), ctrl_keys, Command::PageDown),
+            ] {
+                let expected = if works { command } else { Command::None };
+                assert_eq!(cmd(key, view), expected, "{key:?} in {view:?}");
+            }
+        }
+        // A combo with Page Down is what the Shortcuts view tests
+        assert_eq!(
+            cmd(
+                press(CtKeyCode::PageDown, KeyModifiers::ALT),
+                AppView::Shortcuts
+            ),
+            Command::None
+        );
+        // While the auto test runs, and before its result is dismissed
+        for auto in [AutoKeys::Running, AutoKeys::Ended { quiet: false }] {
+            let run = |key| command_for_key(&key, AppView::AutoTest, auto, true);
+            assert_eq!(run(ctrl('d')), Command::PageDown);
+            assert_eq!(run(ctrl('u')), Command::PageUp);
+            assert_eq!(run(page_down), Command::None);
+        }
+    }
+
+    #[test]
+    fn the_wheel_and_the_keys_move_the_panel() {
+        let drawn = |app: &mut App| {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            terminal.backend().to_string()
+        };
+        let mut app = App::default();
+        app.view = AppView::Help;
+        let top = drawn(&mut app);
+        for (down, up) in [
+            (Command::PageDown, Command::PageUp),
+            (Command::ScrollDown, Command::ScrollUp),
+        ] {
+            apply_command(&mut app, down);
+            assert_ne!(drawn(&mut app), top, "{down:?}");
+            apply_command(&mut app, up);
+            assert_eq!(drawn(&mut app), top, "{up:?}");
+        }
+        scroll_with_wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_ne!(drawn(&mut app), top);
+        scroll_with_wheel(&mut app, MouseEventKind::ScrollUp);
+        scroll_with_wheel(&mut app, MouseEventKind::Moved);
+        assert_eq!(drawn(&mut app), top);
     }
 
     #[test]
@@ -2534,7 +2561,7 @@ mod tests {
     }
 
     /// An app and listener fed through the terminal path (no evdev).
-    struct Terminal {
+    struct TypedKeys {
         app: App,
         listener: KeyboardListener,
         events: mpsc::Receiver<KeyEvent>,
@@ -2543,7 +2570,7 @@ mod tests {
         pressed: Vec<u16>,
     }
 
-    impl Terminal {
+    impl TypedKeys {
         fn new(source: InputSource, legends: &str) -> Self {
             let (tx, events) = mpsc::channel();
             let mut listener = KeyboardListener::new(tx);
@@ -2603,7 +2630,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn numpad_keys_are_numpad_keys_where_the_terminal_says_so() {
-        let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
         t.tap(CtKeyEvent {
             state: crossterm::event::KeyEventState::KEYPAD,
             ..plain('5')
@@ -2617,7 +2644,7 @@ mod tests {
 
     #[test]
     fn a_sweep_that_cannot_tell_the_numpad_does_not_ask_for_it() {
-        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
         t.app.start_auto_test();
         t.app
             .auto_test
@@ -2629,7 +2656,7 @@ mod tests {
 
     #[test]
     fn backspace_that_sends_ctrl_h_is_backspace() {
-        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
         t.tap(ctrl('h'));
         assert_eq!(t.pressed, [14]);
     }
@@ -2640,7 +2667,7 @@ mod tests {
             InputSource::TerminalPressOnly,
             InputSource::TerminalWithRelease,
         ] {
-            let mut t = Terminal::new(source, "de");
+            let mut t = TypedKeys::new(source, "de");
             for c in "zy-ß<".chars() {
                 t.tap(plain(c));
             }
@@ -2651,11 +2678,11 @@ mod tests {
     #[test]
     fn ctrl_chords_work_on_a_cyrillic_layout() {
         for (key, expected) in [('с', AppState::Quitting), ('з', AppState::Paused)] {
-            let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+            let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
             t.tap(ctrl(key));
             assert_eq!(t.app.state, expected, "{key}");
         }
-        let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
         t.app.start_auto_test();
         t.tap(ctrl('с'));
         assert!(!t.app.auto_test_running());
@@ -2663,7 +2690,7 @@ mod tests {
 
     #[test]
     fn letters_no_key_types_are_shown_with_the_reason() {
-        let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
         t.app.start_auto_test();
         t.app
             .auto_test
@@ -2686,7 +2713,7 @@ mod tests {
 
     #[test]
     fn a_full_reset_forgets_characters_that_could_not_be_traced() {
-        let mut t = Terminal::new(InputSource::TerminalPressOnly, "de");
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "de");
         t.tap(plain('@'));
         share_layout(&mut t.app, &mut t.listener);
         assert!(t.app.auto_test.untraced_row().is_some());
@@ -2698,19 +2725,19 @@ mod tests {
     #[test]
     fn caps_lock_left_on_by_the_sweep_does_not_change_what_keys_do() {
         // A legacy terminal sends capitals, as it does for Shift
-        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
         t.tap(legacy_shift('Q'));
         assert_eq!(t.app.state, AppState::Quitting);
 
         // `R` alone is Shift+R, but not after a row of capitals: resetting
         // every test takes a Shift+R that is known to be one
-        let command = |t: &Terminal, view: AppView, key: CtKeyEvent| {
+        let command = |t: &TypedKeys, view: AppView, key: CtKeyEvent| {
             let mut app = App::new(t.app.config.clone());
             app.set_terminal_keys(t.app.auto_test.terminal_keys());
             app.view = view;
             command_for_event(&key, &app, &mut HeldKeyFilter::default(), Instant::now())
         };
-        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
         t.app.view = AppView::Rollover;
         let (dashboard, oem) = (AppView::Dashboard, AppView::OemKeys);
         assert_eq!(command(&t, dashboard, legacy_shift('R')), Command::ResetAll);
@@ -2743,7 +2770,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn digits_typed_with_shift_on_azerty_switch_views() {
-        let mut t = Terminal::new(InputSource::TerminalWithRelease, "fr");
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "fr");
         for (c, view) in [('é', 1), ('"', 2), ('à', 9)] {
             t.tap(kitty_shift(c));
             assert_eq!(t.app.view.index(), view, "Shift+{c}");
