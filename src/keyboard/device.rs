@@ -167,8 +167,8 @@ pub struct InputPath {
     /// Which keyboard each key that is down is on
     pub held_on: HashMap<KeyCode, String>,
     /// The keyboard under test: the one most presses of the auto test's sweep
-    /// came from, or of all typing without one (see
-    /// [`InputPath::main_keyboard`])
+    /// came from, without a sweep of its other steps, without those of all
+    /// typing (see [`InputPath::main_keyboard`])
     pub tested: Option<KeyboardId>,
     /// Keys pressed on some keyboard, but not on the one under test: on
     /// another half of it, or in the sweep on any
@@ -176,12 +176,14 @@ pub struct InputPath {
     /// Keys pressed only on keyboards that had no part in the sweep, which
     /// says nothing about the one under test
     pub foreign: HashSet<KeyCode>,
+    /// Presses on those keyboards outside the sweep, of any key
+    pub foreign_presses: HashMap<KeyCode, u32>,
     /// Presses on each keyboard since the auto test ended
     pub after_run: Vec<KeyboardUse>,
-    /// The latest press of the sweep on a keyboard that had a part in it
+    /// The latest press of the sweep on the keyboard under test or a part of
+    /// it, not on one that only a few keys were tried on
     pub sweep_last_press: Option<(KeyCode, Instant)>,
-    /// When a key was last pressed on the keyboard under test, or first after
-    /// the sweep
+    /// When a key was last pressed on the same, or first after the sweep
     pub last_press: Option<Instant>,
 }
 
