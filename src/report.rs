@@ -414,14 +414,16 @@ impl KeyCoverage {
                     ..SectionEntry::default()
                 };
                 for key in &plan.keys {
+                    // (On a layout nobody knows, a press may have been taken
+                    // for a key that the findings say cannot be checked)
                     let list = if missing.contains(key) {
                         &mut entry.missing
+                    } else if !auto_test.can_report(*key) {
+                        &mut entry.not_checkable
                     } else if pressed.contains(key)
                         || (auto_test.verified_keys().contains(key) && !unproven.contains(key))
                     {
                         &mut entry.registered
-                    } else if !auto_test.can_report(*key) {
-                        &mut entry.not_checkable
                     } else if unconfirmed.contains(key) {
                         &mut entry.unconfirmed
                     } else {
@@ -942,10 +944,15 @@ impl SessionReport {
 
     /// How each step of the auto test went.
     fn auto_test_rows(&self) -> Vec<ResultEntry> {
+        let steps = self.auto_test.steps.iter();
         let state = match self.auto_test.state.as_str() {
-            "not_run" => "not run",
-            "aborted" => "stopped before the end",
-            state => state,
+            "not_run" => "not run".to_string(),
+            "aborted" => "stopped before the end".to_string(),
+            "complete" => match steps.filter(|s| s.outcome == "skipped").count() {
+                0 => "complete".to_string(),
+                n => format!("over, {n} step(s) skipped"),
+            },
+            state => state.to_string(),
         };
         let mut rows = vec![ResultEntry::new("Auto test", state, "info")];
         rows.extend(

@@ -103,24 +103,32 @@ impl LayoutNames {
     /// Greece, Canada), ANSI is assumed: pressing the ISO key corrects that,
     /// while nothing would correct the other mistake.
     fn physical_layout(&self) -> KeyboardLayout {
-        const ISO: &[&str] = &[
-            "gb", "uk", "ie", "de", "at", "ch", "fr", "be", "es", "latam", "it", "pt", "dk", "no",
-            "se", "fi", "is", "fo", "ee", "hu", "si", "hr", "rs", "ba", "me", "mk", "al", "sk",
-            "cz", "tr", "mt",
-        ];
         let first = self.layouts.first().map(String::as_str).unwrap_or("");
-        let country = first.split(':').next().unwrap_or("");
         let model = self.model.as_str();
-        match country {
-            "jp" => KeyboardLayout::Jis,
-            "br" => KeyboardLayout::Abnt2,
-            "kr" => KeyboardLayout::Ks,
-            c if ISO.contains(&c) => KeyboardLayout::Iso,
+        match usual_layout(first) {
+            Some(layout) => layout,
             _ if model.contains("jp") || model.contains("jis") => KeyboardLayout::Jis,
             _ if model.contains("abnt2") => KeyboardLayout::Abnt2,
             _ if model.contains("102") || model.contains("iso") => KeyboardLayout::Iso,
             _ => KeyboardLayout::Ansi,
         }
+    }
+}
+
+/// The physical layout most keyboards for the xkb layout `id` have, unless
+/// that is ANSI or both are common.
+pub fn usual_layout(id: &str) -> Option<KeyboardLayout> {
+    const ISO: &[&str] = &[
+        "gb", "uk", "ie", "de", "at", "ch", "fr", "be", "es", "latam", "it", "pt", "dk", "no",
+        "se", "fi", "is", "fo", "ee", "hu", "si", "hr", "rs", "ba", "me", "mk", "al", "sk", "cz",
+        "tr", "mt",
+    ];
+    match id.split(':').next().unwrap_or("") {
+        "jp" => Some(KeyboardLayout::Jis),
+        "br" => Some(KeyboardLayout::Abnt2),
+        "kr" => Some(KeyboardLayout::Ks),
+        country if ISO.contains(&country) => Some(KeyboardLayout::Iso),
+        _ => None,
     }
 }
 

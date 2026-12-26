@@ -227,8 +227,8 @@ the same, so the sweep asks for each of them again.
 
 The sweep works by section (main block, function row, navigation keys, arrow
 keys, numpad), so it fits a full-size board, a TKL, a 60% or a laptop as well
-as a standalone numpad or macro pad. You do not have to say what you have:
-once you press a third of the keys of a section, the whole section is
+as a standalone numpad. You do not have to say which of these you have: once
+you press a third of the keys of a section, the whole section is
 checked, and a section you never touched is listed as not tested instead of
 as dead. The sweep ends by itself 10 s after the last key when every section
 you started is complete, or when only keys are left that many keyboards do
@@ -243,8 +243,8 @@ stricter: then every section that size has must work, and one that does
 nothing at all is a finding. If F1-F12 send media keys instead, hold Fn or
 turn Fn Lock on for the sweep.
 
-**Do set the size for a keyboard smaller than 60%, half of a split keyboard or
-a one-handed keypad.** Otherwise the keys it does not have are listed in a
+**Do set the size for a keyboard smaller than 60%, half of a split keyboard, a
+macro pad or a one-handed keypad.** Otherwise the keys it does not have are listed in a
 warning, which names the size to choose.
 
 | `--size` | Keyboard |

@@ -255,6 +255,9 @@ fn check_args(args: impl IntoIterator<Item = String>) -> std::result::Result<Vec
                 .to_string(),
         );
     }
+    if has("--preset") && !checked.iter().any(|a| a.starts_with("--mapper")) {
+        return Err("--preset: only works with --mapper or --mapper-install".to_string());
+    }
     Ok(checked)
 }
 
@@ -1887,7 +1890,9 @@ mod tests {
         let drawn = |app: &mut App| {
             let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
             terminal.draw(|frame| draw(frame, app)).unwrap();
-            terminal.backend().to_string()
+            let screen = terminal.backend().to_string();
+            // (Without the status bar, where the clock goes on)
+            screen.trim_end().rsplit_once('\n').unwrap().0.to_string()
         };
         let mut app = App::default();
         app.view = AppView::Help;
@@ -2669,13 +2674,13 @@ mod tests {
                 .map(|(k, _)| k.0)
                 .collect()
         };
+        let ago = |ms| Instant::now() - Duration::from_millis(ms);
         // A jammed J, then Ctrl+R in the Sticky view to re-check it
         let mut app = App::default();
         app.set_input_source(InputSource::Evdev);
         app.view = AppView::Stickiness;
-        let now = Instant::now();
-        app.process_event(&evdev(J, Press, now - Duration::from_secs(5)));
-        app.process_event(&evdev(CTRL, Press, now - Duration::from_millis(300)));
+        app.process_event(&evdev(J, Press, ago(5000)));
+        app.process_event(&evdev(CTRL, Press, ago(300)));
         reset(&mut app);
         assert_eq!(stuck(&app), vec![J]);
 
@@ -2684,7 +2689,7 @@ mod tests {
         let mut app = App::default();
         app.set_input_source(InputSource::Evdev);
         app.view = AppView::Stickiness;
-        app.process_event(&evdev(CTRL, Press, now - Duration::from_secs(5)));
+        app.process_event(&evdev(CTRL, Press, ago(5000)));
         reset(&mut app);
         assert_eq!(stuck(&app), vec![CTRL]);
 
@@ -2692,8 +2697,8 @@ mod tests {
         let mut app = App::default();
         app.set_input_source(InputSource::Evdev);
         app.view = AppView::Rollover;
-        app.process_event(&evdev(30, Press, now - Duration::from_millis(800)));
-        app.process_event(&evdev(CTRL, Press, now - Duration::from_millis(300)));
+        app.process_event(&evdev(30, Press, ago(800)));
+        app.process_event(&evdev(CTRL, Press, ago(300)));
         reset(&mut app);
         assert_eq!(app.rollover_test.peak_summary(), "1");
     }
@@ -3107,6 +3112,8 @@ mod tests {
             ("--device --auto", "--device"),
             ("--mapper --preset", "--preset"),
             ("--preset=--mapper", "--preset"),
+            // The keyboard would be tested without the mapping
+            ("--preset asus-g14", "--mapper"),
         ] {
             let message = options(line).expect_err(line);
             assert!(message.contains(named), "{line}: {message}");
@@ -3133,7 +3140,9 @@ mod tests {
             found += 1;
             let alone = options(word);
             let with_value = options(&format!("{word} x"));
-            assert!(alone.is_ok() || with_value.is_ok(), "{word}: {alone:?}");
+            let for_mapper = options(&format!("--mapper {word} x"));
+            let accepted = alone.is_ok() || with_value.is_ok() || for_mapper.is_ok();
+            assert!(accepted, "{word}: {alone:?}");
         }
         assert!(found > 20, "{found}");
         assert!(options("--auto-test").is_ok());

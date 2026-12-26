@@ -379,7 +379,18 @@ impl TerminalKeys {
             self.stray = None;
         }
         match self.legends.iter().position(|l| self.fits(l, c, modifiers)) {
-            Some(0) => {}
+            Some(0) => {
+                if let Some(i) = self.switched_to(c) {
+                    let telling: Vec<char> = self.with_shift_only_here(i).collect();
+                    let legend = self.legends.remove(i);
+                    self.legends.insert(0, legend);
+                    for typed in &mut self.typed {
+                        if telling.contains(&typed.c) {
+                            typed.legend = legend;
+                        }
+                    }
+                }
+            }
             // (What AltGr types says nothing: it is not in the tables)
             Some(i) if !modifiers.contains(ALTGR) => {
                 let legend = self.legends.remove(i);
@@ -394,6 +405,38 @@ impl TerminalKeys {
             _ => {}
         }
         before != (self.legends[0], self.stray)
+    }
+
+    /// The layout set that is in use now, although what it types is on the
+    /// one that was in use for certain as well: the keys are pressed one by
+    /// one, so two symbols that take Shift there, but not here, show that it
+    /// was switched. (Only where the terminal does not report Shift.)
+    fn switched_to(&self, c: char) -> Option<usize> {
+        (1..self.legends.len()).find(|i| {
+            let mut before = self.with_shift_only_here(*i);
+            self.kind == TerminalKind::PressOnly
+                && self.takes_shift_only_here(*i, c)
+                && before.any(|typed| typed != c)
+                && self.was_in_use(self.legends[0])
+        })
+    }
+
+    /// The symbols typed that take Shift on the layout in use, but not on
+    /// the one at `other`.
+    fn with_shift_only_here(&self, other: usize) -> impl Iterator<Item = char> + '_ {
+        let typed = self.typed.iter().filter(|t| t.legend == self.legends[0]);
+        let symbols = typed.map(|t| t.c);
+        symbols.filter(move |c| self.takes_shift_only_here(other, *c))
+    }
+
+    fn takes_shift_only_here(&self, other: usize, c: char) -> bool {
+        let with_shift = |l: &Legend| {
+            let key = l.key_for_char(c, None)?;
+            l.chars(key).map(|(plain, _)| plain != c)
+        };
+        !c.is_alphabetic()
+            && with_shift(self.legends[0]) == Some(true)
+            && with_shift(self.legends[other]) == Some(false)
     }
 
     /// The keys of the characters typed, as the layout is known by now.

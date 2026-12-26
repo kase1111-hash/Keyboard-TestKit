@@ -57,7 +57,7 @@ mod terminal;
 pub mod evdev_listener;
 
 pub use coverage::{key_plan, FormFactor, KeySection, SectionPlan};
-pub use detect::SystemKeyboard;
+pub use detect::{usual_layout, SystemKeyboard};
 pub use device::{
     main_keyboard, InputPath, KeySource, KeyboardId, KeyboardUse, Link, NoRawInput, PressKind,
     SourceWatch,

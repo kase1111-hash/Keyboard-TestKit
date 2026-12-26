@@ -299,12 +299,21 @@ into ranked findings with advice.
   of one hand is taken for a smaller keyboard (sizes `auto` and `60`; `40` for
   a missing hand): one warning names the keys and the size to choose. Letters
   and other keys that every size has stay Critical
+- A keyboard of unknown size on which a third of a numpad registered, but no
+  letter, no F key and at most six keys of the main block, is a numpad of its
+  own: the main block is not judged. A pad without NumLock and without `/ * - +`
+  is taken for a macro pad: one warning names the size to choose
 - With a size chosen, arrow keys or a main block that do nothing are a
   warning. A function row that does nothing is Info on a laptop, or when at
   least two media, brightness or vendor keys (not volume) registered instead
 - On full size and TKL, Print Screen, Scroll Lock and Pause may be missing
   together, or the last two; Insert, Scroll Lock or Pause missing alone is a
-  warning; any other gap is a dead key
+  warning, as is NumLock on a numpad of its own; any other gap is a dead key.
+  On a keyboard of unknown size a gap in the navigation block is one only once
+  Insert and Scroll Lock or Pause have registered and no more than one of the
+  six keys around Home is missing
+- Without a function row (fewer than a third of the F keys) the grave key may
+  be missing, but not on a built-in keyboard, which sends media keys instead
 - Silence is not a dead keyboard: a sweep that times out after 20 s without
   any key, with more than 5 keys and more than a tenth of them missing, is a
   "Connection" warning. Only a key within 20 s after the sweep shows that the
@@ -320,9 +329,11 @@ into ranked findings with advice.
   or of all four modifiers is named as a special key; any other may be two
   fingers, and the user is asked to press each key by itself
 - Keys pressed on a second keyboard during the run are a warning ("Two
-  keyboards"), except for commands (Ctrl and up to four letters), whose keys
-  do not count as registered. One used only after the run is information. The
-  keyboard under test is the one most presses of the sweep came from
+  keyboards"), except for commands (Ctrl and up to four letters) and for fewer
+  than ten keys that all registered on the keyboard under test as well. Such a
+  keyboard vouches for no key, and keys that only came from it do not count as
+  registered. One used only after the run is information. The keyboard under
+  test is the one most presses of the sweep came from
 - Dead keys behind a virtual keyboard (a key remapper) are warnings: the
   remapper may have swallowed them
 

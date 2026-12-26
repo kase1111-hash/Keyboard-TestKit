@@ -538,6 +538,11 @@ impl Config {
     /// (a file that does not parse, values that were clamped) for the user.
     pub fn load_reporting() -> ConfigLoad {
         match config_path() {
+            // Nothing saved yet
+            Ok(path) if !path.exists() => ConfigLoad {
+                path: Some(path),
+                ..ConfigLoad::default()
+            },
             Ok(path) => Self::load_reporting_from(&path),
             Err(e) => ConfigLoad {
                 error: Some(e.to_string()),
@@ -546,14 +551,15 @@ impl Config {
         }
     }
 
-    /// [`Config::load_reporting`] for a specific file. A missing file gives
-    /// the defaults without a note.
+    /// [`Config::load_reporting`] for the file the user named. If it is
+    /// missing, its name may be mistyped.
     pub fn load_reporting_from(path: &Path) -> ConfigLoad {
         let mut load = ConfigLoad {
             path: Some(path.to_path_buf()),
             ..ConfigLoad::default()
         };
         if !path.exists() {
+            load.error = Some("no such file".to_string());
             return load;
         }
         let parsed = fs::read_to_string(path)
@@ -1244,9 +1250,10 @@ show_notifications = true
         assert_eq!(load.adjusted.len(), 1);
         assert!(load.notes()[0].contains("ui.refresh_rate_hz = 0"));
 
-        // A missing file is the defaults, nothing to report
+        // A name that is mistyped is not passed over, and can be saved to
         let load = Config::load_reporting_from(&temp_path("missing"));
-        assert!(load.error.is_none() && load.notes().is_empty());
+        assert!(load.notes()[0].contains("defaults in effect (no such file)"));
+        assert!(!load.unreadable());
     }
 
     #[test]

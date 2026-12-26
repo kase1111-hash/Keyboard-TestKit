@@ -184,14 +184,21 @@ impl SectionPlan {
         let gone = |keys: &[u16]| keys.iter().all(|k| missing.contains(&KeyCode(*k)));
         let edit_keys_gone = missing.iter().filter(|k| EDIT_KEYS.contains(&k.0)).count();
         // (Where Home need not be there, no key of the block tells anything
-        // about another)
-        let whole_block = self.section == KeySection::Navigation && !self.may_lack.contains(&HOME);
+        // about another, unless Insert and Scroll Lock or Pause show that a
+        // keyboard of unknown size has the whole block)
+        let has = |key: KeyCode| self.keys.contains(&key) && !missing.contains(&key);
+        let shown_whole = self.may_lack.contains(&DELETE)
+            && has(INSERT)
+            && (has(SCROLL_LOCK) || has(PAUSE))
+            && edit_keys_gone <= 1;
+        let whole_block = self.section == KeySection::Navigation
+            && (shown_whole || !self.may_lack.contains(&HOME));
         let lacks = |key: KeyCode| {
             !whole_block
                 || match key.0 {
                     99 => gone(&SYSTEM_KEYS),
                     70 | 119 => gone(&[70, 119]) || !missing.contains(&PRINT_SCREEN),
-                    _ => edit_keys_gone == 1,
+                    _ => key == INSERT && edit_keys_gone == 1,
                 }
         };
         let may_lack = |k: &KeyCode| self.may_lack.contains(k) && lacks(*k);
@@ -203,7 +210,8 @@ const ESC: KeyCode = KeyCode(1);
 const GRAVE: KeyCode = KeyCode(41);
 const CAPS_LOCK: KeyCode = KeyCode(58);
 const MENU: KeyCode = KeyCode(127);
-const DELETE: KeyCode = KeyCode(111);
+/// Even laptops without any other key of the navigation block have it.
+pub const DELETE: KeyCode = KeyCode(111);
 const HOME: KeyCode = KeyCode(102);
 const PRINT_SCREEN: KeyCode = KeyCode(99);
 /// Not on every full-size keyboard: some have an Fn key there.
@@ -516,7 +524,12 @@ mod tests {
             [110, 102, 99]
         );
         assert_eq!(lacked(FormFactor::Compact75, &[111]), [0; 0]);
-        assert_eq!(lacked(FormFactor::Auto, &[111, 99]), [111, 99]);
+        assert_eq!(lacked(FormFactor::Auto, &[110, 111, 99]), [110, 111, 99]);
+        // ... but one with Insert and Pause has all of them
+        assert_eq!(lacked(FormFactor::Auto, &[111]), [0; 0]);
+        assert_eq!(lacked(FormFactor::Auto, &[110]), [110]);
+        assert_eq!(lacked(FormFactor::Auto, &[119]), [119]);
+        assert_eq!(lacked(FormFactor::Auto, &[102, 107]), [102, 107]);
     }
 
     #[test]

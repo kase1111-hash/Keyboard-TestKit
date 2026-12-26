@@ -41,7 +41,7 @@ use super::{
 use crate::keyboard::chord::{Chord, ChordDetector};
 use crate::keyboard::coverage::{
     is_letter, key_plan, may_be_absent, reading_order, replaces_function_key, section_of,
-    smaller_size, FormFactor, KeySection, SectionPlan, INSERT, PAUSE, SCROLL_LOCK,
+    smaller_size, FormFactor, KeySection, SectionPlan, DELETE, INSERT, PAUSE, SCROLL_LOCK,
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
@@ -271,6 +271,10 @@ impl StepKind {
 
 /// How long the idle step listens for phantom input.
 pub const IDLE_DURATION: Duration = Duration::from_secs(3);
+/// How long after the idle check a key pressed in it may come up and still be
+/// a keystroke rather than a key that stays down: a terminal without releases
+/// takes most of a second to tell.
+const IDLE_TAIL: Duration = Duration::from_secs(1);
 /// A hold this long (or longer) satisfies the hold step.
 pub const MIN_HOLD: Duration = Duration::from_millis(800);
 /// How long the rapid-tap step records after the first press.
@@ -435,6 +439,8 @@ pub struct AutoTest {
     size: FormFactor,
     /// The layout the plan is for, if it is only a guess
     guessed_layout: Option<KeyboardLayout>,
+    /// The keyboard being swept is built in (see [`AutoTest::set_built_in`])
+    built_in: bool,
     /// Keys of the sections the keyboard is known to have that the input
     /// source can report: what the sweep waits for
     expected_keys: Vec<KeyCode>,
@@ -515,6 +521,7 @@ impl AutoTest {
             plan: key_plan(KeyboardLayout::Ansi, false, FormFactor::Auto),
             size: FormFactor::Auto,
             guessed_layout: None,
+            built_in: false,
             expected_keys: Vec::new(),
             seen_keys: HashSet::new(),
             command_keys: HashSet::new(),
@@ -587,8 +594,8 @@ impl AutoTest {
     }
 
     /// Keys that presses were taken for, but that may not be the ones that were
-    /// pressed: from before it showed which layout is in use, or because
-    /// another key types the same.
+    /// pressed: from before it showed which layout is in use, because it is
+    /// none that is set, or because another key types the same.
     pub fn unproven_keys(&self) -> Vec<KeyCode> {
         if self.input_source == InputSource::Evdev {
             return Vec::new();
@@ -596,6 +603,12 @@ impl AutoTest {
         let mut keys = self.terminal_keys.misplaced_keys();
         keys.retain(|key| !self.seen_keys.contains(key));
         keys.extend(self.terminal_keys.twin_keys());
+        // On a layout that turned out to be another one `-` is anywhere (a
+        // pad's list is for the user to compare)
+        if self.terminal_keys.stray_char().is_some() && self.size != FormFactor::Pad {
+            let typed = self.terminal_keys.typed_keys().into_iter();
+            keys.extend(typed.filter(|key| !self.can_report(*key)));
+        }
         keys
     }
 
@@ -635,6 +648,12 @@ impl AutoTest {
     /// name the key it may have left out.
     pub fn set_guessed_layout(&mut self, layout: Option<KeyboardLayout>) {
         self.guessed_layout = layout;
+    }
+
+    /// Say whether the keyboard being swept is a laptop's own: that has a
+    /// function row, even if only its media keys arrive.
+    pub fn set_built_in(&mut self, built_in: bool) {
+        self.built_in = built_in;
     }
 
     /// Set a plain list of keys to check, all on a keyboard known to have
@@ -721,10 +740,16 @@ impl AutoTest {
         let apple_jis = [122, 123]
             .iter()
             .any(|k| self.seen_keys.contains(&KeyCode(*k)));
-        // Without a function row, Esc usually sits where the grave key is
-        let no_function_row = self.plan.iter().any(|s| {
-            s.section == KeySection::FunctionRow && !s.expected && !self.section_started(s)
-        });
+        // Without a function row, Esc usually sits where the grave key is. A few
+        // F keys may be on a layer
+        let no_function_row = !self.built_in
+            && self.plan.iter().any(|s| {
+                let seen = s.keys.iter().filter(|k| self.seen_keys.contains(k));
+                s.section == KeySection::FunctionRow
+                    && !s.expected
+                    && seen.count() * 3 < s.keys.len()
+            });
+        let numpad_alone = self.numpad_alone();
         self.plan
             .iter()
             .map(|plan| {
@@ -745,11 +770,13 @@ impl AutoTest {
                 let (may_lack, required) = missing.iter().partition(|k| {
                     lacked.contains(k)
                         || (no_function_row && **k == GRAVE)
+                        || (numpad_alone && **k == keymap::KEY_NUMLOCK)
                         || (apple_jis && matches!(k.0, 92..=94))
                 });
                 SectionCoverage {
                     section: plan.section,
                     expected: plan.expected,
+                    doubtful: numpad_alone && plan.section == KeySection::Main,
                     checkable: checkable.len(),
                     verified: checkable.len() - missing.len(),
                     required,
@@ -918,6 +945,30 @@ impl AutoTest {
             .filter(|k| !self.seen_keys.contains(k))
             .copied()
             .collect()
+    }
+
+    /// Whether the keyboard of unknown size is a numpad of its own, as it
+    /// looks so far: a third of a numpad was pressed, and of the main block
+    /// only a few keys that numpads have too (Esc, Tab, Backspace), if any,
+    /// and no F key.
+    fn numpad_alone(&self) -> bool {
+        /// Keys besides those of the numpad
+        const FEW: usize = 6;
+        let seen = |section| {
+            let plan = self.plan.iter().find(|s| s.section == section);
+            let keys = plan.map(|s| self.reportable(s)).unwrap_or_default();
+            let seen = keys.iter().filter(|k| self.seen_keys.contains(k)).count();
+            (seen, keys.len())
+        };
+        let (numpad, all) = seen(KeySection::Numpad);
+        self.size == FormFactor::Auto
+            && numpad > 0
+            && numpad * 3 >= all
+            && seen(KeySection::Main).0 <= FEW
+            && !self
+                .seen_keys
+                .iter()
+                .any(|k| is_letter(*k) || section_of(*k) == KeySection::FunctionRow)
     }
 
     /// Whether the sweep ran its course and found keys but no letter among
@@ -1256,7 +1307,7 @@ impl AutoTest {
             if section.required.is_empty() {
                 continue;
             }
-            if section.verified > 0 && (section.expected || section.swept()) {
+            if section.verified > 0 && (section.expected || section.swept()) && !section.doubtful {
                 return None;
             }
             if section.verified > 0 || section.expected {
@@ -1334,6 +1385,18 @@ impl AutoTest {
         match event.event_type {
             KeyEventType::Press => self.presses_during_run += 1,
             KeyEventType::Release => self.releases_seen = true,
+        }
+
+        // A key pressed as the idle check ended: the user began the sweep a
+        // moment early, and has let go now.
+        if step == StepKind::Sweep
+            && event.event_type == KeyEventType::Release
+            && keys_left_down(&self.phantom_events).contains(&event.key)
+            && self
+                .step_started
+                .is_some_and(|start| event.timestamp < start + IDLE_TAIL)
+        {
+            self.phantom_events.push((event.key, event.event_type));
         }
 
         // Likewise the evdev copy of the Ctrl+N that skipped the previous
@@ -1759,6 +1822,12 @@ impl AutoTest {
                     .about(other_keys.iter().copied()),
                 );
             }
+            let late: Vec<KeyCode> = coverage
+                .iter()
+                .flat_map(|c| c.required.iter().chain(&c.may_lack))
+                .copied()
+                .filter(|k| registered.contains(k))
+                .collect();
             // These did not register themselves, but they are not dead for
             // certain either
             let mut borrowed = Vec::new();
@@ -1785,6 +1854,7 @@ impl AutoTest {
                     others_seen: !other_keys.is_empty() || !self.sweep_chords.is_empty(),
                     seen: &self.seen_keys,
                     registered: &registered,
+                    late: &late,
                     keys: &self.terminal_keys,
                     input: ctx.input,
                     main,
@@ -2434,23 +2504,36 @@ impl AutoTest {
             .collect()
     }
 
+    /// How a run with these `findings` is shown: that there are none is good
+    /// news only once every step ran and keys were checked.
+    pub fn verdict_status(&self, findings: &[Finding]) -> ResultStatus {
+        let tested =
+            self.is_complete() && self.checked_keys() > 0 && self.skipped_steps().is_empty();
+        match issues_status(findings) {
+            ResultStatus::Ok if !tested => ResultStatus::Info,
+            status => status,
+        }
+    }
+
     /// The verdict on a complete run without issues: what it covers.
     pub fn clean_run_summary(&self) -> String {
         let verified = self.checked_keys();
         let skipped = self.skipped_steps();
-        if verified == 0 {
-            // Every key skipped, or none that could be checked: the run says
-            // nothing about the keys
-            return "Auto test complete: no issues detected, but no key was checked in the sweep"
-                .to_string();
-        }
         if !skipped.is_empty() {
             let steps: Vec<&str> = skipped.iter().map(StepKind::title).collect();
+            let checked = match verified {
+                0 => "No issues detected, but no key was checked in the sweep, and".to_string(),
+                n => format!("No issues detected in the {n} keys checked, but"),
+            };
             return format!(
-                "No issues detected in the {verified} keys checked, but the test is not complete: \
-                 skipped {}",
+                "{checked} the test is not complete: skipped {}",
                 steps.join(", ")
             );
+        }
+        if verified == 0 {
+            // None that could be checked: the run says nothing about the keys
+            return "Auto test complete: no issues detected, but no key was checked in the sweep"
+                .to_string();
         }
         format!("Auto test complete: no issues detected in the {verified} keys checked")
     }
@@ -2493,7 +2576,9 @@ impl AutoTest {
                     .step_deadline(step)
                     .map(|d| d.saturating_duration_since(Instant::now()))
                     .unwrap_or_default()
-                    .as_secs();
+                    // (There is something left until the step ends)
+                    .as_millis()
+                    .div_ceil(1000);
                 rows.push(TestResult::info(
                     "Progress",
                     format!(
@@ -2567,12 +2652,12 @@ impl AutoTest {
             }
             AutoTestState::Complete | AutoTestState::Aborted => {
                 let issues = findings.iter().filter(|f| f.is_issue()).count();
-                let label = if self.state == AutoTestState::Complete {
-                    "Complete"
-                } else {
-                    "Aborted"
+                let label = match self.skipped_steps().len() {
+                    _ if self.state == AutoTestState::Aborted => "Aborted".to_string(),
+                    0 => "Complete".to_string(),
+                    n => format!("Over, {n} step(s) skipped,"),
                 };
-                let status = issues_status(findings);
+                let status = self.verdict_status(findings);
                 let duration = match (self.started_at, self.finished_at) {
                     (Some(s), Some(f)) => f.saturating_duration_since(s).as_secs(),
                     _ => 0,
@@ -2632,6 +2717,9 @@ pub struct SectionCoverage {
     /// The keyboard is known to have the section, even without a key of it
     /// having registered
     pub expected: bool,
+    /// It looks as if the keyboard had no such section after all: the main
+    /// block of a numpad
+    pub doubtful: bool,
     /// Keys of it the input source can report
     pub checkable: usize,
     /// Keys of it that registered
@@ -2660,8 +2748,12 @@ impl SectionCoverage {
     /// the key the view names for that). With more to go they had just not
     /// come to them, as with a whole row after the last key `seen`.
     fn given_up(&self, missing: &[KeyCode], by_choice: bool, seen: &HashSet<KeyCode>) -> bool {
-        /// Keys in a row
-        const ROW: usize = 12;
+        // Keys in a row: fewer where most of the section may be missing (40%)
+        let row = if self.may_lack.len() * 3 > self.checkable {
+            7
+        } else {
+            12
+        };
         let last = missing.iter().map(|k| reading_order(*k)).max();
         let went_past = || {
             let in_section = seen.iter().filter(|k| section_of(**k) == self.section);
@@ -2671,8 +2763,8 @@ impl SectionCoverage {
             && (missing.len() <= self.a_few()
                 || (by_choice
                     && self.listed()
-                    && self.verified * 2 > self.checkable
-                    && (missing.len() < ROW || went_past())))
+                    && self.verified > self.required.len()
+                    && (missing.len() < row || went_past())))
     }
 
     /// How many missing keys are few for a section of this size.
@@ -2723,13 +2815,14 @@ pub fn expected_keys_for_layout(layout: KeyboardLayout) -> Vec<KeyCode> {
 /// its absence from a sweep is mentioned, but is no issue. Caps Lock and the
 /// left Windows key are on nearly every keyboard (a 40% one has no room for
 /// Caps Lock), and so is Insert where there is a whole navigation block, and
-/// Scroll Lock where there is Pause: a missing one of those is an issue
-/// (worded as a condition). `missing` are all that are.
+/// Scroll Lock where there is Pause, and NumLock on a numpad of its own: a
+/// missing one of those is an issue (worded as a condition). `missing` are all
+/// that are.
 fn absence_is_normal(key: KeyCode, size: FormFactor, missing: &[KeyCode]) -> bool {
     let whole_block = matches!(size, FormFactor::Full | FormFactor::Tkl);
     match key {
         CAPS_LOCK => size == FormFactor::Compact40,
-        keymap::KEY_LSUPER => false,
+        keymap::KEY_LSUPER | keymap::KEY_NUMLOCK => false,
         INSERT => !whole_block,
         SCROLL_LOCK => !whole_block || missing.contains(&PAUSE),
         PAUSE => !whole_block || missing.contains(&SCROLL_LOCK),
@@ -2755,6 +2848,8 @@ struct Sweep<'a> {
     /// Keys that did register, though not as a press in the sweep: they were
     /// down throughout, or came later
     registered: &'a HashSet<KeyCode>,
+    /// Those of them that the sweep asked for, by section
+    late: &'a [KeyCode],
     /// Whether a terminal's characters tell for certain which digit and
     /// punctuation keys they came from
     /// Which keys the terminal's characters stand for, as far as known
@@ -2767,6 +2862,15 @@ struct Sweep<'a> {
     /// The sweep was stopped because a keyboard went away
     keyboard_gone: bool,
 }
+
+/// NumLock and `/ * - +`: a macro pad that sends digits has none of them.
+const NUMPAD_OPERATORS: [KeyCode; 5] = [
+    KeyCode(69),
+    KeyCode(98),
+    KeyCode(55),
+    KeyCode(74),
+    KeyCode(78),
+];
 
 /// Findings on the sweep: keys that never registered, and what was checked.
 ///
@@ -2787,6 +2891,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         others_seen,
         seen,
         registered,
+        late,
         keys,
         input,
         main,
@@ -2884,13 +2989,13 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     if let Some(silence) = silence.filter(|s| !s.broken) {
         let missing: Vec<KeyCode> = coverage
             .iter()
-            .filter(|c| c.expected || c.verified > 0)
+            .filter(|c| (c.expected || c.verified > 0) && !c.doubtful)
             .flat_map(|c| alive(&c.required))
             .collect();
         if !missing.is_empty() {
-            findings.push(went_silent_finding(&silence, &missing, main));
+            findings.push(went_silent_finding(&silence, &missing, main, size));
         }
-        findings.push(coverage_finding(coverage, verified, &[]));
+        findings.push(coverage_finding(coverage, verified, &[], late));
         return findings;
     }
 
@@ -2910,6 +3015,18 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     let main_swept = coverage
         .iter()
         .any(|c| c.section == KeySection::Main && swept(c));
+    // The keys that a pad with digits does without, but no numpad
+    let numpad = |c: &&SectionCoverage| c.section == KeySection::Numpad && c.swept();
+    let numpad = coverage.iter().find(numpad);
+    let digits_only = numpad.is_some_and(|c| {
+        let missing = |k| c.required.contains(k) || c.may_lack.contains(k);
+        NUMPAD_OPERATORS.iter().all(missing)
+    });
+    // What it is if it has no main block
+    let smallest = match numpad {
+        Some(_) if !digits_only => FormFactor::Numpad,
+        _ => FormFactor::Pad,
+    };
     let mut dead = Vec::new();
     // Those and the ones that registered only after the sweep
     let mut missed: Vec<KeyCode> = Vec::new();
@@ -2919,6 +3036,10 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     let mut judged = Vec::new();
     for section in coverage {
         if section.verified == 0 && !section.expected {
+            // The one key of the block that nearly every laptop has
+            if section.section == KeySection::Navigation && laptop && !cut_short {
+                unusual.extend(alive(&[DELETE]));
+            }
             continue;
         }
         let required = alive(&section.required);
@@ -2938,7 +3059,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
                 .all(|c| alive(&c.required).is_empty());
         let mut judge = |severity, missing: &[KeyCode]| {
             judged.push(section.section);
-            findings.push(section_finding(severity, section, missing, size));
+            findings.push(section_finding(severity, section, missing, size, smallest));
         };
         // (When the keyboard went away the user had not left anything)
         let given_up = !keyboard_gone && section.given_up(&required, by_choice, seen);
@@ -2963,7 +3084,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             } else if section.expected {
                 // On a keyboard of unknown size a main block nobody touched
                 // means a numpad or a macro pad
-                if section.verified == 0 && size_unknown {
+                if (section.verified == 0 && size_unknown) || section.doubtful {
                     Severity::Info
                 } else {
                     Severity::Warning
@@ -2997,7 +3118,11 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             });
             // (A digit that arrives after the sweep may be on a layer, or
             // from another keyboard: it makes no larger one of this)
+            let only_numpad = coverage
+                .iter()
+                .all(|c| c.verified == 0 || c.section == KeySection::Numpad);
             let smaller = smaller_size(&missed)
+                .or_else(|| (only_numpad && digits_only).then(|| (FormFactor::Pad, missed.clone())))
                 .filter(|(smaller, _)| {
                     let chosen_too_large = match size {
                         FormFactor::Auto | FormFactor::Compact60 => {
@@ -3031,7 +3156,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         if !common.is_empty() {
             findings.push(
                 Finding::new(
-                    if cut_short {
+                    if outcome == StepOutcome::Aborted {
                         Severity::Info
                     } else {
                         Severity::Warning
@@ -3102,7 +3227,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         );
         findings.push(not_reached_finding(title, keys));
     }
-    findings.push(coverage_finding(coverage, verified, &judged));
+    findings.push(coverage_finding(coverage, verified, &judged, late));
     findings
 }
 
@@ -3158,12 +3283,14 @@ fn pad_finding(source: InputSource, keys: &[KeyCode], chords: &[Chord]) -> Findi
 }
 
 /// A section of which nothing registered, or so little that the user may not
-/// have gone through it: `missing` are the keys that did not.
+/// have gone through it: `missing` are the keys that did not. `smallest` is
+/// the size to choose if there is no main block.
 fn section_finding(
     severity: Severity,
     section: &SectionCoverage,
     missing: &[KeyCode],
     size: FormFactor,
+    smallest: FormFactor,
 ) -> Finding {
     let mut advice = String::new();
     if section.section == KeySection::FunctionRow {
@@ -3186,7 +3313,7 @@ fn section_finding(
     advice.push_str(&match size {
         FormFactor::Auto if section.section == KeySection::Main => format!(
             " If your keyboard does not have them, choose its size under Settings: {}.",
-            size_to_choose(FormFactor::Pad)
+            size_to_choose(smallest)
         ),
         FormFactor::Auto => {
             " If your keyboard does not have them, choose its size under Settings.".to_string()
@@ -3227,8 +3354,8 @@ fn small_keyboard_finding(
          keyboard has these keys and you pressed them, they are dead: look for spill damage or a \
          loose cable inside.",
         if smaller == FormFactor::Pad {
-            "A one-handed keypad, half of a split keyboard or a very small one does not have \
-             these keys."
+            "A macro pad, a one-handed keypad, half of a split keyboard or a very small one does \
+             not have these keys."
         } else {
             "Keyboards of about 40% do not have these keys, or have them on a layer."
         },
@@ -3265,6 +3392,10 @@ fn common_keys_advice(keys: &[KeyCode]) -> String {
         (INSERT, "Some keyboards have an Fn key in place of Insert. "),
         (SCROLL_LOCK, "Some keyboards have no Scroll Lock. "),
         (PAUSE, "Some keyboards have no Pause key. "),
+        (
+            keymap::KEY_NUMLOCK,
+            "Some numpads of their own have no NumLock key. ",
+        ),
     ] {
         if keys.contains(&key) {
             advice.push_str(why);
@@ -3288,7 +3419,9 @@ struct Silence {
 
 /// Whether so few keys are missing that the switches are the likely reason.
 fn few_missing(coverage: &[SectionCoverage], held_down: &HashSet<KeyCode>) -> bool {
-    let known = coverage.iter().filter(|c| c.expected || c.verified > 0);
+    let known = coverage
+        .iter()
+        .filter(|c| (c.expected || c.verified > 0) && !c.doubtful);
     let (missing, checkable) = known.fold((0, 0), |(missing, checkable), c| {
         let required = c.required.iter().filter(|k| !held_down.contains(k)).count();
         (missing + required, checkable + c.checkable)
@@ -3303,7 +3436,14 @@ fn went_silent_finding(
     silence: &Silence,
     missing: &[KeyCode],
     main: Option<&KeyboardUse>,
+    size: FormFactor,
 ) -> Finding {
+    // The user may also have been through all keys of a small one
+    let smaller = if size == FormFactor::Auto {
+        " If it does not have these keys, choose its size under Settings first."
+    } else {
+        ""
+    };
     let from = match main.filter(|_| silence.others_heard) {
         Some(main) => format!(" from {}", main.id.name),
         None => String::new(),
@@ -3330,7 +3470,7 @@ fn went_silent_finding(
         format!("Not checked: {}", key_list(missing.iter().copied())),
         format!(
             "If you went on pressing keys, the keyboard lost its connection or power: \
-             {advice}. Then run the auto test again."
+             {advice}. Then run the auto test again.{smaller}"
         ),
     )
 }
@@ -3519,10 +3659,19 @@ fn terminal_missing_findings(
     let is_letter = |k: KeyCode| matches!(k.0, 16..=25 | 30..=38 | 44..=50);
     let (layout_known, letters_known) = (keys.layout_known(), keys.letters_known());
     let other_fits = keys.other_fits();
+    // The dotless i of a Turkish layout is on no other. Where something typed
+    // shows that the layout in use is another one, that key types the i.
+    let foreign = !keys.unplaced().0.is_empty();
+    let typed_as_us = |k: KeyCode| {
+        let (legend, us) = (keys.legend(), Legend::us().chars(k));
+        let own = legend.chars(k).is_some_and(|(c, _)| !c.is_ascii());
+        let there = us.and_then(|(c, _)| legend.key_for_char(c, None));
+        foreign && own && there.is_some_and(|key| keys.typed_keys().contains(&key))
+    };
     let (definite, mut uncertain): (Vec<KeyCode>, Vec<KeyCode>) =
         missing.into_iter().partition(|k| {
             let reported = if is_letter(*k) {
-                letters_known
+                letters_known && !typed_as_us(*k)
             } else {
                 reported_on_any_layout(*k) || (layout_known && reported_on_a_known_layout(*k))
             };
@@ -3658,6 +3807,7 @@ fn coverage_finding(
     coverage: &[SectionCoverage],
     verified: usize,
     judged: &[KeySection],
+    late: &[KeyCode],
 ) -> Finding {
     let (tested, untested): (Vec<_>, Vec<_>) = coverage
         .iter()
@@ -3673,6 +3823,12 @@ fn coverage_finding(
     } else {
         format!("Registered: {}.", counts.join(", "))
     };
+    if !late.is_empty() {
+        detail.push_str(&format!(
+            " Registered as well, but not in the sweep: {}.",
+            key_list(late.iter().copied())
+        ));
+    }
     let mut advice = String::new();
     if !names.is_empty() {
         let names = names.join(", ");
@@ -4605,6 +4761,39 @@ mod tests {
         assert!(f.title.starts_with("2 event(s)"));
     }
 
+    #[test]
+    fn a_key_pressed_as_the_idle_check_ends_is_not_stuck() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        for source in [InputSource::Evdev, InputSource::TerminalPressOnly] {
+            let severity = |key: u16, down: u64, up: Option<u64>| {
+                let mut t = AutoTest::new(source);
+                t.start_at(t0);
+                let key = KeyCode(key);
+                t.process_event(&KeyEvent::new(key, KeyEventType::Press, at(down), 0));
+                t.tick_at(t0 + IDLE_DURATION);
+                assert_eq!(t.current_step(), Some(StepKind::Sweep));
+                if let Some(up) = up {
+                    t.process_event(&KeyEvent::new(key, KeyEventType::Release, at(up), 0));
+                }
+                let parts = ctx_parts();
+                let findings = t.analyze(&ctx!(parts));
+                let mut findings = findings.iter();
+                findings
+                    .find(|f| f.category == "Phantom input")
+                    .map(|f| f.severity)
+            };
+            // Up after the usual 90 ms, or when a terminal without releases
+            // has waited for more, or read late
+            for (down, up) in [(2950, 3040), (2700, 3450), (2900, 2990)] {
+                assert_eq!(severity(1, down, Some(up)), Some(Severity::Warning));
+            }
+            // Jammed, for good or until the user got to it
+            assert_eq!(severity(1, 1000, None), Some(Severity::Critical));
+            assert_eq!(severity(1, 1000, Some(9000)), Some(Severity::Critical));
+        }
+    }
+
     /// Findings of a run whose idle step saw `events`, then ran its course.
     fn idle_findings(events: &[(u16, KeyEventType)]) -> Vec<Finding> {
         let mut t = AutoTest::new(InputSource::Evdev);
@@ -5020,7 +5209,14 @@ mod tests {
         let row = status(t.results(&[warning]));
         assert_eq!(row.status, ResultStatus::Warning);
         assert!(row.value.contains("1 issue(s)"), "{}", row.value);
-        assert_eq!(status(t.results(&[])).status, ResultStatus::Ok);
+        // Nothing found is no good news in a run that was cut short
+        assert_eq!(status(t.results(&[])).status, ResultStatus::Info);
+        let (mut t, t0) = run_at_step(InputSource::Evdev, StepKind::RapidTap);
+        t.skip_step_at(t0);
+        let row = status(t.results(&[]));
+        assert_eq!(row.status, ResultStatus::Info);
+        assert!(row.value.starts_with("Over, 5 step(s) skipped"), "{row:?}");
+        assert!(t.clean_run_summary().contains("not complete"));
     }
 
     /// Start a run and skip ahead to `step`, with no keys expected in the sweep.
@@ -6384,14 +6580,7 @@ mod tests {
                     .filter(|f| f.keys.contains(&KeyCode(dead)))
                     .collect();
                 assert_eq!(named.len(), 1, "{dead} {setting:?}: {findings:?}");
-                // Which navigation keys a keyboard has is only known when
-                // its size was set
-                let expected = if dead == 104 && setting == FormFactor::Auto {
-                    Severity::Info
-                } else {
-                    Severity::Critical
-                };
-                assert_eq!(named[0].severity, expected, "{dead} {setting:?}");
+                assert_eq!(named[0].severity, Severity::Critical, "{dead} {setting:?}");
             }
         }
     }
@@ -7526,6 +7715,131 @@ mod tests {
 
         fn codes(finding: &Finding) -> Vec<u16> {
             sorted(finding.keys.iter().map(|k| k.0))
+        }
+
+        #[test]
+        fn a_numpad_of_its_own_is_judged_without_the_main_block() {
+            let numpad = keys_of(ANSI, F::Numpad);
+            // Many have Esc, Tab and Backspace too, a few no NumLock
+            let more = [&[1, 15, 14][..], &numpad].concat();
+            for size in [F::Auto, F::Numpad] {
+                let findings = sweep_and_go_on(size, &without(&more, &[69]));
+                let found = issues(&findings);
+                assert_eq!(found.len(), 1, "{findings:#?}");
+                assert_eq!(found[0].severity, Severity::Warning);
+                assert_eq!(codes(found[0]), [69]);
+                assert!(found[0].advice.contains("no NumLock"), "{found:?}");
+            }
+            for keys in [&numpad, &more] {
+                let (mut t, findings, waited) = sweep((ANSI, F::Auto), keys);
+                assert!(issues(&findings).is_empty(), "{findings:#?}");
+                assert!(waited <= SWEEP_GRACE, "{waited:?}");
+                assert!(naming(&findings, 30).advice.contains("--size numpad"));
+                assert!(issues(&go_on(&mut t, 71)).is_empty());
+                // A dead key is one, whether or not the user goes on at once
+                let (mut t, findings, _) = sweep((ANSI, F::Auto), &without(keys, &[77]));
+                for findings in [findings, go_on(&mut t, 71)] {
+                    assert_eq!(critical(&findings), [77], "{findings:#?}");
+                    assert_eq!(issues(&findings).len(), 1, "{findings:#?}");
+                }
+            }
+            // Silent from the middle on
+            let (_, findings, _) = sweep((ANSI, F::Auto), &more[..12]);
+            assert_eq!(issues(&findings)[0].category, "Connection");
+            assert!(issues(&findings)[0].title.contains("with 8 still"));
+            assert!(issues(&findings)[0].advice.contains("choose its size"));
+            // One with F keys has a main block
+            let findings = sweep_and_go_on(F::Auto, &[&more[..], &FUNCTION_ROW].concat());
+            assert_eq!(naming(&findings, 30).severity, Severity::Warning);
+        }
+
+        #[test]
+        fn a_gap_in_a_whole_navigation_block_is_a_dead_key_on_any_setting() {
+            let block = [&EDIT_KEYS[..], &SYSTEM_KEYS].concat();
+            let rest = without(&keys_of(ANSI, F::Tkl), &block);
+            let with = |keys: &[u16]| [&rest[..], keys].concat();
+            for dead in [111u16, 102, 107, 104, 109, 99] {
+                let keys = with(&without(&block, &[dead]));
+                let (t, ..) = sweep((ANSI, F::Auto), &keys);
+                assert_eq!(t.outcome_of(StepKind::Sweep), Some(StepOutcome::TimedOut));
+                assert_eq!(critical(&sweep_and_go_on(F::Auto, &keys)), [dead]);
+                assert_eq!(codes(issues(&ctrl_n(F::Auto, &keys))[0]), [dead]);
+            }
+            for healthy in [
+                &block[..],
+                &EDIT_KEYS,
+                &[&EDIT_KEYS[..], &[99]].concat(),
+                &without(&block, &[110]),
+                // Laptops with the others on Fn and the arrows
+                &[99, 119, 110, 111],
+                &[99, 119, 110, 111, 102, 107],
+                // 75% and 96%
+                &[99, 119, 111, 102, 107, 104, 109],
+                &[110, 111, 104, 109],
+            ] {
+                let (_, findings, waited) = sweep((ANSI, F::Auto), &with(healthy));
+                assert!(issues(&findings).is_empty(), "{healthy:?}: {findings:#?}");
+                assert!(waited <= SWEEP_SETTLE, "{waited:?}");
+            }
+        }
+
+        #[test]
+        fn a_few_f_keys_on_a_layer_do_not_give_a_small_keyboard_a_grave_key() {
+            for f_keys in [&FUNCTION_ROW[..1], &FUNCTION_ROW[..3], &[]] {
+                let keys = without(&keys_of(ANSI, F::Compact65), &[41]);
+                let findings = sweep_and_go_on(F::Auto, &[&keys[..], f_keys].concat());
+                assert!(issues(&findings).is_empty(), "{f_keys:?}: {findings:#?}");
+            }
+            // One with a function row has it
+            let findings = sweep_and_go_on(F::Auto, &without(&keys_of(ANSI, F::Tkl), &[41]));
+            assert_eq!(critical(&findings), [41]);
+        }
+
+        #[test]
+        fn a_dead_row_of_a_forty_is_told_from_a_row_not_come_to() {
+            // Row by row, without arrows and most punctuation
+            let rows = (15..=25).chain([14, 1]).chain(30..=38).chain([28, 42]);
+            let keys: Vec<u16> = rows.chain(44..=50).chain([29, 125, 56, 57]).collect();
+            for row in [16..=25, 30..=38] {
+                let row: Vec<u16> = row.collect();
+                let findings = ctrl_n(F::Compact40, &without(&keys, &row));
+                let found = issues(&findings);
+                assert_eq!(found.len(), 1, "{findings:#?}");
+                assert_eq!(found[0].severity, Severity::Warning);
+                assert_eq!(codes(found[0]), row);
+            }
+            for pressed in 13..=24 {
+                let findings = ctrl_n(F::Compact40, &keys[..pressed]);
+                assert!(issues(&findings).is_empty(), "{pressed}: {findings:#?}");
+            }
+        }
+
+        #[test]
+        fn a_laptop_without_any_navigation_key_is_told_of_delete() {
+            let keys = keys_of(ANSI, F::Laptop);
+            let findings = sweep_and_go_on(F::Laptop, &keys);
+            assert!(
+                !findings.iter().any(|f| f.keys.contains(&KeyCode(111))),
+                "{keys:?}"
+            );
+            let block = [&EDIT_KEYS[..], &SYSTEM_KEYS].concat();
+            let findings = sweep_and_go_on(F::Laptop, &without(&keys, &block));
+            assert!(issues(&findings).is_empty(), "{findings:#?}");
+            assert_eq!(codes(naming(&findings, 111)), [111]);
+        }
+
+        #[test]
+        fn a_second_dead_key_makes_no_less_of_caps_lock() {
+            let keys = keys_of(ANSI, F::Tkl);
+            for common in [58, 125, 110] {
+                // P or an arrow key is dead too
+                for other in [25, 103] {
+                    let findings = ctrl_n(F::Tkl, &without(&keys, &[common, other]));
+                    for key in [common, other] {
+                        assert_eq!(naming(&findings, key).severity, Severity::Warning);
+                    }
+                }
+            }
         }
 
         // --- Left with Ctrl+N ----------------------------------------------
@@ -8707,6 +9021,36 @@ mod tests {
     }
 
     #[test]
+    fn keys_traced_on_a_layout_that_does_not_fit_are_not_registered() {
+        let remote = InputPath {
+            remote: true,
+            ..InputPath::default()
+        };
+        for source in TERMINALS {
+            for typed_on in ["de", "fr"] {
+                let (legends, mut trust) = layouts(&["us"], &[]);
+                trust.guessed = true;
+                let typed = press_all(&board_of(typed_on), &[], false);
+                let run = sweep_through_terminal(source, (legends, trust), &remote, &typed);
+                // What a finding calls not checkable is not registered
+                let not_checked = run
+                    .findings
+                    .iter()
+                    .filter(|f| f.category == "Not checked")
+                    .flat_map(|f| &f.keys);
+                let not_checked: Vec<u16> = not_checked.map(|k| k.0).collect();
+                assert!(not_checked.contains(&12), "{not_checked:?}");
+                let registered = run.report.sections.iter().flat_map(|s| &s.registered);
+                let both: Vec<&str> = registered
+                    .filter(|k| not_checked.contains(&k.code))
+                    .map(|k| k.name.as_str())
+                    .collect();
+                assert!(both.is_empty(), "{typed_on}, {source:?}: {both:?}");
+            }
+        }
+    }
+
+    #[test]
     fn over_ssh_the_layout_of_the_server_proves_no_key_dead() {
         let remote = InputPath {
             remote: true,
@@ -9113,5 +9457,69 @@ mod tests {
         let run = sweep_through_terminal(source, system, &InputPath::default(), &typed);
         assert!(run.test.untraced_row().is_none());
         assert_eq!(run.missing(true), [32]);
+    }
+
+    #[test]
+    fn the_i_of_a_turkish_server_accuses_no_other_keyboard() {
+        let source = InputSource::TerminalPressOnly;
+        let remote = InputPath {
+            remote: true,
+            ..InputPath::default()
+        };
+        let sweep = |typed_on: &str, dead: &[u16]| {
+            let (legends, mut trust) = layouts(&["tr"], &[]);
+            trust.guessed = true;
+            let typed = press_all(&board_of(typed_on), dead, false);
+            sweep_through_terminal(source, (legends, trust), &remote, &typed)
+        };
+        for typed_on in ["us", "gb", "tr"] {
+            assert_eq!(sweep(typed_on, &[]).missing(true), [0_u16; 0], "{typed_on}");
+            assert_eq!(sweep(typed_on, &[23]).missing(true), [23], "{typed_on}");
+        }
+    }
+
+    #[test]
+    fn the_report_counts_no_key_the_findings_call_uncheckable() {
+        for source in TERMINALS {
+            for typed_on in ["de", "fr"] {
+                let (legends, mut trust) = layouts(&["us"], &[]);
+                trust.guessed = true;
+                let typed = press_all(&board_of(typed_on), &[], false);
+                let input = InputPath::default();
+                let run = sweep_through_terminal(source, (legends, trust), &input, &typed);
+                let sections = run.report.sections.iter();
+                let registered: usize = sections.map(|s| s.registered.len()).sum();
+                assert_eq!(registered, run.test.checked_keys(), "{typed_on} {source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_layout_switched_back_to_us_in_the_sweep_is_noticed() {
+        // Caps Lock switches it, after the top rows of a US keyboard. What is
+        // still missing is pressed once more.
+        for other in ["de", "fr", "it", "es", "se"] {
+            let press = |on: &str, keys: &[u16]| -> String {
+                let on = board_of(on).into_iter();
+                let on = on.filter(|(key, _, _)| keys.contains(&key.0));
+                on.map(|(_, plain, _)| plain)
+                    .filter(|c| !"´^¨`~ ".contains(*c))
+                    .collect()
+            };
+            let top: Vec<u16> = (2..=13).chain(16..=27).chain([43]).collect();
+            let rest: Vec<u16> = (30..=40).chain(44..=53).collect();
+            let typed = press(other, &top) + &press("us", &rest);
+            let sweep = |typed: &str| {
+                let system = layouts(&["us", other], &[]);
+                let input = InputPath::default();
+                sweep_through_terminal(InputSource::TerminalPressOnly, system, &input, typed)
+            };
+            let run = sweep(&typed);
+            let again: Vec<u16> = (run.missing(true).into_iter())
+                .chain(run.missing(false))
+                .collect();
+            let run = sweep(&(typed + &press("us", &again)));
+            assert_eq!(run.missing(true), [0_u16; 0], "{other}");
+        }
     }
 }

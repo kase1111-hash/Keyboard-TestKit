@@ -8,17 +8,17 @@ use crate::config::{
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
-    key_name, key_plan, FormFactor, InputPath, KeyCode, KeyEvent, KeyEventType, KeySource,
-    KeyboardId, KeyboardState, KeyboardUse, LayoutTrust, Legend, Link, NoRawInput, PressKind,
-    SystemKeyboard, TerminalKeys,
+    key_name, key_plan, usual_layout, FormFactor, InputPath, KeyCode, KeyEvent, KeyEventType,
+    KeySource, KeyboardId, KeyboardState, KeyboardUse, LayoutTrust, Legend, Link, NoRawInput,
+    PressKind, SystemKeyboard, TerminalKeys,
 };
 use crate::report::{
     AutoTestInfo, DeviceEntry, FindingEntry, KeyCoverage, KeyboardInfo, ReportInput, SessionReport,
 };
 use crate::tests::{
-    issues_status, AnalysisContext, AutoTest, AutoTestState, EventTimingTest, Finding,
-    HoldReleaseTest, InputSource, KeyboardTest, OemKeyTest, PollingRateTest, ResultStatus,
-    RolloverTest, ShortcutTest, StepKind, StickinessTest, TestResult, VirtualKeyboardTest,
+    AnalysisContext, AutoTest, AutoTestState, EventTimingTest, Finding, HoldReleaseTest,
+    InputSource, KeyboardTest, OemKeyTest, PollingRateTest, RolloverTest, ShortcutTest, StepKind,
+    StickinessTest, TestResult, VirtualKeyboardTest,
 };
 use crate::ui::theme::ThemeColors;
 use crate::ui::widgets::{Scroll, SettingsItem};
@@ -107,6 +107,16 @@ struct TypedKeys {
 /// finding out whether anything still arrives.
 const PART_OF_KEYBOARD: usize = 10;
 
+/// The keys of the commands in a run: Ctrl with N, C, D or U.
+const COMMAND_KEYS: [KeyCode; 6] = [
+    KeyCode(29),
+    KeyCode(97),
+    KeyCode(49),
+    KeyCode(46),
+    KeyCode(32),
+    KeyCode(22),
+];
+
 /// What was typed on one keyboard.
 #[derive(Debug)]
 struct TypedOn {
@@ -150,11 +160,6 @@ impl TypedOn {
     /// Whether `key` registered on the keyboard.
     fn has(&self, key: &KeyCode) -> bool {
         self.keys.contains(key) || self.down.contains(key)
-    }
-
-    /// Whether the keyboard had a part in the sweep.
-    fn swept(&self) -> bool {
-        Self::tested_with(&self.sweep_keys)
     }
 
     /// Whether the keyboard had a part in the run.
@@ -231,20 +236,54 @@ impl TypedKeys {
         }
     }
 
+    /// The keyboards that had a part in the sweep, the one most presses came
+    /// from first.
+    fn swept(&self) -> Vec<&TypedOn> {
+        let having = |test: fn(&HashSet<KeyCode>) -> bool| -> Vec<&TypedOn> {
+            let keyboards = self.keyboards.iter();
+            keyboards.filter(|k| test(&k.sweep_keys)).collect()
+        };
+        let mut swept = having(TypedOn::tested_with);
+        if swept.is_empty() {
+            // A small pad may have Ctrl and a few letters, too
+            swept = having(|keys| keys.iter().any(|k| !COMMAND_KEYS.contains(k)));
+        }
+        swept.sort_by_key(|k| std::cmp::Reverse(k.sweep_presses));
+        // A few keys that the first one has as well are no part of the sweep:
+        // they were brushed, or pressed to see whether anything arrives
+        if let Some(main) = swept.first().copied() {
+            swept.retain(|k| {
+                k.id == main.id
+                    || k.sweep_keys.len() >= PART_OF_KEYBOARD
+                    || k.sweep_keys.iter().any(|key| !main.has(key))
+            });
+        }
+        swept
+    }
+
     /// Keys of the sweep that only arrived in commands, given on a keyboard
     /// with no part in it.
     fn command_keys(&self) -> HashSet<KeyCode> {
-        let swept = || self.keyboards.iter().filter(|k| k.swept());
-        if swept().next().is_none() {
+        // (With the sweep skipped, the ones the other steps were done on)
+        let mut under_test = self.swept();
+        if under_test.is_empty() {
+            under_test = self.keyboards.iter().filter(|k| k.in_run()).collect();
+        }
+        if under_test.is_empty() {
             return HashSet::new();
         }
         self.keyboards
             .iter()
-            .filter(|k| !k.swept())
             .flat_map(|k| &k.sweep_keys)
-            .filter(|key| !swept().any(|k| k.has(key)))
+            .filter(|key| !under_test.iter().any(|k| k.has(key)))
             .copied()
             .collect()
+    }
+
+    /// Whether most presses of the sweep came from a built-in keyboard.
+    fn swept_built_in(&self) -> bool {
+        let main = self.keyboards.iter().rev().max_by_key(|k| k.sweep_presses);
+        main.is_some_and(|k| k.sweep_presses > 0 && k.id.link == Link::Internal)
     }
 
     /// Work out which keyboard is under test and what the others say.
@@ -254,11 +293,12 @@ impl TypedKeys {
     /// keys. What is typed later on any other (a laptop's, to give a command
     /// with a key that is dead on the one under test) changes no verdict.
     fn describe(&self, run: &AutoTest, path: &mut InputPath) {
-        let swept: Vec<&TypedOn> = self.keyboards.iter().filter(|k| k.swept()).collect();
+        let swept = self.swept();
+        let has_swept = |k: &TypedOn| swept.iter().any(|s| s.id == k.id);
         // (The first of several with as many. Without a sweep it is the one
         // the other steps were done on, if any were.)
         let all = || self.keyboards.iter().rev();
-        let main = swept.iter().rev().copied().max_by_key(|k| k.sweep_presses);
+        let main = swept.first().copied();
         let main = main
             .or_else(|| {
                 all()
@@ -267,8 +307,9 @@ impl TypedKeys {
             })
             .or_else(|| all().max_by_key(|k| k.presses));
         path.tested = main.map(|k| k.id.clone());
-        let in_run = main.is_some_and(|k| k.in_run());
-        let commanding = |k: &&TypedOn| in_run && !k.run_keys.is_empty() && !k.in_run();
+        let in_run = !swept.is_empty() || main.is_some_and(|k| k.in_run());
+        let commanding =
+            |k: &&TypedOn| in_run && !k.run_keys.is_empty() && !k.in_run() && !has_swept(k);
         path.commanding = self
             .keyboards
             .iter()
@@ -280,8 +321,12 @@ impl TypedKeys {
         path.foreign_presses.clear();
         path.elsewhere.clear();
         for typed in &self.keyboards {
-            if !swept.is_empty() && !typed.swept() {
-                let answered = |k: &KeyCode| swept.iter().any(|t| t.has(k));
+            let commands = path.commanding.contains(&typed.id);
+            if commands || (!swept.is_empty() && !has_swept(typed)) {
+                let answered = |k: &KeyCode| {
+                    swept.iter().any(|t| t.has(k))
+                        || (swept.is_empty() && main.is_some_and(|main| main.has(k)))
+                };
                 let keys = typed.keys.union(&typed.down);
                 path.foreign.extend(keys.filter(|k| !answered(k)));
                 for (key, presses) in &typed.other_presses {
@@ -289,10 +334,14 @@ impl TypedKeys {
                 }
             }
             let on_main = |k: &KeyCode| main.is_some_and(|main| main.has(k));
-            if typed.swept() || run.state() == AutoTestState::Idle {
+            if has_swept(typed) || run.state() == AutoTestState::Idle {
                 path.elsewhere
                     .extend(typed.keys.iter().filter(|k| !on_main(k)));
-            } else if swept.is_empty() {
+                if has_swept(typed) {
+                    path.elsewhere
+                        .extend(typed.down.iter().filter(|k| !on_main(k)));
+                }
+            } else if swept.is_empty() && !path.commanding.contains(&typed.id) {
                 path.elsewhere
                     .extend(typed.sweep_keys.iter().filter(|k| !on_main(k)));
             }
@@ -306,7 +355,7 @@ impl TypedKeys {
             .iter()
             .filter(|k| {
                 main.is_some_and(|main| main.id == k.id)
-                    || (k.swept() && k.sweep_keys.len() >= PART_OF_KEYBOARD)
+                    || (has_swept(k) && k.sweep_keys.len() >= PART_OF_KEYBOARD)
             })
             .collect();
         path.sweep_last_press = parts
@@ -737,7 +786,7 @@ impl App {
             .keyboard
             .layout
             .layout()
-            .unwrap_or(self.system_keyboard.layout);
+            .unwrap_or(self.guessed_layout());
         self.legend().activate();
         self.update_key_plan();
         // What the keys pressed since the last reset showed still holds
@@ -751,6 +800,11 @@ impl App {
         for key in pressed {
             self.learn_layout(key);
         }
+    }
+
+    /// The layout the keyboard has going by its legend, or else by the system.
+    fn guessed_layout(&self) -> KeyboardLayout {
+        usual_layout(self.legend().id()).unwrap_or(self.system_keyboard.layout)
     }
 
     /// The legend key names follow: the one set, or that of the layout typed
@@ -820,7 +874,7 @@ impl App {
             return;
         }
         if self.legend() != before {
-            self.legend().activate();
+            self.apply_keyboard_config();
         }
         if let (true, Some(c), Some(advice)) =
             (fitted, keys.stray_char(), self.auto_test.layout_advice())
@@ -863,8 +917,10 @@ impl App {
         let name = self.keyboard_layout.name();
         if self.config.keyboard.layout.layout().is_some() {
             name.to_string()
-        } else if self.keyboard_layout != self.system_keyboard.layout {
+        } else if self.keyboard_layout != self.guessed_layout() {
             format!("{name}, from the keys pressed")
+        } else if self.keyboard_layout != self.system_keyboard.layout {
+            format!("{name}, guessed from the key labels (change it in Settings)")
         } else if self.system_keyboard.configured {
             let system = match self.input_path.remote {
                 true => "the language of the computer you are connected to",
@@ -880,8 +936,10 @@ impl App {
     fn layout_source(&self) -> &'static str {
         if self.config.keyboard.layout.layout().is_some() {
             "chosen by the user"
-        } else if self.keyboard_layout != self.system_keyboard.layout {
+        } else if self.keyboard_layout != self.guessed_layout() {
             "worked out from the keys pressed"
+        } else if self.keyboard_layout != self.system_keyboard.layout {
+            "guessed from the key labels"
         } else if self.system_keyboard.configured {
             match self.input_path.remote {
                 true => "guessed from the language of the computer connected to",
@@ -960,7 +1018,7 @@ impl App {
         // Until the terminal's listener says more
         self.layout_shared = false;
         if self.legend() != before {
-            self.legend().activate();
+            self.apply_keyboard_config();
         }
         self.auto_test.set_input_source(source);
         // The manual views must not show results the source cannot measure
@@ -1068,7 +1126,11 @@ impl App {
                 let keyboard = source.keyboard.clone();
                 self.typed_on.down_on.insert(source.key, keyboard);
             }
-            if source.kind == PressKind::FoundDown {
+            // The key that asked for the run or the reset, read after it: its
+            // press is not counted, but it was down on this keyboard
+            let late = source.kind == PressKind::Pressed
+                && self.typed_on.since.is_some_and(|since| source.at < since);
+            if source.kind == PressKind::FoundDown || late {
                 let typed = self.typed_on.on(&source.keyboard, source.at);
                 typed.down.insert(source.key);
             }
@@ -1241,9 +1303,10 @@ impl App {
             }
         }
         self.auto_test.process_event(event);
-        if self.auto_test.current_step() == Some(StepKind::Sweep) {
+        if self.auto_test.is_running() {
             let commands = self.typed_on.command_keys();
             self.auto_test.set_command_keys(commands);
+            self.auto_test.set_built_in(self.typed_on.swept_built_in());
         }
 
         // Update shortcut overlay if a new shortcut was just detected
@@ -1831,10 +1894,7 @@ impl App {
         // Warnings are worded as conditions (a sleeping wireless keyboard, a
         // key the laptop does not have): only a Critical finding is red. And
         // no issue is good news only once the keys were checked.
-        let issue_status = match issues_status(&self.findings) {
-            ResultStatus::Ok if !complete || checked == 0 || skipped > 0 => ResultStatus::Info,
-            status => status,
-        };
+        let issue_status = self.auto_test.verdict_status(&self.findings);
         let mut results = vec![TestResult::new(
             "Issues Found",
             if self.auto_test.is_running() {
@@ -2276,6 +2336,7 @@ impl Default for App {
 mod tests {
     use super::*;
     use crate::keyboard::{main_keyboard, KeyCode, KeyEvent, KeyEventType};
+    use crate::tests::ResultStatus;
     use crate::tests::{KeyboardTest, Severity};
     use std::time::Instant;
 
@@ -3589,6 +3650,22 @@ mod tests {
     }
 
     #[test]
+    fn a_laptop_has_the_grave_key_though_its_f_row_sends_media_keys() {
+        let laptop = keyboard("Laptop", Link::Internal);
+        let usb = keyboard("Anne Pro 2", Link::Usb);
+        for (swept, dead) in [(&laptop, &[41][..]), (&usb, &[])] {
+            let (mut app, at) = sweeping_app();
+            for key in [224, 225, 190] {
+                app.process_hotkey(&event_at(key, KeyEventType::Press, at));
+            }
+            let at = type_on(&mut app, swept, &SIXTY, at);
+            end_run(&mut app, swept, at);
+            assert_eq!(dead_keys(&mut app), codes(dead));
+            assert_eq!(app.issue_count(), dead.len());
+        }
+    }
+
+    #[test]
     fn a_dead_key_stays_dead_when_it_is_pressed_on_another_keyboard() {
         let usb = keyboard("Keychron V3", Link::Usb);
         let laptop = keyboard("AT Translated Set 2 keyboard", Link::Internal);
@@ -3745,6 +3822,96 @@ mod tests {
         };
         assert_eq!(names(&main.missing), [37, 49], "{main:?}");
         assert!(!names(&main.registered).contains(&49), "{main:?}");
+    }
+
+    #[test]
+    fn a_sweep_skipped_from_another_keyboard_does_not_mix_two() {
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &laptop, &[29, 49], at);
+        app.skip_auto_step();
+        type_on(&mut app, &usb, &[16, 17, 18, 30, 31, 32], at);
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        let two = found(&mut app, "Two keyboards");
+        assert!(two.is_empty(), "{two:?}");
+        // Its keys count for no keyboard
+        assert!(app.auto_test.verified_keys().is_empty());
+        let report = app.generate_report();
+        let registered = &report.keys.sections[0].registered;
+        assert!(!registered.iter().any(|k| [29, 49].contains(&k.code)));
+    }
+
+    #[test]
+    fn the_keys_that_start_the_run_on_another_keyboard_do_not_pass_dead_ones() {
+        // A or Shift is dead, so the run is started with those of the laptop.
+        // The terminal may deliver the A before the device is read
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        let sweep_after_start_on = |starter: &KeyboardId, late: bool| {
+            let mut config = Config::default();
+            config.keyboard.layout = crate::keyboard::LayoutChoice::Ansi;
+            config.keyboard.legends = "us".into();
+            let mut app = App::new(config);
+            app.set_input_source(InputSource::Evdev);
+            let down = |app: &mut App, key, at| {
+                app.note_key_sources(&[source_of(starter, key, at, PressKind::Pressed)]);
+                app.process_event(&event_at(key, KeyEventType::Press, at));
+            };
+            down(&mut app, 42, Instant::now());
+            let a_down = Instant::now();
+            if late {
+                app.start_auto_test();
+                down(&mut app, 30, a_down);
+            } else {
+                down(&mut app, 30, a_down);
+                app.start_auto_test();
+            }
+            for key in [30, 42] {
+                app.process_event(&event_at(key, KeyEventType::Release, Instant::now()));
+            }
+            let at = Instant::now() + crate::tests::IDLE_DURATION;
+            app.auto_test.tick_at(at);
+            assert_eq!(app.auto_test.current_step(), Some(StepKind::Sweep));
+            (app, at)
+        };
+        for late in [false, true] {
+            for (dead, name) in [(30, "A"), (42, "LeftShift")] {
+                let (mut app, at) = sweep_after_start_on(&laptop, late);
+                let at = type_on(&mut app, &usb, &all_but(&[dead]), at);
+                app.auto_test.tick_at(at + Duration::from_secs(300));
+                assert_eq!(dead_keys(&mut app), codes(&[dead]), "read late: {late}");
+                let main = &app.generate_report().keys.sections[0];
+                assert!(main.missing.iter().any(|k| k.code == dead), "{main:?}");
+
+                // Nor is an Enter there in the sweep a part in it
+                let (mut app, at) = sweep_after_start_on(&laptop, late);
+                let at = type_on(&mut app, &usb, &all_but(&[dead]), at);
+                let at = type_on(&mut app, &laptop, &[28], at);
+                app.auto_test.tick_at(at + Duration::from_secs(300));
+                assert_eq!(dead_keys(&mut app), codes(&[dead]), "read late: {late}");
+
+                // With one, the laptop answers for its keys
+                let (mut app, at) = sweep_after_start_on(&laptop, late);
+                let at = type_on(&mut app, &usb, &all_but(&[dead]), at);
+                let at = type_on(&mut app, &laptop, &SIXTY[1..13], at);
+                app.auto_test.tick_at(at + Duration::from_secs(300));
+                let two = found(&mut app, "Two keyboards");
+                assert!(two[0].is_issue(), "{two:?}");
+                let missing = format!("Not pressed on Keychron V3: {name}.");
+                assert!(two[0].detail.contains(&missing), "{two:?}");
+            }
+            // No word on a keyboard that works, nor on the A that started it
+            for (starter, passed_over) in [(&laptop, vec![]), (&usb, vec![30])] {
+                let (mut app, at) = sweep_after_start_on(starter, late);
+                let at = type_on(&mut app, &usb, &all_but(&passed_over), at);
+                app.auto_test.tick_at(at + Duration::from_secs(300));
+                app.refresh_findings();
+                assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+            }
+        }
     }
 
     #[test]
@@ -3999,6 +4166,8 @@ mod tests {
                 copilot_on(&mut app, &laptop, at + Duration::from_millis(100));
                 at += Duration::from_secs(1);
             }
+            // (A laptop has the grave key)
+            let at = type_on(&mut app, &laptop, &[41], at);
             let at = type_on(&mut app, &laptop, &all_but(&[42]), at);
             let after = end_run(&mut app, &laptop, at);
             assert!(in_doubt(&mut app), "{:?}", app.findings);
@@ -4120,6 +4289,19 @@ mod tests {
     }
 
     #[test]
+    fn keys_that_came_after_the_sweep_are_named() {
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &all_but(&[18, 37]), at);
+        let after = end_run(&mut app, &usb, at);
+        let detail = |app: &mut App| found(app, "Key coverage")[0].detail.clone();
+        assert!(!detail(&mut app).contains("not in the sweep"));
+        type_on(&mut app, &usb, &[18], after);
+        let detail = detail(&mut app);
+        assert!(detail.contains("not in the sweep: E."), "{detail}");
+    }
+
+    #[test]
     fn a_missing_key_pressed_on_another_keyboard_is_explained() {
         // K was passed over. The same keyboard has another name on its cable.
         let radio = keyboard("K3", Link::Bluetooth);
@@ -4179,6 +4361,40 @@ mod tests {
         let mut app = evdev_app();
         tap(&mut app, PRINT_SCREEN);
         assert_eq!(app.shortcut_test.conflict_count(), 1);
+    }
+
+    #[test]
+    fn a_keyboard_without_a_main_block_is_told_its_size() {
+        const PAD_KEYS: [u16; 17] = [
+            71, 72, 73, 75, 76, 77, 79, 80, 81, 82, 83, 96, 98, 55, 74, 78, 69,
+        ];
+        let usb = keyboard("Numpad", Link::Usb);
+        for (keys, dead, size) in [
+            (&PAD_KEYS[..], None, "--size numpad"),
+            // A pad that sends digits, with and without 0 . Enter
+            (&PAD_KEYS[..9], None, "--size pad"),
+            (&PAD_KEYS[..12], None, "--size pad"),
+            // On a numpad this is dead
+            (&PAD_KEYS[1..], Some(71), "--size numpad"),
+        ] {
+            let (mut app, at) = sweeping_app();
+            let at = type_on(&mut app, &usb, keys, at);
+            let ended = at + Duration::from_secs(300);
+            app.auto_test.tick_at(ended);
+            assert_eq!(app.auto_test.current_step(), Some(StepKind::Hold));
+            type_on(&mut app, &usb, &keys[..1], ended);
+            assert_eq!(
+                dead_keys(&mut app),
+                codes(&dead.into_iter().collect::<Vec<_>>())
+            );
+            let advice: Vec<&Finding> = app
+                .findings
+                .iter()
+                .filter(|f| f.advice.contains("--size "))
+                .collect();
+            assert!(!advice.is_empty());
+            assert!(advice.iter().all(|f| f.advice.contains(size)), "{advice:?}");
+        }
     }
 
     #[test]
@@ -4281,7 +4497,9 @@ mod tests {
     fn over_ssh_the_layout_is_that_of_another_computer() {
         let mut app = App::new(Config::default());
         app.system_keyboard.legends = vec![Legend::for_xkb("de").unwrap()];
+        app.system_keyboard.layout = KeyboardLayout::Iso;
         app.system_keyboard.configured = true;
+        app.apply_keyboard_config();
         assert!(!app.layout_trust().guessed);
         assert!(app.layout_summary().contains("the system language"));
         app.input_path.remote = true;
@@ -4365,5 +4583,105 @@ mod tests {
             assert!(trust.no_table.is_empty(), "{chosen}");
             assert_eq!(trust.guessed, chosen.is_empty());
         }
+    }
+
+    #[test]
+    fn a_key_brushed_on_another_keyboard_does_not_let_it_vouch_for_a_dead_one() {
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        for brushed in [&[][..], &[30], &[57, 57, 57]] {
+            let (mut app, at) = sweeping_app();
+            let at = type_on(&mut app, &usb, &all_but(&[49]), at);
+            let at = type_on(&mut app, &laptop, brushed, at);
+            let after = end_run(&mut app, &usb, at);
+            type_on(&mut app, &laptop, &[29, 49], after);
+            assert_eq!(dead_keys(&mut app), codes(&[49]), "{:?}", app.findings);
+            // The other steps skipped from there, too
+            let (mut app, at) = sweeping_app();
+            let at = type_on(&mut app, &usb, &all_but(&[49]), at);
+            let mut at = type_on(&mut app, &laptop, brushed, at) + Duration::from_secs(300);
+            app.auto_test.tick_at(at);
+            while app.auto_test_running() {
+                at = type_on(&mut app, &laptop, &[29, 49], at);
+                app.skip_auto_step();
+            }
+            assert_eq!(dead_keys(&mut app), codes(&[49]), "{:?}", app.findings);
+            assert_eq!(app.issue_count(), 1, "{:?}", app.findings);
+        }
+        // The dead key itself tried there counts, and it is said where
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &all_but(&[49]), at);
+        let mut at = type_on(&mut app, &laptop, &[49], at) + Duration::from_secs(300);
+        app.auto_test.tick_at(at);
+        while app.auto_test_running() {
+            at = type_on(&mut app, &laptop, &[29, 49], at);
+            app.skip_auto_step();
+        }
+        let two = found(&mut app, "Two keyboards");
+        assert!(two[0].title.ends_with("from Laptop"), "{two:?}");
+    }
+
+    #[test]
+    fn a_pad_with_ctrl_is_the_keyboard_under_test() {
+        let pad = keyboard("Copy pad", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        for keys in [
+            &[29, 46, 47][..],
+            &[29, 46, 29, 47, 29, 45],
+            &[29, 42, 56, 44, 48],
+        ] {
+            for timed_out in [false, true] {
+                let mut config = Config::default();
+                config.keyboard.size = FormFactor::Pad;
+                let mut app = App::new(config);
+                app.set_input_source(InputSource::Evdev);
+                app.start_auto_test();
+                let at = Instant::now() + crate::tests::IDLE_DURATION;
+                app.auto_test.tick_at(at);
+                let mut at = type_on(&mut app, &pad, keys, at);
+                if timed_out {
+                    at += Duration::from_secs(300);
+                    app.auto_test.tick_at(at);
+                }
+                while app.auto_test_running() {
+                    at = type_on(&mut app, &laptop, &[29, 49], at);
+                    app.skip_auto_step();
+                }
+                app.refresh_findings();
+                assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+                let report = app.generate_report();
+                assert_eq!(report.keyboard.devices[0].name, "Copy pad");
+                assert!(!report.keys.other.iter().any(|k| k.code == 49));
+            }
+        }
+    }
+
+    #[test]
+    fn the_layout_typed_on_says_which_keys_to_expect() {
+        for (labels, layout) in [
+            ("de", KeyboardLayout::Iso),
+            ("br", KeyboardLayout::Abnt2),
+            ("jp", KeyboardLayout::Jis),
+            ("us", KeyboardLayout::Ansi),
+        ] {
+            let mut app = App::new(Config::default());
+            app.system_keyboard.legends = vec![Legend::us(), Legend::for_xkb(labels).unwrap()];
+            app.system_keyboard.layout = KeyboardLayout::Ansi;
+            app.system_keyboard.configured = true;
+            app.set_input_source(InputSource::TerminalPressOnly);
+            // Chosen
+            app.config.keyboard.legends = labels.to_string();
+            app.apply_keyboard_config();
+            assert_eq!(app.keyboard_layout, layout, "{labels}");
+            // Shown by what was typed
+            app.config.keyboard.legends.clear();
+            app.apply_keyboard_config();
+            assert_eq!(app.keyboard_layout, KeyboardLayout::Ansi);
+            let typed = Legend::for_xkb(labels).unwrap();
+            let kind = crate::keyboard::TerminalKind::PressOnly;
+            app.set_terminal_keys(&TerminalKeys::new(kind, &[typed, Legend::us()]));
+            assert_eq!(app.keyboard_layout, layout, "{labels}");
+        }
+        Legend::us().activate();
     }
 }

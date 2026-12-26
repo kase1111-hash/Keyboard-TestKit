@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Every keyboard size: the key sweep, the coverage and the drawing cover the function row, navigation keys, arrows and numpad. A section counts once a third of it was pressed, so 60% boards, TKLs, laptops, numpads and macro pads all pass or fail on the keys they have. Sizes `40` and `pad` are for 40% keyboards and for macro pads, one-handed keypads and halves of split keyboards; tested as `auto` or `60`, those get one warning that names the size to choose. `--size`, Settings > Keyboard Size and `keyboard.size` set the size, and then a section that does nothing at all is a finding
+- Every keyboard size: the key sweep, the coverage and the drawing cover the function row, navigation keys, arrows and numpad. A section counts once a third of it was pressed, so 60% boards, TKLs, laptops and numpads all pass or fail on the keys they have. Sizes `40` and `pad` are for 40% keyboards and for macro pads, one-handed keypads and halves of split keyboards; tested as `auto` or `60`, those get one warning that names the size to choose. `--size`, Settings > Keyboard Size and `keyboard.size` set the size, and then a section that does nothing at all is a finding
 - Every physical layout: ANSI, ISO, JIS (Apple's too), ABNT2 and KS, taken from the system and corrected by the keys pressed, or set with `--layout`
 - Keys are named and drawn as they are printed on the keyboard, for about 50 national layouts and some 30 variants (`--legends`, Settings > Key Labels)
 - Terminal input is traced on that layout, too, instead of assuming a US keyboard. Characters on no key of it are listed as "Not traced". F13-F24 and media keys are read with the kitty protocol
@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - evdev-based keyboard listener for improved Linux support
 
 ### Changed
-- An unknown option, a stray word, a missing value, an option given twice, or `--mapper-install` with `--device` ends the program with a message and exit code 2 instead of being ignored. `--help` and `--version` come before everything else, so `--mapper-install --help` installs nothing
+- An unknown option, a stray word, a missing value, an option given twice, `--preset` without the mapper, or `--mapper-install` with `--device` ends the program with a message and exit code 2 instead of being ignored. `--help` and `--version` come before everything else, so `--mapper-install --help` installs nothing
 - The JSON report has a new layout (`schema_version` 2): RFC 3339 time, explanation rows left out, `tests.diagnostics` with titles only, and file names with date and time instead of Unix seconds
 - The polling rate shown is the report interval really found (1000 to 20 Hz). Bluetooth, built-in, PS/2 and virtual keyboards say that they have none
 - The rollover step asks for Q, W, E, A, S and D, keeps open for a second attempt, and passes only on six keys that can block each other. Seven or more keys are NKRO
@@ -86,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keys released while paused stayed down after resuming and were later flagged as stuck
 - The Bounce Window, Polling Duration and Refresh Rate settings never reached the running tests or the main loop, and `refresh_rate_hz = 0` crashed at startup
 - A `config.toml` that could not be parsed was silently replaced by defaults and then overwritten (with the user's key mappings) by Settings > Save; the problem is now shown and the file is kept as `config.toml.bak`. The FN key mode chosen in Settings or with `f` is saved
-- Under `sudo` (the documented way to get evdev) the app read and saved root's config instead of the user's; it now uses the invoking user's config, and `--config <path>` selects a file explicitly
+- Under `sudo` (the documented way to get evdev) the app read and saved root's config instead of the user's; it now uses the invoking user's config, and `--config <path>` selects a file explicitly, and says so if there is none
 - The OEM key mapper ignored `oem_keys.enabled = false`, grabbed an arbitrary keyboard node, and as a systemd service restarted every 3 s forever when nothing was mapped
 - Status messages are shown in the status line instead of being written over the TUI
 - Ctrl+Alt+Del, Ctrl+Shift+Esc and PrtSc in the known-shortcut table could never match; normal chords and switch chatter were called virtual input; laptop keys whose driver auto-releases them were counted as bounce

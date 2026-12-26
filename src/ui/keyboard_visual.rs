@@ -318,7 +318,7 @@ impl<'a> Widget for KeyboardVisual<'a> {
             buf.set_stringn(
                 area.x,
                 area.y,
-                "\u{2328} Window too small to draw the keyboard",
+                "\u{2328} Too narrow or low for the drawing",
                 area.width as usize,
                 Style::default().fg(self.colors.key_text),
             );
