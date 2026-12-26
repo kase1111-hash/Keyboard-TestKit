@@ -28,6 +28,8 @@ const COMMON_CONFLICTS: &[(&str, &[&str])] = &[
     ("Ctrl+Shift+Escape", &["Task manager"]),
     // Works without a modifier, so it is recorded even when pressed alone
     ("PrintScreen", &["Screenshot"]),
+    // One key sends all three
+    ("Shift+Super+F23", &["Copilot key"]),
 ];
 
 /// A system-registered shortcut discovered by enumeration

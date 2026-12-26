@@ -11,6 +11,7 @@
 //! - [`KeyState`] - Per-key metrics (press count, durations, polling intervals)
 //! - [`KeyCode`] - Platform-independent key identifier (Linux evdev scancodes)
 //! - [`KeyInfo`] - Key metadata including name, label, and position
+//! - [`chord`] - Keys that send a whole shortcut, such as the Copilot key
 //! - [`coverage`] - Which keys a keyboard of a given size and layout has
 //! - [`device`] - Which keyboard is being tested and how it is connected
 //! - [`detect`] - The layout and language the system is configured for
@@ -39,6 +40,7 @@
 //! }
 //! ```
 
+pub mod chord;
 pub mod coverage;
 pub mod detect;
 pub mod device;

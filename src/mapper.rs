@@ -33,7 +33,7 @@
 //! ```
 
 use crate::config::Config;
-use crate::keyboard::keymap::KeyCode;
+use crate::keyboard::{key_name, KeyCode};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -720,11 +720,12 @@ pub fn run_mapper(
     eprintln!("Using device: {}", target_path.display());
     eprintln!("Active mappings:");
     for (from, to) in &mappings {
-        let from_info = crate::keyboard::keymap::get_key_info(KeyCode::new(*from));
-        let to_info = crate::keyboard::keymap::get_key_info(KeyCode::new(*to));
         eprintln!(
             "  {} (0x{:03X}) → {} (0x{:03X})",
-            from_info.name, from, to_info.name, to
+            key_name(KeyCode(*from)),
+            from,
+            key_name(KeyCode(*to)),
+            to
         );
     }
 

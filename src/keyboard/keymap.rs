@@ -53,10 +53,6 @@ pub fn is_modifier(key: KeyCode) -> bool {
 /// as it's typically handled in keyboard firmware. These are fallback codes.
 pub const KEY_FN: KeyCode = KeyCode(464); // KEY_FN in Linux input.h
 
-/// Fn+D combination (evdev KEY_FN_D). Not an Fn key of its own, but old
-/// configurations treat it as one, so it is still recognised as such.
-pub const KEY_FN_ALT: KeyCode = KeyCode(480);
-
 /// Fn + Esc combination key (some keyboards)
 pub const KEY_FN_ESC: KeyCode = KeyCode(465);
 
@@ -119,7 +115,8 @@ pub const KEY_SLEEP: KeyCode = KeyCode(142);
 pub const KEY_POWER: KeyCode = KeyCode(116);
 
 // Print Screen / Screenshot related
-/// Print Screen (evdev scancode 99)
+/// Print Screen (evdev scancode 99, which the kernel calls KEY_SYSRQ; its
+/// KEY_PRINT is the "print the document" key, 210)
 pub const KEY_PRINT: KeyCode = KeyCode(99);
 /// SysRq (evdev scancode 99, same as PrtSc)
 pub const KEY_SYSRQ: KeyCode = KeyCode(99);
@@ -129,20 +126,20 @@ pub const KEY_SCROLLLOCK: KeyCode = KeyCode(70);
 pub const KEY_PAUSE: KeyCode = KeyCode(119);
 
 // ============================================================================
-// ASUS Laptop / ROG-Specific Key Constants
+// Vendor Key Constants
 // ============================================================================
-// These scancodes are emitted by ASUS laptop keyboards (G14, G15, etc.)
-// via the asus-nb-wmi and asus-wmi kernel drivers.
 
 /// Microphone mute key (evdev scancode 248)
 pub const KEY_MICMUTE: KeyCode = KeyCode(248);
 /// RF kill / Airplane mode toggle (evdev scancode 247)
 pub const KEY_RFKILL: KeyCode = KeyCode(247);
-/// Programmable key 1 / ROG key / Launch key (evdev scancode 148)
+/// Programmable key 1 (evdev scancode 148). What the four of these do is up to
+/// the maker: the same code is the ROG key on one laptop and the ThinkVantage
+/// or OMEN key on others, so their names say no more than the kernel's do.
 pub const KEY_PROG1: KeyCode = KeyCode(148);
-/// Programmable key 2 / AURA lighting key (evdev scancode 149)
+/// Programmable key 2 (evdev scancode 149)
 pub const KEY_PROG2: KeyCode = KeyCode(149);
-/// Programmable key 3 / Fan profile key (evdev scancode 202)
+/// Programmable key 3 (evdev scancode 202)
 pub const KEY_PROG3: KeyCode = KeyCode(202);
 /// Programmable key 4 (evdev scancode 203)
 pub const KEY_PROG4: KeyCode = KeyCode(203);
@@ -167,88 +164,21 @@ pub const KEY_WWW: KeyCode = KeyCode(150);
 /// NumLock key (evdev scancode 69) — needed for compact laptop layouts
 pub const KEY_NUMLOCK: KeyCode = KeyCode(69);
 
-/// Collection of all known OEM/special key codes for iteration
-pub const OEM_KEYS: &[KeyCode] = &[
-    KEY_FN,
-    KEY_FN_ALT,
-    KEY_FN_ESC,
-    KEY_FN_F1,
-    KEY_FN_F2,
-    KEY_FN_F3,
-    KEY_FN_F4,
-    KEY_FN_F5,
-    KEY_FN_F6,
-    KEY_FN_F7,
-    KEY_FN_F8,
-    KEY_FN_F9,
-    KEY_FN_F10,
-    KEY_FN_F11,
-    KEY_FN_F12,
-    KEY_MUTE,
-    KEY_VOLUMEDOWN,
-    KEY_VOLUMEUP,
-    KEY_PLAYPAUSE,
-    KEY_STOPCD,
-    KEY_PREVIOUSSONG,
-    KEY_NEXTSONG,
-    KEY_BRIGHTNESSDOWN,
-    KEY_BRIGHTNESSUP,
-    KEY_SWITCHVIDEOMODE,
-    KEY_KBDILLUMTOGGLE,
-    KEY_KBDILLUMDOWN,
-    KEY_KBDILLUMUP,
-    KEY_WLAN,
-    KEY_BLUETOOTH,
-    KEY_TOUCHPAD_TOGGLE,
-    KEY_CAMERA,
-    KEY_SLEEP,
-    KEY_POWER,
-    KEY_PRINT,
-    KEY_SCROLLLOCK,
-    KEY_PAUSE,
-    // ASUS / ROG laptop keys
-    KEY_MICMUTE,
-    KEY_RFKILL,
-    KEY_PROG1,
-    KEY_PROG2,
-    KEY_PROG3,
-    KEY_PROG4,
-    KEY_SCREENLOCK,
-    KEY_BATTERY,
-    KEY_SUSPEND,
-    KEY_CONFIG,
-    KEY_SELECTIVE_SCREENSHOT,
-    KEY_CALC,
-    KEY_FILE,
-    KEY_MAIL,
-    KEY_WWW,
-];
+/// F23 (evdev scancode 193). Macro pads aside, no keyboard has a key for it;
+/// the Copilot key sends it together with Win and Shift.
+pub const KEY_F23: KeyCode = KeyCode(193);
+/// Wake-up key (evdev scancode 143). Many ThinkPads send it for Fn.
+pub const KEY_WAKEUP: KeyCode = KeyCode(143);
+/// What drivers send for a key they have no code for (evdev KEY_UNKNOWN, 240)
+pub const KEY_UNIDENTIFIED: KeyCode = KeyCode(240);
 
-/// Returns true if the given key code is an OEM/special function key
+/// Whether a key is one keyboard makers add to the standard ones: Fn, media,
+/// brightness, application and macro keys, F13-F24.
 pub fn is_oem_key(key: KeyCode) -> bool {
-    OEM_KEYS.contains(&key)
-}
-
-/// Returns true if the given key code is an Fn-related key
-pub fn is_fn_key(key: KeyCode) -> bool {
-    matches!(
-        key,
-        KEY_FN
-            | KEY_FN_ALT
-            | KEY_FN_ESC
-            | KEY_FN_F1
-            | KEY_FN_F2
-            | KEY_FN_F3
-            | KEY_FN_F4
-            | KEY_FN_F5
-            | KEY_FN_F6
-            | KEY_FN_F7
-            | KEY_FN_F8
-            | KEY_FN_F9
-            | KEY_FN_F10
-            | KEY_FN_F11
-            | KEY_FN_F12
-    )
+    // The standard keys, those of ISO, JIS, Korean and ABNT2 keyboards and
+    // of every numpad included
+    let standard = matches!(key.0, 1..=111 | 117..=119 | 121..=127 | 179 | 180);
+    !standard && KEYMAP.contains_key(&key)
 }
 
 // ============================================================================
@@ -419,7 +349,7 @@ pub static KEYMAP: LazyLock<HashMap<KeyCode, KeyInfo>> = LazyLock::new(|| {
     // OEM / Special keys
     map.insert(KeyCode(464), KeyInfo::new("Fn", "Fn", 5, 8, 1.0));
     map.insert(KeyCode(480), KeyInfo::new("Fn+D", "FnD", 5, 8, 1.0));
-    map.insert(KeyCode(465), KeyInfo::new("Fn+Esc", "FnEsc", 0, 0, 1.0));
+    map.insert(KeyCode(465), KeyInfo::new("Fn+Esc", "FnEs", 0, 0, 1.0));
     map.insert(KeyCode(466), KeyInfo::new("Fn+F1", "FnF1", 0, 2, 1.0));
     map.insert(KeyCode(467), KeyInfo::new("Fn+F2", "FnF2", 0, 3, 1.0));
     map.insert(KeyCode(468), KeyInfo::new("Fn+F3", "FnF3", 0, 4, 1.0));
@@ -429,9 +359,9 @@ pub static KEYMAP: LazyLock<HashMap<KeyCode, KeyInfo>> = LazyLock::new(|| {
     map.insert(KeyCode(472), KeyInfo::new("Fn+F7", "FnF7", 0, 9, 1.0));
     map.insert(KeyCode(473), KeyInfo::new("Fn+F8", "FnF8", 0, 10, 1.0));
     map.insert(KeyCode(474), KeyInfo::new("Fn+F9", "FnF9", 0, 12, 1.0));
-    map.insert(KeyCode(475), KeyInfo::new("Fn+F10", "FnF10", 0, 13, 1.0));
-    map.insert(KeyCode(476), KeyInfo::new("Fn+F11", "FnF11", 0, 14, 1.0));
-    map.insert(KeyCode(477), KeyInfo::new("Fn+F12", "FnF12", 0, 15, 1.0));
+    map.insert(KeyCode(475), KeyInfo::new("Fn+F10", "Fn10", 0, 13, 1.0));
+    map.insert(KeyCode(476), KeyInfo::new("Fn+F11", "Fn11", 0, 14, 1.0));
+    map.insert(KeyCode(477), KeyInfo::new("Fn+F12", "Fn12", 0, 15, 1.0));
 
     // Media keys
     map.insert(KeyCode(113), KeyInfo::new("Mute", "Mute", 0, 17, 1.0));
@@ -487,33 +417,24 @@ pub static KEYMAP: LazyLock<HashMap<KeyCode, KeyInfo>> = LazyLock::new(|| {
     map.insert(KeyCode(116), KeyInfo::new("Power", "Pwr", 0, 35, 1.0));
 
     // Print, Scroll Lock, Pause
-    map.insert(
-        KeyCode(99),
-        KeyInfo::new("PrintScreen", "PrtSc", 1, 18, 1.0),
-    );
-    map.insert(KeyCode(70), KeyInfo::new("ScrollLock", "ScrLk", 1, 19, 1.0));
-    map.insert(KeyCode(119), KeyInfo::new("Pause", "Pause", 1, 20, 1.0));
+    map.insert(KeyCode(99), KeyInfo::new("PrintScreen", "PrSc", 1, 18, 1.0));
+    map.insert(KeyCode(70), KeyInfo::new("ScrollLock", "ScLk", 1, 19, 1.0));
+    map.insert(KeyCode(119), KeyInfo::new("Pause", "Paus", 1, 20, 1.0));
 
     // Numlock and numpad enter (missing from original)
-    map.insert(KeyCode(69), KeyInfo::new("NumLock", "NumLk", 1, 21, 1.0));
-    map.insert(
-        KeyCode(96),
-        KeyInfo::new("NumpadEnter", "KpEnt", 4, 18, 1.0),
-    );
+    map.insert(KeyCode(69), KeyInfo::new("NumLock", "NmLk", 1, 21, 1.0));
+    map.insert(KeyCode(96), KeyInfo::new("NumpadEnter", "KpEn", 4, 18, 1.0));
     map.insert(KeyCode(83), KeyInfo::new("NumpadDot", "Kp.", 6, 17, 1.0));
 
-    // ASUS / ROG laptop keys
+    // Vendor keys
     map.insert(KeyCode(248), KeyInfo::new("MicMute", "Mic", 0, 36, 1.0));
     map.insert(
         KeyCode(247),
         KeyInfo::new("AirplaneMode", "Air", 0, 37, 1.0),
     );
-    map.insert(KeyCode(148), KeyInfo::new("ROG/Launch", "ROG", 0, 38, 1.0));
-    map.insert(
-        KeyCode(149),
-        KeyInfo::new("AURA/Backlight", "AURA", 0, 39, 1.0),
-    );
-    map.insert(KeyCode(202), KeyInfo::new("FanProfile", "Fan", 0, 40, 1.0));
+    map.insert(KeyCode(148), KeyInfo::new("Prog1", "Prg1", 0, 38, 1.0));
+    map.insert(KeyCode(149), KeyInfo::new("Prog2", "Prg2", 0, 39, 1.0));
+    map.insert(KeyCode(202), KeyInfo::new("Prog3", "Prg3", 0, 40, 1.0));
     map.insert(KeyCode(203), KeyInfo::new("Prog4", "Prg4", 0, 41, 1.0));
     map.insert(KeyCode(152), KeyInfo::new("ScreenLock", "SLck", 0, 42, 1.0));
     map.insert(KeyCode(236), KeyInfo::new("Battery", "Batt", 0, 43, 1.0));
@@ -585,25 +506,28 @@ const MORE_KEYS: &[(u16, &str, &str)] = &[
     (194, "F24", "F24"),
     // Editing keys of Sun and terminal-style keyboards
     (101, "LineFeed", "LF"),
-    (128, "StopKey", "Stop"),
-    (129, "Again", "Again"),
-    (130, "Props", "Props"),
+    (128, "BrowserStop", "Stop"),
+    (129, "Again", "Agn"),
+    (130, "Props", "Prop"),
     (131, "Undo", "Undo"),
-    (132, "Front", "Front"),
+    (132, "Front", "Frnt"),
     (133, "Copy", "Copy"),
     (134, "Open", "Open"),
-    (135, "Paste", "Paste"),
+    (135, "Paste", "Pste"),
     (136, "Find", "Find"),
     (137, "Cut", "Cut"),
-    (138, "HelpKey", "Help"),
+    (138, "Help", "Help"),
     (139, "MenuKey", "Menu"),
     (182, "Redo", "Redo"),
-    (355, "Clear", "Clear"),
+    (353, "Select", "Sel"),
+    (355, "Clear", "Clr"),
     // Media, browser and application keys
-    (112, "Macro", "Macro"),
-    (120, "Scale", "Scale"), // Mission Control, Chromebook overview
-    (141, "Setup", "Setup"),
+    (112, "Macro", "Mac"),
+    (120, "Overview", "Ovw"), // Mission Control, Chromebook window overview
+    (141, "Setup", "Setp"),
     (143, "WakeUp", "Wake"),
+    (145, "SendFile", "SndF"),
+    (146, "DeleteFile", "DelF"),
     (147, "Transfer", "Xfer"),
     (151, "MSDOS", "DOS"),
     (153, "RotateDisplay", "Rot"),
@@ -612,40 +536,64 @@ const MORE_KEYS: &[(u16, &str, &str)] = &[
     (157, "Computer", "Comp"),
     (158, "Back", "Back"),
     (159, "Forward", "Fwd"),
-    (161, "Eject", "Eject"),
-    (162, "EjectClose", "Eject"),
+    (160, "CloseCD", "ClCD"),
+    (161, "Eject", "Ejct"),
+    (162, "EjectClose", "EjCl"),
     (167, "Record", "Rec"),
     (168, "Rewind", "Rew"),
-    (169, "Phone", "Phone"),
-    (172, "HomePage", "HomeP"),
+    (169, "Phone", "Phon"),
+    (172, "HomePage", "HomP"),
     (173, "Refresh", "Refr"),
     (174, "Exit", "Exit"),
+    (175, "Move", "Move"),
     (176, "Edit", "Edit"),
     (177, "ScrollUp", "ScrU"),
     (178, "ScrollDown", "ScrD"),
     (181, "New", "New"),
-    (200, "PlayCD", "Play"),
-    (201, "PauseCD", "PauCD"),
+    (200, "PlayCD", "PlCD"),
+    (201, "PauseCD", "PaCD"),
     (204, "AllApplications", "Apps"), // Launchpad, Chromebook launcher
-    (206, "Close", "Close"),
+    (206, "Close", "Clos"),
     (207, "Play", "Play"),
     (208, "FastForward", "FFwd"),
     (209, "BassBoost", "Bass"),
-    (210, "Print", "Print"),
-    (213, "Sound", "Sound"),
-    (215, "Email", "Email"),
+    (210, "Print", "Prnt"),
+    (211, "HP", "HP"),
+    (213, "Sound", "Snd"),
+    (214, "Question", "Ques"),
+    (215, "Email", "Emal"),
     (216, "Chat", "Chat"),
     (217, "Search", "Srch"),
     (218, "Connect", "Conn"),
     (219, "Finance", "Fin"),
+    (220, "Sport", "Sprt"),
     (221, "Shop", "Shop"),
+    (222, "AltErase", "AErs"),
     (223, "Cancel", "Cncl"),
-    (226, "Media", "Media"),
+    (226, "Media", "Med"),
     (231, "Send", "Send"),
-    (232, "Reply", "Reply"),
+    (232, "Reply", "Rply"),
     (233, "ForwardMail", "FwdM"),
     (234, "Save", "Save"),
     (235, "Documents", "Docs"),
+    (392, "Audio", "Aud"),
+    (393, "Video", "Vid"),
+    (402, "ChannelUp", "Ch+"),
+    (403, "ChannelDown", "Ch-"),
+    (410, "Shuffle", "Shuf"),
+    (421, "WordProcessor", "Word"),
+    (422, "TextEditor", "TxtE"),
+    (423, "Spreadsheet", "Shee"),
+    (424, "GraphicsEditor", "GfxE"),
+    (425, "Presentation", "Pres"),
+    (426, "Database", "DB"),
+    (427, "News", "News"),
+    (428, "VoiceMail", "VMal"),
+    (429, "Contacts", "Cont"),
+    (430, "Messenger", "Msgr"),
+    (432, "SpellCheck", "Spel"),
+    (439, "Repeat", "Rpt"),
+    (442, "Pictures", "Pics"),
     // Laptop and convertible keys
     (239, "UWBToggle", "UWB"),
     (240, "UnidentifiedKey", "?"), // KEY_UNKNOWN: the driver knows no code
@@ -655,6 +603,9 @@ const MORE_KEYS: &[(u16, &str, &str)] = &[
     (244, "BrightnessAuto", "BriA"),
     (245, "DisplayOff", "DOff"),
     (246, "WWANToggle", "WWAN"),
+    (358, "Info", "Info"),
+    (360, "Vendor", "Vndr"), // ThinkVantage
+    (364, "Favorites", "Fav"),
     (372, "FullScreen", "Full"),
     (374, "KeyboardSelect", "Kbd"),
     (397, "Calendar", "Cal"),
@@ -673,9 +624,9 @@ const MORE_KEYS: &[(u16, &str, &str)] = &[
     (482, "Fn+F", "FnF"),
     (483, "Fn+S", "FnS"),
     (484, "Fn+B", "FnB"),
-    (485, "Fn+RightShift", "FnRSh"),
-    (531, "TouchpadOn", "TPOn"),
-    (532, "TouchpadOff", "TPOff"),
+    (485, "Fn+RightShift", "FnRS"),
+    (531, "TouchpadOn", "TPon"),
+    (532, "TouchpadOff", "TPof"),
     (560, "AmbientLightToggle", "ALS"),
     (561, "RotateLock", "RotL"),
     (562, "RefreshRateToggle", "Hz"),
@@ -683,20 +634,59 @@ const MORE_KEYS: &[(u16, &str, &str)] = &[
     (579, "ControlPanel", "CtlP"),
     (580, "AppSelect", "AppS"),
     (581, "ScreenSaver", "SSav"),
-    (582, "VoiceCommand", "Voice"),
+    (582, "VoiceCommand", "Voic"),
     (583, "Assistant", "Asst"),         // Copilot / Google Assistant key
     (584, "NextKeyboardLayout", "KbL"), // Apple Globe key
-    (585, "EmojiPicker", "Emoji"),
+    (585, "EmojiPicker", "Emoj"),
     (586, "Dictate", "Dict"),
-    (587, "CameraEnable", "CamOn"),
-    (588, "CameraDisable", "CamOff"),
-    (589, "CameraToggle", "Cam"),
+    (587, "CameraEnable", "Cam+"),
+    (588, "CameraDisable", "Cam-"),
+    (589, "CameraToggle", "CamT"),
     (590, "Accessibility", "A11y"),
     (591, "DoNotDisturb", "DND"),
-    (592, "BrightnessMin", "BriMn"),
-    (593, "BrightnessMax", "BriMx"),
+    (592, "BrightnessMin", "BrMn"),
+    (593, "BrightnessMax", "BrMx"),
+    // On-screen suggestions
+    (608, "PrevSuggestion", "Sug-"),
+    (609, "NextSuggestion", "Sug+"),
+    (610, "PrevSuggestGroup", "SgG-"),
+    (611, "NextSuggestGroup", "SgG+"),
+    (612, "AcceptSuggestion", "SugY"),
+    (613, "CancelSuggestion", "SugN"),
     (632, "OnScreenKeyboard", "OSK"),
     (633, "PrivacyScreen", "Priv"),
+    (649, "BrightnessMenu", "BriM"),
+    // Gaming keyboards, besides the macro keys below
+    (688, "MacroRecord", "MR"),
+    (689, "MacroRecordStop", "MRst"),
+    (690, "MacroPresetNext", "MPst"),
+    (691, "MacroPreset1", "MP1"),
+    (692, "MacroPreset2", "MP2"),
+    (693, "MacroPreset3", "MP3"),
+    (696, "LcdMenu1", "LCD1"),
+    (697, "LcdMenu2", "LCD2"),
+    (698, "LcdMenu3", "LCD3"),
+    (699, "LcdMenu4", "LCD4"),
+    (700, "LcdMenu5", "LCD5"),
+    // Corsair K90 (the kernel's BTN_TRIGGER_HAPPY1-18)
+    (704, "G1", "G1"),
+    (705, "G2", "G2"),
+    (706, "G3", "G3"),
+    (707, "G4", "G4"),
+    (708, "G5", "G5"),
+    (709, "G6", "G6"),
+    (710, "G7", "G7"),
+    (711, "G8", "G8"),
+    (712, "G9", "G9"),
+    (713, "G10", "G10"),
+    (714, "G11", "G11"),
+    (715, "G12", "G12"),
+    (716, "G13", "G13"),
+    (717, "G14", "G14"),
+    (718, "G15", "G15"),
+    (719, "G16", "G16"),
+    (720, "G17", "G17"),
+    (721, "G18", "G18"),
 ];
 
 /// Names of the macro keys KEY_MACRO1-KEY_MACRO30 (codes 656-685): the G, M
@@ -737,7 +727,10 @@ const MACRO_KEYS: [(&str, &str); 30] = [
 /// Code of the first macro key (KEY_MACRO1).
 const FIRST_MACRO_KEY: u16 = 656;
 
-/// Get key info by code, returns a default if not found
+/// Get key info by code, returns a default if not found.
+///
+/// To show a key to the user take [`key_name`]: it follows what is printed
+/// on the keyboard, and tells keys without a name apart.
 pub fn get_key_info(code: KeyCode) -> KeyInfo {
     KEYMAP
         .get(&code)
@@ -844,6 +837,69 @@ mod tests {
             assert_ne!(get_key_info(KeyCode(code)).name, "Unknown", "code {}", code);
         }
         assert_eq!(get_key_info(KeyCode(86)).name, "IsoBackslash");
+    }
+
+    #[test]
+    fn key_names_are_unique_short_and_fit_in_a_list() {
+        let mut names = std::collections::HashMap::new();
+        for (code, info) in KEYMAP.iter() {
+            if let Some(other) = names.insert(info.name, code) {
+                panic!("{} names both {:?} and {:?}", info.name, code, other);
+            }
+            let len = info.name.chars().count();
+            assert!((1..=20).contains(&len), "{}", info.name);
+            // Findings list names separated by commas
+            assert!(!info.name.contains([',', ' ']), "{}", info.name);
+            assert!(!info.name.eq_ignore_ascii_case("unknown"));
+        }
+    }
+
+    #[test]
+    fn labels_fit_a_key_of_the_drawing() {
+        for info in KEYMAP.values() {
+            // A key of width 1 takes five columns, one of them the gap
+            let room = (info.width * 5.0) as usize - 1;
+            let columns = ratatui::text::Span::raw(info.label).width();
+            assert!((1..=room).contains(&columns), "{:?}", info);
+        }
+    }
+
+    #[test]
+    fn vendor_keys_have_neutral_names() {
+        // Every maker uses these codes for something else
+        for (code, name) in [
+            (148, "Prog1"),
+            (149, "Prog2"),
+            (202, "Prog3"),
+            (203, "Prog4"),
+        ] {
+            assert_eq!(key_name(KeyCode(code)), name);
+        }
+        assert_eq!(key_name(KeyCode(480)), "Fn+D");
+        assert_eq!(key_name(KeyCode(634)), "Screenshot");
+        assert_eq!(key_name(KeyCode(193)), "F23");
+        assert_eq!(key_name(KeyCode(704)), "G1");
+        assert_eq!(key_name(KeyCode(721)), "G18");
+        assert_eq!(key_name(KeyCode(700)), "LcdMenu5");
+        assert_eq!(key_name(KeyCode(0x257)), "Key 0x257");
+    }
+
+    #[test]
+    fn oem_keys_are_the_named_ones_beyond_the_standard_keyboards() {
+        use crate::keyboard::{key_plan, FormFactor, KeyboardLayout};
+        for layout in KeyboardLayout::ALL {
+            for section in key_plan(layout, true, FormFactor::Full) {
+                for key in section.keys {
+                    assert!(!is_oem_key(key), "{:?} {}", layout, key_name(key));
+                }
+            }
+        }
+        // Mute, wake-up, macro 1, G1, F13, Fn
+        for code in [113, 143, 656, 704, 183, 464] {
+            assert!(is_oem_key(KeyCode(code)), "{}", key_name(KeyCode(code)));
+        }
+        // Without a name it is an unknown key, not a vendor one
+        assert!(!is_oem_key(KeyCode(0x257)));
     }
 
     #[test]
