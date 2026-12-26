@@ -1,7 +1,9 @@
 //! The exported report as a record of the test: what was tested, on which
 //! keyboard, and what was found, in the JSON and in the text file next to it.
 
-use keyboard_testkit::keyboard::{KeyCode, KeyEvent, KeyEventType, KeyboardId, KeyboardUse, Link};
+use keyboard_testkit::keyboard::{
+    KeyCode, KeyEvent, KeyEventType, KeySource, KeyboardId, KeyboardUse, Link, PressKind,
+};
 use keyboard_testkit::tests::{InputSource, IDLE_DURATION};
 use keyboard_testkit::ui::{App, AppView};
 use serde_json::Value;
@@ -365,4 +367,123 @@ fn a_key_that_registers_after_the_sweep_is_not_reported_dead() {
     assert_eq!(dead(&app), "B", "{:?}", app.findings);
     let finding = app.findings.iter().find(|f| f.category == "Dead keys");
     assert_eq!(finding.unwrap().detail, "Keys: B");
+}
+
+#[test]
+fn no_finding_says_whose_keyboard_it_is_about() {
+    let keyboard = |name: &str| KeyboardId {
+        name: name.into(),
+        link: Link::Bluetooth,
+        ..KeyboardId::default()
+    };
+    let check = |app: &mut App, case: &str| {
+        app.refresh_findings();
+        assert!(
+            app.findings.iter().any(|f| f.detail.contains("Kim")
+                || f.title.contains("Kim")
+                || f.advice.contains("Kim")),
+            "{case}: no finding names the keyboard: {:?}",
+            app.findings
+        );
+        let report = app.generate_report();
+        for text in [
+            report.to_json().unwrap(),
+            report.to_text(),
+            report.to_markdown(),
+            report.to_csv(),
+        ] {
+            assert!(!text.contains("Kim"), "{case}: {text}");
+            assert!(text.contains("Magic Keyboard"), "{case}: {text}");
+        }
+    };
+
+    // Attached, but nothing arrived in the sweep; others may not be read
+    let mut app = evdev_app();
+    app.input_path.attached = vec![keyboard("Kim's Magic Keyboard")];
+    app.input_path.grabbed = vec!["Kim's Magic Keyboard 2".into()];
+    app.input_path.unreadable = vec!["Magic Keyboard von Kim".into()];
+    app.start_auto_test();
+    let mut now = Instant::now() + IDLE_DURATION;
+    app.auto_test.tick_at(now);
+    now += Duration::from_secs(121);
+    app.auto_test.tick_at(now);
+    while app.auto_test_running() {
+        app.skip_auto_step();
+    }
+    check(&mut app, "nothing in the sweep");
+
+    // A key found down when the keyboard was opened
+    let mut app = evdev_app();
+    let kim = keyboard("Kim\u{2019}s Magic Keyboard");
+    app.input_path.attached = vec![kim.clone(), keyboard("Keychron V3")];
+    let at = Instant::now() - Duration::from_secs(5);
+    app.note_key_sources(&[KeySource {
+        keyboard: kim,
+        key: KeyCode(30),
+        at,
+        kind: PressKind::FoundDown,
+    }]);
+    app.process_event(&event(30, KeyEventType::Press, at));
+    check(&mut app, "jammed at the start");
+
+    // What is typed only reaches the terminal
+    let mut app = evdev_app();
+    app.input_path.attached = vec![keyboard("Kim's Magic Keyboard")];
+    app.typing_only_in_terminal(InputSource::TerminalPressOnly);
+    check(&mut app, "typed in the terminal");
+}
+
+#[test]
+fn the_summary_rates_rollover_as_its_section_does() {
+    let held = |keys: &[u16]| {
+        let mut app = evdev_app();
+        let now = Instant::now();
+        for key in keys {
+            app.process_event(&event(*key, KeyEventType::Press, now));
+        }
+        for key in keys {
+            let up = now + Duration::from_millis(500);
+            app.process_event(&event(*key, KeyEventType::Release, up));
+        }
+        app.refresh_findings();
+        app.generate_report()
+    };
+    for (keys, rating) in [
+        // Q W E A S D and four more: no limit found
+        (&[16u16, 17, 18, 30, 31, 32, 19, 33, 46, 45][..], "NKRO"),
+        // One row: the cheapest keyboard registers these
+        (&[16, 17, 18, 19, 20, 21, 22], "7 keys, not proven yet"),
+        (&[16, 17, 18, 19, 20, 21], "6 keys, not proven yet"),
+        (&[16, 17, 18, 30, 31, 32], "6KRO"),
+        // Modifiers do not count
+        (&[29, 42, 56, 16, 17, 18, 30, 31, 32], "6KRO"),
+        (&[16, 17, 18, 30], "4KRO"),
+    ] {
+        let report = held(keys);
+        let section = report.tests.rollover.iter();
+        let mut section = section.filter(|r| r.label == "Max Rollover");
+        assert_eq!(section.next().unwrap().value, rating);
+        for (text, summary) in [
+            (report.to_text(), format!("Max Rollover:    {rating}\n")),
+            (
+                report.to_markdown(),
+                format!("| Max Rollover | {rating} |\n"),
+            ),
+        ] {
+            assert!(text.contains(&summary), "no '{summary}' in:\n{text}");
+        }
+        let csv = report.to_csv();
+        let ratings: Vec<&str> = csv
+            .lines()
+            .filter_map(|l| l.split_once(",Max Rollover,").map(|(_, rest)| rest))
+            .map(|rest| rest.rsplit_once(',').unwrap().0.trim_matches('"'))
+            .collect();
+        assert_eq!(ratings, [rating, rating], "{csv}");
+        assert!(report.summary.max_rollover.is_some_and(|n| n >= 4));
+    }
+    // Typing says nothing about it
+    let report = held(&[30]);
+    assert!(report
+        .to_text()
+        .contains("Max Rollover:    not tested (at most 1 held at once)"));
 }

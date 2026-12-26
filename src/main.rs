@@ -178,10 +178,67 @@ fn install_signal_handler(running: Arc<AtomicBool>) {
     }
 }
 
-/// Parse CLI arguments and return the mode to run
-fn parse_args() -> CliMode {
-    let args: Vec<String> = std::env::args().collect();
+/// The options that take a value, and what that is.
+const VALUE_OPTIONS: [(&str, &str); 6] = [
+    ("--config", "the path of a config file"),
+    ("--preset", "a preset (see --list-presets)"),
+    ("--device", "the path of a keyboard (see --list-devices)"),
+    ("--size", "a keyboard size (see --help)"),
+    ("--layout", "a layout (see --help)"),
+    ("--legends", "a language (see --help)"),
+];
 
+/// The options without a value.
+const FLAGS: [&str; 11] = [
+    "--auto",
+    "--auto-test",
+    "--mapper",
+    "--mapper-install",
+    "--mapper-uninstall",
+    "--list-presets",
+    "--list-devices",
+    "--help",
+    "-h",
+    "--version",
+    "-V",
+];
+
+/// Check the command line (without the program's name) and split every
+/// `--option=value` in two, so that the rest only knows one form.
+///
+/// What the program would ignore is an error: with a mistyped option it would
+/// test something else than it was asked to.
+fn check_args(args: impl IntoIterator<Item = String>) -> std::result::Result<Vec<String>, String> {
+    let mut args = args.into_iter();
+    let mut checked = Vec::new();
+    while let Some(arg) = args.next() {
+        let (name, joined) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        if let Some((_, what)) = VALUE_OPTIONS.iter().find(|(option, _)| *option == name) {
+            let value = joined
+                .or_else(|| args.next())
+                .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                .ok_or_else(|| format!("{name}: give {what}"))?;
+            checked.extend([name.to_string(), value]);
+        } else if !FLAGS.contains(&name) {
+            return Err(if name.starts_with('-') {
+                format!("Unknown option {name} (--help lists the options)")
+            } else {
+                format!("'{arg}' belongs to no option (see --help)")
+            });
+        } else if joined.is_some() {
+            return Err(format!("{name} takes no value"));
+        } else {
+            checked.push(arg);
+        }
+    }
+    Ok(checked)
+}
+
+/// Parse CLI arguments (see [`check_args`]) and return the mode to run
+fn parse_args(args: &[String]) -> CliMode {
     // Check for mapper-related flags
     if args.iter().any(|a| a == "--mapper") {
         let preset = args
@@ -231,8 +288,7 @@ fn parse_args() -> CliMode {
 }
 
 /// The `--config <path>` option: a config file other than the default one.
-fn config_arg() -> Option<std::path::PathBuf> {
-    let args: Vec<String> = std::env::args().collect();
+fn config_arg(args: &[String]) -> Option<std::path::PathBuf> {
     args.windows(2)
         .find(|w| w[0] == "--config")
         .map(|w| std::path::PathBuf::from(&w[1]))
@@ -314,7 +370,11 @@ enum CliMode {
 }
 
 fn main() -> Result<()> {
-    let mode = parse_args();
+    let args = check_args(std::env::args().skip(1)).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(2);
+    });
+    let mode = parse_args(&args);
 
     let auto_start = match mode {
         CliMode::Help => {
@@ -364,7 +424,7 @@ fn main() -> Result<()> {
             let running = Arc::new(AtomicBool::new(true));
             install_signal_handler(running.clone());
 
-            let config = config_arg();
+            let config = config_arg(&args);
             if let Err(e) =
                 mapper::run_mapper(preset.as_deref(), device, config.as_deref(), &[], running)
             {
@@ -381,7 +441,8 @@ fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         CliMode::MapperInstall { preset } => {
             info!("Installing key mapper service...");
-            if let Err(e) = mapper::install_service(preset.as_deref(), config_arg().as_deref()) {
+            if let Err(e) = mapper::install_service(preset.as_deref(), config_arg(&args).as_deref())
+            {
                 error!("Install error: {}", e);
                 return Err(e.into());
             }
@@ -411,8 +472,7 @@ fn main() -> Result<()> {
         CliMode::Tui { auto_start } => auto_start,
     };
 
-    // A mistyped option is told before the screen is taken over
-    let args: Vec<String> = std::env::args().collect();
+    // A mistyped value is told before the screen is taken over
     if let Err(message) = keyboard_args(&mut KeyboardConfig::default(), &args) {
         eprintln!("{message}");
         std::process::exit(2);
@@ -457,7 +517,7 @@ fn main() -> Result<()> {
     install_signal_handler(running.clone());
 
     // Run the application; cleanup runs regardless of success or failure
-    let result = run_app(&mut terminal, running, auto_start);
+    let result = run_app(&mut terminal, running, auto_start, &args);
 
     // Cleanup terminal — always runs, even after signal or error
     let left = leave_tui(
@@ -607,15 +667,15 @@ fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     running: Arc<AtomicBool>,
     auto_start: bool,
+    args: &[String],
 ) -> Result<Option<SessionOutcome>> {
-    let config_load = match config_arg() {
+    let config_load = match config_arg(args) {
         Some(path) => Config::load_reporting_from(&path),
         None => Config::load_reporting(),
     };
     let mut config = config_load.config.clone();
-    let args: Vec<String> = std::env::args().collect();
     // Checked before the screen was taken over
-    let _ = keyboard_args(&mut config.keyboard, &args);
+    let _ = keyboard_args(&mut config.keyboard, args);
     let mut app = App::new(config);
     app.input_path = InputPath::detect();
 
@@ -626,7 +686,7 @@ fn run_app(
 
     // On Linux, read the keyboards directly if possible
     #[cfg(target_os = "linux")]
-    let mut devices = Devices::open(&mut app, device_arg(&args).unwrap_or_default());
+    let mut devices = Devices::open(&mut app, device_arg(args).unwrap_or_default());
     #[cfg(target_os = "linux")]
     let use_devices = devices.listener.is_some();
     #[cfg(not(target_os = "linux"))]
@@ -744,6 +804,13 @@ fn run_app(
 #[cfg(target_os = "linux")]
 const NO_KEYBOARD_STATUS: &str =
     "No keyboard connected - plug it in or reconnect it, it is picked up automatically";
+
+/// The same with `--device`. The keyboard is known by its place: that tells
+/// two of the same model apart, but it is not found anywhere else.
+#[cfg(target_os = "linux")]
+const CHOSEN_KEYBOARD_GONE_STATUS: &str =
+    "The keyboard given with --device is gone - connect it the same way again, on USB to the \
+     same port, or start again with its new path (see --list-devices)";
 
 /// How often opening the keyboards is tried again while there is none.
 #[cfg(target_os = "linux")]
@@ -868,14 +935,19 @@ impl Devices {
         for event in &hotkeys {
             app.process_hotkey(event);
         }
-        report_device_changes(app, changes, listener.keyboard_count());
+        let keyboards = listener.keyboard_count();
+        report_device_changes(app, changes, keyboards, self.only.is_some());
 
         if self.watch.terminal_only(now) {
             if self.only.is_some() {
                 self.watch.chose(false);
                 app.set_status(
-                    "You are typing on another keyboard than the one given with --device"
-                        .to_string(),
+                    match keyboards {
+                        // It may be the same keyboard at another port
+                        0 => CHOSEN_KEYBOARD_GONE_STATUS,
+                        _ => "You are typing on another keyboard than the one given with --device",
+                    }
+                    .to_string(),
                 );
             } else {
                 self.watch.chose(true);
@@ -907,16 +979,29 @@ fn is_test_input(key: &CtKeyEvent, app: &App) -> bool {
 
 /// Make keyboards that disappear or come back visible in the status line,
 /// and record disconnects as a finding (Dashboard, report, exit summary).
-/// `keyboards_left` are still connected.
+/// `keyboards_left` are still connected; `chosen` is whether only the one
+/// given with `--device` is read.
 #[cfg(target_os = "linux")]
-fn report_device_changes(app: &mut App, changes: Vec<EvdevDeviceChange>, keyboards_left: usize) {
+fn report_device_changes(
+    app: &mut App,
+    changes: Vec<EvdevDeviceChange>,
+    keyboards_left: usize,
+    chosen: bool,
+) {
     let mut batch = DeviceBatch::default();
     for change in changes {
         apply_device_change(app, change, keyboards_left, &mut batch);
     }
     // Keep saying so while nothing is connected (other messages expire)
     if keyboards_left == 0 && app.get_status().is_none() {
-        app.set_status(NO_KEYBOARD_STATUS.to_string());
+        app.set_status(
+            if chosen {
+                CHOSEN_KEYBOARD_GONE_STATUS
+            } else {
+                NO_KEYBOARD_STATUS
+            }
+            .to_string(),
+        );
     }
 }
 
@@ -2876,5 +2961,145 @@ mod tests {
         // refresh_rate_hz = 0 in a hand-edited config used to divide by zero
         assert_eq!(frame_interval(0), Duration::from_secs(1));
         assert_eq!(frame_interval(u32::MAX), Duration::from_millis(1));
+    }
+
+    /// The options of a command line, checked, without the program's name.
+    fn options(line: &str) -> std::result::Result<Vec<String>, String> {
+        check_args(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn options_may_be_joined_to_their_values() {
+        let args = options("--size=tkl --layout=iso --legends=de --auto").unwrap();
+        assert_eq!(
+            args,
+            options("--size tkl --layout iso --legends de --auto").unwrap()
+        );
+        let mut config = KeyboardConfig::default();
+        keyboard_args(&mut config, &args).unwrap();
+        assert_eq!(config.size, FormFactor::Tkl);
+        assert_eq!(config.layout, LayoutChoice::Iso);
+        assert_eq!(config.legends, "de");
+        assert!(matches!(
+            parse_args(&args),
+            CliMode::Tui { auto_start: true }
+        ));
+        // Only the first '=' separates: paths may contain more
+        let args = options("--config=/tmp/a=b/c.toml").unwrap();
+        assert_eq!(config_arg(&args), Some("/tmp/a=b/c.toml".into()));
+        let args = options("--config /tmp/a=b/c.toml").unwrap();
+        assert_eq!(config_arg(&args), Some("/tmp/a=b/c.toml".into()));
+        #[cfg(target_os = "linux")]
+        {
+            let args = options("--device=/dev/input/event9").unwrap();
+            assert_eq!(device_arg(&args), Ok(Some("/dev/input/event9".into())));
+        }
+        let args = options("--mapper --preset=asus-g14 --device=/dev/input/event5").unwrap();
+        let CliMode::Mapper { preset, device } = parse_args(&args) else {
+            panic!("not the mapper");
+        };
+        assert_eq!(preset.as_deref(), Some("asus-g14"));
+        assert_eq!(device, Some("/dev/input/event5".into()));
+    }
+
+    #[test]
+    fn options_that_would_be_ignored_are_refused() {
+        for (line, named) in [
+            ("--lengends de", "--lengends"),
+            ("--lengends=de", "--lengends"),
+            ("--auto -v", "-v"),
+            ("--mapper --presets asus-g14", "--presets"),
+            // A value nobody asked for, and one left out
+            ("--size tkl iso", "iso"),
+            ("/dev/input/event7", "/dev/input/event7"),
+            ("--auto=yes", "--auto"),
+            ("--config", "--config"),
+            ("--config=", "--config"),
+            ("--device --auto", "--device"),
+            ("--mapper --preset", "--preset"),
+            ("--preset=--mapper", "--preset"),
+        ] {
+            let message = options(line).expect_err(line);
+            assert!(message.contains(named), "{line}: {message}");
+        }
+        assert!(options("--lengends de").unwrap_err().contains("--help"));
+        assert_eq!(options(""), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn every_option_the_help_lists_is_accepted() {
+        let source = include_str!("main.rs");
+        let help = &source[source.find("fn print_help()").unwrap()..];
+        let help = &help[..help.find("\n}\n").unwrap()];
+        let mut found = 0;
+        for word in help.split(|c: char| c.is_whitespace() || "\",()/".contains(c)) {
+            let is_option = word.strip_prefix('-').is_some_and(|w| {
+                w.trim_start_matches('-')
+                    .starts_with(|c: char| c.is_ascii_alphabetic())
+            });
+            if !is_option {
+                continue;
+            }
+            found += 1;
+            let alone = options(word);
+            let with_value = options(&format!("{word} x"));
+            assert!(alone.is_ok() || with_value.is_ok(), "{word}: {alone:?}");
+        }
+        assert!(found > 20, "{found}");
+        assert!(options("--auto-test").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_installed_service_runs_with_these_options() {
+        let config = std::path::Path::new("/home/a b/.config/x=y/config.toml");
+        for (preset, config) in [
+            (Some("asus-g14"), Some(config)),
+            (None, Some(config)),
+            (None, None),
+        ] {
+            let unit = mapper::generate_systemd_service(preset, config);
+            let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
+            // The path is the only part in quotes
+            let args: Vec<String> = line
+                .unwrap()
+                .split('"')
+                .enumerate()
+                .flat_map(|(i, part)| match i % 2 {
+                    0 => part.split_whitespace().map(String::from).collect(),
+                    _ => vec![part.to_string()],
+                })
+                .collect();
+            let args = check_args(args.into_iter().skip(1)).unwrap();
+            assert_eq!(config_arg(&args).as_deref(), config);
+            match parse_args(&args) {
+                CliMode::Mapper { preset: p, device } => {
+                    assert_eq!(p.as_deref(), preset);
+                    assert_eq!(device, None);
+                }
+                _ => panic!("not the mapper: {args:?}"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chosen_keyboard_that_is_gone_is_not_promised_from_any_port() {
+        let status = |only: bool| {
+            let mut app = App::default();
+            app.set_input_source(InputSource::Evdev);
+            report_device_changes(&mut app, Vec::new(), 0, only);
+            app.get_status().unwrap().to_string()
+        };
+        assert!(status(false).contains("picked up automatically"));
+        let chosen = status(true);
+        assert!(!chosen.contains("automatically"), "{chosen}");
+        for part in ["--device", "same port", "--list-devices"] {
+            assert!(chosen.contains(part), "no '{part}' in {chosen}");
+        }
+        // Nothing of the kind while it is connected
+        let mut app = App::default();
+        report_device_changes(&mut app, Vec::new(), 1, true);
+        assert_eq!(app.get_status(), None);
     }
 }

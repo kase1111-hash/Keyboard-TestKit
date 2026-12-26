@@ -229,16 +229,14 @@ impl KeyboardTest for StickinessTest {
         ];
 
         // Shown below the answer
-        let counts = [
-            TestResult::info("Keys Tested", format!("{}", self.keys_tested.len())),
-            TestResult::info("Currently Held", format!("{}", self.held_keys.len())),
-            TestResult::info("Threshold", format!("{} ms", self.threshold.as_millis())),
-        ];
+        let keys_tested = TestResult::info("Keys Tested", format!("{}", self.keys_tested.len()));
+        let threshold = TestResult::info("Threshold", format!("{} ms", self.threshold.as_millis()));
 
         if !self.real_releases {
             // A terminal that reports presses only never says when a key
             // went up, so a clean result here would be a guess.
             results.push(TestResult::info("Stuck Keys", "n/a (terminal input)"));
+            results.push(TestResult::info("Currently Held", "n/a (terminal input)"));
             results.push(TestResult::hint(
                 "Terminal reports",
                 "presses only; releases guessed",
@@ -247,7 +245,7 @@ impl KeyboardTest for StickinessTest {
                 "stuck keys need",
                 "releases: evdev or kitty protocol",
             ));
-            results.extend(counts);
+            results.extend([keys_tested, threshold]);
             self.push_held_keys(&mut results, Duration::MAX);
             return results;
         }
@@ -295,7 +293,8 @@ impl KeyboardTest for StickinessTest {
             ));
         }
 
-        results.extend(counts);
+        let held = TestResult::info("Currently Held", format!("{}", self.held_keys.len()));
+        results.extend([keys_tested, held, threshold]);
 
         // Keys that are down but have not reached the threshold yet
         self.push_held_keys(&mut results, self.threshold);
@@ -534,5 +533,30 @@ mod tests {
         assert!(test.flagged_keys().is_empty());
         assert!(test.held_keys().is_empty());
         assert!(test.stuck_keys().is_empty());
+    }
+
+    #[test]
+    fn press_only_input_shows_no_count_of_held_keys() {
+        let mut test = StickinessTest::new(2000);
+        test.process_event(&evt(BACKSPACE, KeyEventType::Press, Instant::now()));
+        for (source, expected) in [
+            (InputSource::Evdev, "1"),
+            (InputSource::TerminalWithRelease, "1"),
+            (InputSource::TerminalPressOnly, "n/a (terminal input)"),
+        ] {
+            test.set_input_source(source);
+            let rows = test.get_results();
+            let held: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.label == "Currently Held")
+                .map(|r| r.value.as_str())
+                .collect();
+            assert_eq!(held, [expected], "{source:?}");
+        }
+        // The reason stands under what it explains
+        let labels: Vec<String> = test.get_results().into_iter().map(|r| r.label).collect();
+        let at = |label: &str| labels.iter().position(|l| l == label).unwrap();
+        assert_eq!(at("Currently Held") + 1, at("Terminal reports"));
+        assert!(at("Stuck Keys") < at("Currently Held"));
     }
 }

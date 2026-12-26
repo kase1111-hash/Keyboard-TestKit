@@ -323,7 +323,11 @@ impl KeyboardTest for RolloverTest {
         // Current state
         results.push(TestResult::info(
             "Currently Pressed",
-            format!("{} keys", self.current_count()),
+            if self.real_releases {
+                format!("{} keys", self.current_count())
+            } else {
+                "n/a (terminal input)".to_string()
+            },
         ));
 
         // Max rollover
@@ -406,11 +410,14 @@ impl KeyboardTest for RolloverTest {
 
         // Ghost detections. A ghost arrives as an ordinary key press, so it
         // cannot be told apart without knowing which keys are really held.
+        // Nor can the user where the active keys are a guess.
         if self.ghost_detections.is_empty() {
-            results.push(TestResult::info(
-                "Ghosting",
-                "not auto-detected: watch Active Keys for extras",
-            ));
+            if self.real_releases {
+                results.push(TestResult::info(
+                    "Ghosting",
+                    "not auto-detected: watch Active Keys for extras",
+                ));
+            }
         } else {
             results.push(TestResult::error(
                 "Ghost Events",
@@ -847,5 +854,32 @@ mod tests {
         test.process_event(&press(KeyCode(31)));
 
         assert_eq!(test.total_events, 3);
+    }
+
+    #[test]
+    fn press_only_input_shows_no_count_of_held_keys() {
+        // The releases are guessed: neither how many keys are down nor which
+        // one is an extra can be told
+        let mut test = RolloverTest::new();
+        for key in [16, 17, 18] {
+            test.process_event(&press(KeyCode(key)));
+        }
+        let value = |test: &RolloverTest, label: &str| {
+            let rows = test.get_results();
+            let row = rows.into_iter().find(|r| r.label == label);
+            row.map(|r| r.value)
+        };
+        test.set_input_source(InputSource::TerminalPressOnly);
+        assert_eq!(
+            value(&test, "Currently Pressed").as_deref(),
+            Some("n/a (terminal input)")
+        );
+        assert_eq!(value(&test, "Ghosting"), None);
+        // Real releases are counted, wherever they come from
+        for source in [InputSource::Evdev, InputSource::TerminalWithRelease] {
+            test.set_input_source(source);
+            assert_eq!(value(&test, "Currently Pressed").as_deref(), Some("3 keys"));
+            assert!(value(&test, "Ghosting").is_some());
+        }
     }
 }

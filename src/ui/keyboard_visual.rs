@@ -130,7 +130,8 @@ impl<'a> KeyboardVisual<'a> {
         }
     }
 
-    /// Highlight the given keys as verified by the auto test.
+    /// Highlight the given keys as verified by the auto test. All others are
+    /// drawn as not pressed, or as [missing](Self::missing).
     pub fn verified(mut self, keys: &'a HashSet<KeyCode>) -> Self {
         self.verified = Some(keys);
         self
@@ -158,8 +159,8 @@ impl<'a> KeyboardVisual<'a> {
         self
     }
 
-    /// What the colours of the keys mean, as a line: the auto test's while
-    /// it runs and once it is done, else the plain ones.
+    /// What the colours of the keys mean, as a line: the auto test's where
+    /// its keys were given, else the plain ones.
     pub fn color_legend(&self) -> Line<'static> {
         let c = &self.colors;
         let entries = if self.verified.is_some() {
@@ -194,10 +195,11 @@ impl<'a> KeyboardVisual<'a> {
             (self.colors.red, self.colors.key_text_on, true)
         } else if self.verified.is_some_and(|v| v.contains(&code)) {
             (self.colors.key_verified, self.colors.key_text, false)
-        } else if self
-            .keyboard_state
-            .get_key_state(code)
-            .is_some_and(|s| s.press_count > 0)
+        } else if self.verified.is_none()
+            && self
+                .keyboard_state
+                .get_key_state(code)
+                .is_some_and(|s| s.press_count > 0)
         {
             (self.colors.key_used, self.colors.key_text, false)
         } else {

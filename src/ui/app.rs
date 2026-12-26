@@ -1618,12 +1618,17 @@ impl App {
     /// Generate a session report from the tests and the latest findings (see
     /// [`App::refresh_findings`])
     pub fn generate_report(&self) -> SessionReport {
-        // Findings on a lost connection name the keyboard
-        let device_names: Vec<&str> = self
-            .keyboards
-            .iter()
-            .map(|k| k.id.name.as_str())
-            .chain(self.disconnects.devices.iter().map(String::as_str))
+        // Every device a finding may name: not only those typed on
+        let path = &self.input_path;
+        let ids = self.keyboards.iter().map(|k| &k.id).chain(&path.attached);
+        let device_names: Vec<&str> = ids
+            .map(|id| &id.name)
+            .chain(&self.disconnects.devices)
+            .chain(&path.hotkey_devices)
+            .chain(&path.unreadable)
+            .chain(&path.grabbed)
+            .chain(path.held_on.values())
+            .map(String::as_str)
             .collect();
         let bounces = self
             .hold_release_test
@@ -1779,7 +1784,11 @@ impl App {
             },
             SettingsItem {
                 label: "Keyboard Size".to_string(),
-                value: self.config.keyboard.size.name().to_string(),
+                value: match self.config.keyboard.size {
+                    // Short enough for a narrow window
+                    FormFactor::Auto => "Auto (from your keys)".to_string(),
+                    size => size.name().to_string(),
+                },
                 editable: true,
             },
             SettingsItem {
