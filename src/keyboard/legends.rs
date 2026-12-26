@@ -82,12 +82,40 @@ impl Legend {
         POSITIONS.iter().copied().map(KeyCode)
     }
 
-    /// The legend of an xkb layout: `de`, or `cz:qwerty` for a variant. A
-    /// variant without a table of its own counts as its layout.
+    /// The legend of an xkb layout: `de`, or `cz:qwerty` for a variant.
+    ///
+    /// `None` for one that no table fits: a variant may have every letter
+    /// elsewhere, so it does not count as its layout unless it is known to
+    /// type the same (see [`SAME_AS`]).
     pub fn for_xkb(id: &str) -> Option<&'static Legend> {
-        let find = |id: &str| LEGENDS.iter().find(|l| l.xkb.contains(&id));
         let id = id.trim().to_ascii_lowercase();
-        find(&id).or_else(|| find(id.split(':').next()?))
+        let same = SAME_AS
+            .iter()
+            .find(|(_, ids)| ids.split(' ').any(|same| same == id));
+        let id = same.map_or(id.as_str(), |(own, _)| own);
+        LEGENDS.iter().find(|l| l.xkb.contains(&id))
+    }
+
+    /// What keyboards for an xkb layout most likely have on them, if no
+    /// table fits it: what is on those for the layout it is a variant of.
+    pub fn of_base_layout(id: &str) -> Option<&'static Legend> {
+        Self::for_xkb(id.split(':').next()?)
+    }
+
+    /// Whether an xkb layout no table fits is for a script other than Latin.
+    /// False unless that is certain.
+    pub fn other_script(id: &str) -> bool {
+        const LAYOUTS: &str =
+            "af am ara bd bg bt by et ge gn gr il in ir kg kh kz la lk ma mk mm mn mv my np pk rs ru \
+             th tj tz ua uz";
+        const LATIN: &str =
+            "in:iipa in:tamilnet_tab in:tamilnet_tscii ir:ku ir:ku_f lk:tam_tab lk:us \
+                             ru:ruchey_en ua:crh ua:crh_f";
+        let id = id.trim().to_ascii_lowercase();
+        let layout = id.split(':').next().unwrap_or_default();
+        LAYOUTS.split(' ').any(|l| l == layout)
+            && !id.contains("latin")
+            && !LATIN.split(' ').any(|l| l == id)
     }
 
     /// The id to save in config.toml.
@@ -95,8 +123,8 @@ impl Legend {
         self.xkb[0]
     }
 
-    /// Whether the legend's own characters are what to look for on the
-    /// keyboard.
+    /// Whether keyboards are sold with the legend's own characters on the
+    /// keys. If not, those of another one are what to look for.
     pub fn is_printed(&self) -> bool {
         self.printed
     }
@@ -110,7 +138,11 @@ impl Legend {
     /// The character to know the key by, if a keyboard with this legend has
     /// something else than a US one there.
     fn cap(&self, key: KeyCode) -> Option<char> {
-        if !self.printed || std::ptr::eq(self, Self::us()) {
+        if !self.printed {
+            let (_, on) = USED_ON.iter().find(|(id, _)| *id == self.id())?;
+            return Self::for_xkb(on)?.cap(key);
+        }
+        if std::ptr::eq(self, Self::us()) {
             return None;
         }
         let (plain, shifted) = self.chars(key)?;
@@ -153,12 +185,23 @@ impl Legend {
                 .position(|t| t == c)
                 .map(|i| KeyCode(POSITIONS[i]))
         };
-        // Caps Lock types the capital of any letter
+        // Caps Lock types the capital of any letter. (That of the micro sign
+        // of a Belgian keyboard is the Greek one)
         let mut lower = c.to_lowercase();
         let lower = lower.next().filter(|_| lower.next().is_none());
+        let lower = lower.map(|l| {
+            if l == 'μ' && !self.plain.contains(l) {
+                'µ'
+            } else {
+                l
+            }
+        });
         let plain = find(self.plain, c).or_else(|| find(self.plain, lower?));
         let shifted = find(self.shifted, c);
         match (plain, shifted) {
+            // One of two keys with the same capital: W and S of a Greek
+            // keyboard both have a capital sigma, and S is the sigma
+            (Some(p), Some(_)) if self.chars(p).is_some_and(|(_, capital)| capital == c) => Some(p),
             (Some(p), Some(s)) if p != s => Some(match shift {
                 Some(true) => s,
                 Some(false) => p,
@@ -179,6 +222,127 @@ fn char_name(c: char) -> Cow<'static, str> {
         _ => Cow::Owned(c.to_string()),
     }
 }
+
+/// Keyboards that layouts nobody sells keyboards for are used on, where that
+/// is not a US one.
+const USED_ON: &[(&str, &str)] = &[
+    ("cz:qwerty_bksl", "cz:qwerty"),
+    ("sk:qwerty_bksl", "sk:qwerty"),
+    ("de:neo", "de"),
+    ("de:qwerty", "de"),
+    ("fr:bepo", "fr"),
+    ("fr:latin9", "fr"),
+    ("fr:afnor", "fr"),
+    ("fo", "dk"),
+    ("mt", "gb"),
+    ("gb:dvorak", "gb"),
+    ("es:dvorak", "es"),
+    ("br:nodeadkeys", "br"),
+    ("latam:nodeadkeys", "latam"),
+    ("lt:ibm", "lt"),
+];
+
+/// Other xkb layouts and variants that type the same characters without
+/// Shift as one there is a table for (they differ in accent keys, in what
+/// AltGr types or on the key next to the left Shift). From xkeyboard-config
+/// 2.41, whose layouts and variants were all compared with the tables.
+const SAME_AS: &[(&str, &str)] = &[
+    (
+        "us",
+        "md iq:ku_alt ma:rif sy:ku_alt ml:us-mac ml:us-intl by:latin \
+         dz:qwerty-us-deadkeys cn:altgr-pinyin hr:us nl:us nl:mac gh:generic nz:mao \
+         us:euro us:intl us:alt-intl us:altgr-intl us:mac us:symbolic us:olpc2 us:hbs \
+         ee:us fr:us ca:eng de:us de:dsb in:eng it:us kr:kr104 lt:us mt:alt-us \
+         ir:ku_alt pl:legacy pl:csb pl:szl ru:cv_latin se:us tm:alt tr:alt tr:ku_alt \
+         ua:crh_alt",
+    ),
+    (
+        "gb",
+        "dz:qwerty-gb-deadkeys gb:extd gb:intl gb:gla gb:pl ie:unicodeexpert \
+         ie:clogaelach mt:alt-gb",
+    ),
+    (
+        "de",
+        "de:deadacute de:deadgraveacute de:deadtilde de:nodeadkeys de:e1 de:e2 de:t3 \
+         de:mac de:mac_nodeadkeys de:dsb_qwertz de:ro de:ro_nodeadkeys de:tr \
+         at:nodeadkeys at:mac",
+    ),
+    ("ch", "ch:de_nodeadkeys ch:de_mac ch:legacy"),
+    ("ch:fr", "ch:fr_nodeadkeys ch:fr_mac"),
+    (
+        "fr",
+        "ml dz tg ma:french ml:fr-oss dz:azerty-deadkeys cm:french fr:nodeadkeys fr:oss \
+         fr:oss_nodeadkeys fr:oss_latin9 fr:azerty fr:oci",
+    ),
+    (
+        "be",
+        "be:oss be:oss_latin9 be:iso-alternate be:nodeadkeys be:wang",
+    ),
+    ("es", "es:nodeadkeys es:deadtilde es:winkeys es:ast es:cat"),
+    ("latam", "latam:deadtilde"),
+    ("it", "it:nodeadkeys it:winkeys it:ibm it:fur it:scn"),
+    ("pt", "pt:nodeadkeys"),
+    ("br", "br:thinkpad"),
+    (
+        "dk",
+        "dk:nodeadkeys dk:winkeys dk:mac dk:mac_nodeadkeys fo:nodeadkeys",
+    ),
+    ("no", "no:nodeadkeys no:winkeys"),
+    (
+        "se",
+        "fi:winkeys fi:classic fi:nodeadkeys fi:mac se:nodeadkeys se:mac",
+    ),
+    ("is", "is:mac"),
+    ("lv", "lv:apostrophe lv:tilde"),
+    ("cz", "cz:winkeys"),
+    ("cz:qwerty", "cz:winkeys-qwerty"),
+    (
+        "hu",
+        "hu:standard hu:nodeadkeys hu:102_qwertz_comma_dead hu:102_qwertz_comma_nodead \
+         hu:102_qwertz_dot_dead hu:102_qwertz_dot_nodead",
+    ),
+    ("si", "si:alternatequotes"),
+    (
+        "rs:latin",
+        "ba:alternatequotes hr:alternatequotes me:latinalternatequotes \
+         rs:latinalternatequotes",
+    ),
+    ("tr", "tr:intl"),
+    ("jp", "jp:oadg109a jp:kana86"),
+    (
+        "us:dvorak",
+        "cz:dvorak-ucw us:dvorak-alt-intl us:dvorak-mac ee:dvorak ph:dvorak is:dvorak \
+         pl:dvorak pl:dvorak_quotes pl:dvorak_altquotes",
+    ),
+    ("us:colemak", "ph:colemak"),
+    ("us:workman", "us:workman-intl"),
+    (
+        "ru",
+        "by:ru kz:ruskaz ru:cv ru:kom ru:chm ru:srp ru:sah tj:legacy",
+    ),
+    ("ua", "ua:winkeys"),
+    (
+        "rs",
+        "me:cyrillic me:cyrillicalternatequotes rs:alternatequotes",
+    ),
+    ("mk", "mk:nodeadkeys"),
+    ("gr", "gr:simple"),
+    ("ara", "eg iq sy"),
+    ("ir", "af af:fa-olpc ir:pes_keypad"),
+    ("rs:latinyz", "ba:us me:latinyz"),
+    ("fr:bepo", "fr:bepo_latin9"),
+    ("us:dvp", "pl:dvp"),
+    ("nl", "nl:std"),
+    ("fr:latin9", "fr:latin9_nodeadkeys"),
+    ("pt:mac", "pt:mac_nodeadkeys"),
+    ("no:mac", "no:mac_nodeadkeys"),
+    (
+        "hu:qwerty",
+        "hu:101_qwerty_comma_dead hu:101_qwerty_comma_nodead hu:101_qwerty_dot_dead \
+         hu:101_qwerty_dot_nodead",
+    ),
+    ("us:colemak_dh_iso", "gb:colemak_dh no:colemak_dh"),
+];
 
 /// Every known legend, the US one first.
 const LEGENDS: &[Legend] = &[
@@ -356,14 +520,14 @@ const LEGENDS: &[Legend] = &[
     },
     Legend {
         name: "Slovenian/Croatian",
-        xkb: &["si", "hr"],
+        xkb: &["si"],
         printed: true,
         plain: "¸1234567890'+qwertzuiopšđasdfghjklčćžyxcvbnm,.-<  ",
         shifted: "¨!\"#$%&/()=?*QWERTZUIOPŠĐASDFGHJKLČĆŽYXCVBNM;:_>  ",
     },
     Legend {
-        name: "Serbian (Latin)",
-        xkb: &["rs:latin", "me", "ba"],
+        name: "Croatian/Serbian (Latin)",
+        xkb: &["rs:latin", "hr", "me", "ba"],
         printed: true,
         plain: "`1234567890'+qwertzuiopšđasdfghjklčćžyxcvbnm,.-<  ",
         shifted: "~!\"#$%&/()=?*QWERTZUIOPŠĐASDFGHJKLČĆŽYXCVBNM;:_>  ",
@@ -404,6 +568,13 @@ const LEGENDS: &[Legend] = &[
         shifted: "|!\"/$%?&*()_+QWERTYUIOP^¨ASDFGHJKL:`>ZXCVBNM'.É»  ",
     },
     Legend {
+        name: "Canadian (CSA)",
+        xkb: &["ca:multix"],
+        printed: true,
+        plain: "/1234567890-=qwertyuiop^çasdfghjkl;èàzxcvbnm,.éù  ",
+        shifted: "\\!@#$%?&*()_+QWERTYUIOP¨ÇASDFGHJKL:ÈÀZXCVBNM'\"ÉÙ  ",
+    },
+    Legend {
         name: "Japanese",
         xkb: &["jp"],
         printed: true,
@@ -412,7 +583,7 @@ const LEGENDS: &[Legend] = &[
     },
     Legend {
         name: "Dvorak",
-        xkb: &["us:dvorak", "us:dvorak-intl"],
+        xkb: &["us:dvorak"],
         printed: false,
         plain: "`1234567890[]',.pyfgcrl/=aoeuidhtns-\\;qjkxbmwvz<  ",
         shifted: "~!@#$%^&*(){}\"<>PYFGCRL?+AOEUIDHTNS_|:QJKXBMWVZ>  ",
@@ -536,6 +707,244 @@ const LEGENDS: &[Legend] = &[
         plain: "_ๅ/-ภถ\u{e38}\u{e36}คตจขชๆไำพะ\u{e31}\u{e35}รนยบลฟหกดเ\u{e49}\u{e48}าสวงฃผปแอ\u{e34}\u{e37}ทมใฝ<  ",
         shifted: "%+๑๒๓๔\u{e39}฿๕๖๗๘๙๐\"ฎฑธ\u{e4d}\u{e4a}ณฯญฐ,ฤฆฏโฌ\u{e47}\u{e4b}ษศซ.ฅ()ฉฮ\u{e3a}\u{e4c}?ฒฬฦ>  ",
     },
+    Legend {
+        name: "Czech (QWERTY, extra backslash)",
+        xkb: &["cz:qwerty_bksl"],
+        printed: false,
+        plain: ";+ěščřžýáíé=´qwertyuiopú)asdfghjklů§\\zxcvbnm,.-\\  ",
+        shifted: "°1234567890%ˇQWERTYUIOP/(ASDFGHJKL\"!|ZXCVBNM?:_|  ",
+    },
+    Legend {
+        name: "Slovak (QWERTY, extra backslash)",
+        xkb: &["sk:qwerty_bksl"],
+        printed: false,
+        plain: ";+ľščťžýáíé=´qwertyuiopúäasdfghjklô§\\zxcvbnm,.-\\  ",
+        shifted: "°1234567890%ˇQWERTYUIOP/(ASDFGHJKL\"!|ZXCVBNM?:_(  ",
+    },
+    Legend {
+        name: "Serbian (Latin, QWERTY)",
+        xkb: &["rs:latinyz"],
+        printed: false,
+        plain: "`1234567890'+qwertyuiopšđasdfghjklčćžzxcvbnm,.-<  ",
+        shifted: "~!\"#$%&/()=?*QWERTYUIOPŠĐASDFGHJKLČĆŽZXCVBNM;:_>  ",
+    },
+    Legend {
+        name: "German (Neo 2)",
+        xkb: &["de:neo"],
+        printed: false,
+        plain: "^1234567890-`xvlcwkhgfqß´uiaeosnrtdy üöäpzbm,.j   ",
+        shifted: "ˇ°§ℓ»«$€„“”—¸XVLCWKHGFQẞ~UIAEOSNRTDY ÜÖÄPZBM–•J   ",
+    },
+    Legend {
+        name: "French (BÉPO)",
+        xkb: &["fr:bepo"],
+        printed: false,
+        plain: "$\"«»()@+-/*=%bépoè^vdljzwauie,ctsrnmçàyx.k'qghfê  ",
+        shifted: "#1234567890°`BÉPOÈ!VDLJZWAUIE;CTSRNMÇÀYX:K?QGHFÊ  ",
+    },
+    Legend {
+        name: "Dvorak (international)",
+        xkb: &["us:dvorak-intl"],
+        printed: false,
+        plain: "`1234567890[]´,.pyfgcrl/=aoeuidhtns-\\;qjkxbmwvz\\  ",
+        shifted: "~!@#$%^&*(){}¨<>PYFGCRL?+AOEUIDHTNS_|:QJKXBMWVZ|  ",
+    },
+    Legend {
+        name: "Programmer Dvorak",
+        xkb: &["us:dvp"],
+        printed: false,
+        plain: "$&[{}(=*)+]!#;,.pyfgcrl/@aoeuidhtns-\\'qjkxbmwvz<  ",
+        shifted: "~%7531902468`:<>PYFGCRL?^AOEUIDHTNS_|\"QJKXBMWVZ>  ",
+    },
+    Legend {
+        name: "Colemak-DH (ISO)",
+        xkb: &["us:colemak_dh_iso"],
+        printed: false,
+        plain: "`1234567890-=qwfpbjluy;[]arstgmneio'#xcdv\\kh,./z  ",
+        shifted: "~!@#$%^&*()_+QWFPBJLUY:{}ARSTGMNEIO\"~XCDV|KH<>?Z  ",
+    },
+    Legend {
+        name: "Russian (phonetic)",
+        xkb: &["ru:phonetic"],
+        printed: false,
+        plain: "ю1234567890-чявертыуиопшщасдфгхйкл;'эзьцжбнм,./|  ",
+        shifted: "Ю!@ёЁъЪ&*()_ЧЯВЕРТЫУИОПШЩАСДФГХЙКЛ:\"ЭЗЬЦЖБНМ<>?¦  ",
+    },
+    Legend {
+        name: "Russian (phonetic, Windows)",
+        xkb: &["ru:phonetic_winkeys"],
+        printed: false,
+        plain: "ю1234567890-ьявертыуиопшщасдфгчйкл;'эзхцжбнм,./|  ",
+        shifted: "Ю!@ёЁъЪ&*()_ЬЯВЕРТЫУИОПШЩАСДФГЧЙКЛ:\"ЭЗХЦЖБНМ<>?¦  ",
+    },
+    Legend {
+        name: "Ukrainian (phonetic)",
+        xkb: &["ua:phonetic"],
+        printed: false,
+        plain: "'1234567890-=явертиуіопшщасдфгхйклґчюзьцжбнмїє//  ",
+        shifted: "~!\"#*:,.;()_+ЯВЕРТИУІОПШЩАСДФГХЙКЛҐЧЮЗЬЦЖБНМЇЄ?|  ",
+    },
+    Legend {
+        name: "Bulgarian (traditional phonetic)",
+        xkb: &["bg:phonetic"],
+        printed: false,
+        plain: "ч1234567890-=явертъуиопшщасдфгхйкл;'юзьцжбнм,./ѝ  ",
+        shifted: "Ч!@№$%€§*()–+ЯВЕРТЪУИОПШЩАСДФГХЙКЛ:\"ЮЗѝЦЖБНМ„“?Ѝ  ",
+    },
+    Legend {
+        name: "Bulgarian (new phonetic)",
+        xkb: &["bg:bas_phonetic"],
+        printed: false,
+        plain: "ю1234567890-=чшертъуиопящасдфгхйкл;'ьзжцвбнм,./ѝ  ",
+        shifted: "Ю!@№$%€§*()–+ЧШЕРТЪУИОПЯЩАСДФГХЙКЛ:\"ѝЗЖЦВБНМ„“?Ѝ  ",
+    },
+    Legend {
+        name: "Dutch",
+        xkb: &["nl"],
+        printed: false,
+        plain: "@1234567890/°qwertyuiop¨*asdfghjkl+´<zxcvbnm,.-]  ",
+        shifted: "§!\"#$%&_()'?~QWERTYUIOP^|ASDFGHJKL±`>ZXCVBNM;:=[  ",
+    },
+    Legend {
+        name: "Faroese",
+        xkb: &["fo"],
+        printed: false,
+        plain: "½1234567890+´qwertyuiopåðasdfghjklæø'zxcvbnm,.-<  ",
+        shifted: "§!\"#¤%&/()=?`QWERTYUIOPÅÐASDFGHJKLÆØ*ZXCVBNM;:_>  ",
+    },
+    Legend {
+        name: "Maltese",
+        xkb: &["mt"],
+        printed: false,
+        plain: "ċ1234567890-=qwertyuiopġħasdfghjkl;'#zxcvbnm,./ż  ",
+        shifted: "Ċ!\"€$%^&*()_+QWERTYUIOPĠĦASDFGHJKL:@~ZXCVBNM<>?Ż  ",
+    },
+    Legend {
+        name: "British (Macintosh)",
+        xkb: &["gb:mac"],
+        printed: true,
+        plain: "§1234567890-=qwertyuiop[]asdfghjkl;'\\zxcvbnm,./`  ",
+        shifted: "±!@£$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"|ZXCVBNM<>?~  ",
+    },
+    Legend {
+        name: "Dvorak (British)",
+        xkb: &["gb:dvorak"],
+        printed: false,
+        plain: "`1234567890[]',.pyfgcrl/=aoeuidhtns-#;qjkxbmwvz\\  ",
+        shifted: "¬!\"£$%^&*(){}@<>PYFGCRL?+AOEUIDHTNS_~:QJKXBMWVZ|  ",
+    },
+    Legend {
+        name: "Dvorak (left hand)",
+        xkb: &["us:dvorak-l"],
+        printed: false,
+        plain: "`[]/pfmlj4321;qbyurso.65=-kcdtheaz87\\'xgvwni,09<  ",
+        shifted: "~{}?PFMLJ$#@!:QBYURSO>^%+_KCDTHEAZ*&|\"XGVWNI<)(>  ",
+    },
+    Legend {
+        name: "Dvorak (right hand)",
+        xkb: &["us:dvorak-r"],
+        printed: false,
+        plain: "`1234jlmfp/[]56q.orsuyb;=78zaehtdck-\\90x,inwvg'<  ",
+        shifted: "~!@#$JLMFP?{}%^Q>ORSUYB:+&*ZAEHTDCK_|()X<INWVG\">  ",
+    },
+    Legend {
+        name: "Dvorak (Spanish)",
+        xkb: &["es:dvorak"],
+        printed: false,
+        plain: "º1234567890'¡.,ñpyfgchl`+aoeuidrtns´ç-qjkxbmwvz<  ",
+        shifted: "ª!\"·$%&/()=?¿:;ÑPYFGCHL^*AOEUIDRTNS¨Ç_QJKXBMWVZ>  ",
+    },
+    Legend {
+        name: "German (QWERTY)",
+        xkb: &["de:qwerty"],
+        printed: false,
+        plain: "^1234567890ß´qwertyuiopü+asdfghjklöä#zxcvbnm,.-<  ",
+        shifted: "°!\"§$%&/()=?`QWERTYUIOPÜ*ASDFGHJKLÖÄ'ZXCVBNM;:_>  ",
+    },
+    Legend {
+        name: "French (legacy)",
+        xkb: &["fr:latin9"],
+        printed: false,
+        plain: "œ&é\"'(-è_çà)=azertyuiop^$qsdfghjklmù*wxcvbn,;:!<  ",
+        shifted: "Œ1234567890°+AZERTYUIOP¨£QSDFGHJKLM%µWXCVBN?./§>  ",
+    },
+    Legend {
+        name: "French (AFNOR)",
+        xkb: &["fr:afnor"],
+        printed: false,
+        plain: "@àéèê()‘’«»'^azertyuiop-+qsdfghjklm/*wxcvbn.,:;<  ",
+        shifted: "#1234567890\"¨AZERTYUIOP–±QSDFGHJKLM\\½WXCVBN?!…=>  ",
+    },
+    Legend {
+        name: "French (Macintosh)",
+        xkb: &["fr:mac"],
+        printed: true,
+        plain: "@&é\"'(§è!çà)-azertyuiop^$qsdfghjklmù`wxcvbn,;:=<  ",
+        shifted: "#1234567890°_AZERTYUIOP¨*QSDFGHJKLM%£WXCVBN?./+>  ",
+    },
+    Legend {
+        name: "Portuguese (Macintosh)",
+        xkb: &["pt:mac"],
+        printed: true,
+        plain: "`1234567890'+qwertyuiopº´asdfghjklç~\\zxcvbnm,.-<  ",
+        shifted: "~!\"#$%&/()=?*QWERTYUIOPª`ASDFGHJKLÇ^|ZXCVBNM;:_>  ",
+    },
+    Legend {
+        name: "Norwegian (Macintosh)",
+        xkb: &["no:mac"],
+        printed: true,
+        plain: "|1234567890+`qwertyuiopå¨asdfghjkløæ@zxcvbnm,.-<  ",
+        shifted: "§!\"#¤%&/()=?´QWERTYUIOPÅ^ASDFGHJKLØÆ*ZXCVBNM;:_>  ",
+    },
+    Legend {
+        name: "Brazilian (no accent keys)",
+        xkb: &["br:nodeadkeys"],
+        printed: false,
+        plain: "'1234567890-=qwertyuiop'[asdfghjklç~]zxcvbnm,.;\\/ ",
+        shifted: "\"!@#$%¨&*()_+QWERTYUIOP`{ASDFGHJKLÇ^}ZXCVBNM<>:|? ",
+    },
+    Legend {
+        name: "Latin American (no accent keys)",
+        xkb: &["latam:nodeadkeys"],
+        printed: false,
+        plain: "|1234567890'¿qwertyuiop`+asdfghjklñ´çzxcvbnm,.-<  ",
+        shifted: "°!\"#$%&/()=?¡QWERTYUIOP^*ASDFGHJKLÑ¨ÇZXCVBNM;:_>  ",
+    },
+    Legend {
+        name: "Hungarian (QWERTY)",
+        xkb: &["hu:qwerty"],
+        printed: true,
+        plain: "í123456789öüóqwertyuiopőúasdfghjkléáűzxcvbnm,.-<  ",
+        shifted: "Í'\"+!%/=()ÖÜÓQWERTYUIOPŐÚASDFGHJKLÉÁŰZXCVBNM?:_>  ",
+    },
+    Legend {
+        name: "Romanian (standard)",
+        xkb: &["ro:std"],
+        printed: true,
+        plain: "„1234567890-=qwertyuiopăîasdfghjklșțâzxcvbnm,./\\  ",
+        shifted: "”!@#$%^&*()_+QWERTYUIOPĂÎASDFGHJKLȘȚÂZXCVBNM;:?|  ",
+    },
+    Legend {
+        name: "Romanian (QWERTZ)",
+        xkb: &["ro:winkeys"],
+        printed: false,
+        plain: "]1234567890+'qwertzuiopăîasdfghjklșțâyxcvbnm,.-<  ",
+        shifted: "[!\"#¤%&/()=?*QWERTZUIOPĂÎASDFGHJKLȘȚÂYXCVBNM;:_>  ",
+    },
+    Legend {
+        name: "Lithuanian (IBM)",
+        xkb: &["lt:ibm"],
+        printed: false,
+        plain: "`!\"/;:,.?()_+ąžertyuiopį„asdfghjklųė\\zūcvbnmčšę<  ",
+        shifted: "~1234567890-=ĄŽERTYUIOPĮ“ASDFGHJKLŲĖ|ZŪCVBNMČŠĘ>  ",
+    },
+    Legend {
+        name: "Polish (QWERTZ)",
+        xkb: &["pl:qwertz"],
+        printed: false,
+        plain: "˙1234567890+'qwertzuiopżśasdfghjklłąóyxcvbnm,.-<  ",
+        shifted: "˛!\"#$%&/()=?*QWERTZUIOPńćASDFGHJKLŁęźYXCVBNM;:_>  ",
+    },
 ];
 
 #[cfg(test)]
@@ -634,5 +1043,147 @@ mod tests {
         assert_eq!(keymap::key_name(KeyCode(44)), "Y");
         Legend::us().activate();
         assert_eq!(keymap::key_name(KeyCode(44)), "Z");
+    }
+
+    #[test]
+    fn a_variant_counts_as_its_layout_only_if_it_types_the_same() {
+        let id = |id: &str| Legend::for_xkb(id).map(|l| l.id());
+        for (variant, legend) in [
+            ("de:T3", "de"),
+            ("ch:fr_nodeadkeys", "ch:fr"),
+            ("cz:winkeys-qwerty", "cz:qwerty"),
+            ("us:altgr-intl", "us"),
+            ("bg:phonetic", "bg:phonetic"),
+            ("pl:dvp", "us:dvp"),
+        ] {
+            assert_eq!(id(variant), Some(legend), "{variant}");
+        }
+        // Letters elsewhere, or accent keys where the layout has none
+        for variant in [
+            "fr:ergol",
+            "bg:bekl",
+            "gr:polytonic",
+            "fr:dvorak",
+            "vn",
+            "us:xx",
+        ] {
+            assert_eq!(id(variant), None, "{variant}");
+        }
+        let mut names: Vec<&str> = LEGENDS.iter().flat_map(|l| l.xkb).copied().collect();
+        for (own, ids) in SAME_AS {
+            assert_eq!(id(own), Some(*own), "{own}");
+            names.extend(ids.split(' '));
+        }
+        let all = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all, "an xkb name is listed twice");
+        assert!(names.iter().all(|n| *n == n.to_lowercase()));
+        for (id, on) in USED_ON {
+            assert!(!Legend::for_xkb(id).unwrap().is_printed());
+            assert!(Legend::for_xkb(on).unwrap().is_printed());
+        }
+    }
+
+    #[test]
+    fn the_script_of_a_layout_without_a_table_is_known() {
+        for id in ["bg:bekl", "gr:polytonic", "kh", "ir:ku_ara", "af:ps"] {
+            assert!(Legend::other_script(id), "{id}");
+        }
+        for id in [
+            "fr:ergol",
+            "vn",
+            "rs:latinunicode",
+            "ua:crh",
+            "kz:latin",
+            "xx",
+            "",
+        ] {
+            assert!(!Legend::other_script(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_letter_on_two_keys_is_on_the_one_whose_letter_it_is() {
+        let key = |id: &str, c| {
+            let legend = Legend::for_xkb(id).unwrap();
+            [None, Some(false), Some(true)].map(|shift| legend.key_for_char(c, shift).unwrap().0)
+        };
+        // Sigma, and the final sigma left of it
+        assert_eq!(key("gr", 'Σ'), [31; 3]);
+        assert_eq!(key("gr", 'σ'), [31; 3]);
+        assert_eq!(key("gr", 'ς'), [17; 3]);
+        // The capital of the dotless i is not that of the dotted one
+        assert_eq!(key("tr", 'I')[2], 23);
+        assert_eq!(key("tr", 'İ'), [40; 3]);
+        // On no other layout do two keys share just the capital
+        for l in Legend::known() {
+            let shared = Legend::typing_keys().any(|key| {
+                let (plain, capital) = l.chars(key).unwrap();
+                capital.is_uppercase()
+                    && Legend::typing_keys()
+                        .filter_map(|other| l.chars(other))
+                        .any(|(p, c)| c == capital && p != plain)
+            });
+            assert_eq!(shared, l.id() == "gr", "{}", l.name);
+        }
+    }
+
+    #[test]
+    fn keys_are_named_by_what_is_printed_on_them() {
+        let name = |id: &str, key| Legend::for_xkb(id).unwrap().key_name(KeyCode(key));
+        // Nobody sells keyboards for these: they are typed on others
+        assert_eq!(name("bg:phonetic", 16), "Q");
+        assert_eq!(name("us:dvp", 16), "Q");
+        assert_eq!(name("de:neo", 44), "Y");
+        assert_eq!(name("fr:bepo", 16), "A");
+        assert_eq!(name("cz:qwerty_bksl", 21), "Y");
+        assert_eq!(name("cz:qwerty_bksl", 3), name("cz:qwerty", 3));
+    }
+    #[test]
+    fn common_layouts_that_differ_from_their_base_have_a_table() {
+        let id = |id: &str| Legend::for_xkb(id).map(|l| l.id());
+        for own in [
+            "nl",
+            "mt",
+            "gb:mac",
+            "de:qwerty",
+            "fr:latin9",
+            "fr:afnor",
+            "fr:mac",
+            "br:nodeadkeys",
+            "latam:nodeadkeys",
+            "hu:qwerty",
+            "ro:std",
+            "ro:winkeys",
+            "us:dvorak-l",
+            "us:dvorak-r",
+        ] {
+            assert_eq!(id(own), Some(own));
+        }
+        let key = |id: &str, c| Legend::for_xkb(id).unwrap().key_for_char(c, None);
+        // Croatian has a live backquote left of the 1, Slovenian an accent
+        assert_eq!(key("hr", '`'), Some(KeyCode(41)));
+        assert_eq!(key("si", '`'), None);
+        assert_eq!(key("hr", 'ž'), Some(KeyCode(43)));
+        assert_eq!(key("ro:std", 'ș'), Some(KeyCode(39)));
+        assert_eq!(key("hu:qwerty", 'y'), Some(KeyCode(21)));
+        // What is on the keys of those that keyboards are sold with
+        let name = |id: &str, key| Legend::for_xkb(id).unwrap().key_name(KeyCode(key));
+        assert_eq!(name("gb:mac", 43), "Backslash");
+        assert_eq!(name("fr:mac", 53), "Equals");
+        assert_eq!(name("ro:std", 39), "Ș");
+        assert_eq!(name("de:qwerty", 44), "Y");
+        assert_eq!(name("nl", 26), "LeftBracket");
+    }
+
+    #[test]
+    fn the_capital_of_the_micro_sign_is_on_its_key() {
+        for shift in [None, Some(false), Some(true)] {
+            let key = |id: &str, c| Legend::for_xkb(id).unwrap().key_for_char(c, shift);
+            assert_eq!(key("be", '\u{39c}'), Some(KeyCode(43)));
+            assert_eq!(key("gr", '\u{39c}'), Some(KeyCode(50)));
+            assert_eq!(key("de", '\u{39c}'), None);
+        }
     }
 }

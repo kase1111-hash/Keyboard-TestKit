@@ -250,6 +250,12 @@ impl AutoTestInfo {
         }
     }
 
+    /// Whether `step` ended with `outcome`.
+    fn step_was(&self, step: StepKind, outcome: &str) -> bool {
+        let mut steps = self.steps.iter();
+        steps.any(|s| s.step == step.title() && s.outcome == outcome)
+    }
+
     /// "Key sweep skipped, Rollover not reached" for the steps with one of
     /// `outcomes`; empty if there are none.
     fn steps_with(&self, outcomes: &[&str]) -> String {
@@ -371,6 +377,7 @@ impl KeyCoverage {
             .working_keys(keyboard, input)
             .into_iter()
             .collect();
+        let unproven = auto_test.unproven_keys();
         pressed.sort_by_key(|k| reading_order(*k));
         let missing = AutoTest::failed_keys(findings);
         let unconfirmed: HashSet<KeyCode> = findings
@@ -391,9 +398,11 @@ impl KeyCoverage {
                 for key in &plan.keys {
                     let list = if missing.contains(key) {
                         &mut entry.missing
-                    } else if pressed.contains(key) || auto_test.verified_keys().contains(key) {
+                    } else if pressed.contains(key)
+                        || (auto_test.verified_keys().contains(key) && !unproven.contains(key))
+                    {
                         &mut entry.registered
-                    } else if !source.can_report(*key) {
+                    } else if !auto_test.can_report(*key) {
                         &mut entry.not_checkable
                     } else if unconfirmed.contains(key) {
                         &mut entry.unconfirmed
@@ -438,10 +447,9 @@ impl KeyCoverage {
         };
         Self {
             swept: auto_test.current_step() == Some(StepKind::Sweep)
-                || auto_test
-                    .outcomes()
-                    .iter()
-                    .any(|(step, _)| *step == StepKind::Sweep),
+                || auto_test.outcomes().iter().any(|(step, outcome)| {
+                    *step == StepKind::Sweep && *outcome != StepOutcome::Unsupported
+                }),
             sections,
             // (Hotkeys have no numbers, but the sweep heard them. A key of a
             // pad may send nothing but a shortcut)
@@ -451,7 +459,7 @@ impl KeyCoverage {
                     .chain(auto_test.verified_keys())
                     .chain(keyboard.all_keys().map(|(key, _)| key).filter(|_| pad))
                     .copied()
-                    .filter(|k| !in_a_section(k)),
+                    .filter(|k| !in_a_section(k) && !unproven.contains(k)),
             ),
             presses_approximate: !source.has_release_events(),
             per_key,
@@ -744,6 +752,9 @@ fn result_text(issues: u32, total_events: u64, auto_test: &AutoTestInfo, keys: u
         ),
         "complete" if keys == 0 => {
             format!("{found}, but no key was tested{missed}")
+        }
+        "complete" if auto_test.step_was(StepKind::Sweep, "unsupported") => {
+            format!("{found}, but the keys could not be checked{missed}")
         }
         "complete" if auto_test.steps.iter().any(|s| s.outcome == "skipped") => format!(
             "{found}, but the auto test is not complete: {keys} key{plural} registered{missed}"

@@ -16,6 +16,7 @@ use crossterm::event::{
     KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventState, KeyModifiers, MediaKeyCode,
     ModifierKeyCode,
 };
+use std::collections::HashSet;
 
 /// How a terminal names the key that was pressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,12 +33,38 @@ pub enum TerminalKind {
     PressOnly,
 }
 
+/// How far the layouts that are set can be trusted to be the ones the user
+/// types on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayoutTrust {
+    /// The user chose the first one
+    pub chosen: bool,
+    /// They are a guess: the system does not say, or it is not the one the
+    /// keyboard is on (SSH)
+    pub guessed: bool,
+    /// Layouts the system is set to that no table fits, by their xkb names
+    pub no_table: Vec<String>,
+}
+
+impl LayoutTrust {
+    /// A Latin layout the system is set to that no table fits: any character
+    /// may come from another key than on the layouts there are tables for.
+    pub fn unknown_latin(&self) -> Option<&str> {
+        let mut ids = self.no_table.iter().map(String::as_str);
+        ids.find(|id| !Legend::other_script(id))
+    }
+}
+
 /// A character typed since the layout was last forgotten.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Typed {
     c: char,
     modifiers: KeyModifiers,
     presses: u32,
+    /// The layout in use at the time, as far as it was known then
+    legend: &'static Legend,
+    /// The key the press was taken for at the time
+    key: Option<KeyCode>,
 }
 
 /// AltGr, as Windows reports it.
@@ -59,14 +86,15 @@ const CAPS_LOCK_RUN: usize = 3;
 /// have the last word: one that only another of those layouts has makes that
 /// one current, and one that none of them has shows that the layout is not
 /// known. Then only the letters can still be placed: `1` or `-` are on other
-/// keys on other layouts.
+/// keys on other layouts. What a system says that does not know the keyboard,
+/// or that there is no table for, does not prove that a key is missing
+/// ([`LayoutTrust`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalKeys {
     kind: TerminalKind,
     /// The layouts as set
     configured: Vec<&'static Legend>,
-    /// None was set
-    assumed: bool,
+    trust: LayoutTrust,
     /// The same, the one in use first
     legends: Vec<&'static Legend>,
     /// The character that showed that the layout is none of `legends`
@@ -86,7 +114,7 @@ impl TerminalKeys {
         let mut keys = Self {
             kind,
             configured: Vec::new(),
-            assumed: false,
+            trust: LayoutTrust::default(),
             legends: Vec::new(),
             stray: None,
             typed: Vec::new(),
@@ -100,23 +128,30 @@ impl TerminalKeys {
 
     /// Change the layouts to look characters up in (see [`TerminalKeys::new`]).
     pub fn set_legends(&mut self, legends: &[&'static Legend]) {
-        let assumed = legends.is_empty();
+        self.set_layouts(legends, LayoutTrust::default());
+    }
+
+    /// Change the layouts to look characters up in, and how far they can be
+    /// trusted.
+    pub fn set_layouts(&mut self, legends: &[&'static Legend], mut trust: LayoutTrust) {
+        trust.guessed |= legends.is_empty();
         let mut legends = legends.to_vec();
         // Nobody types only Cyrillic or Greek: the other layout such a
         // keyboard is switched to is US, set up or not
         if !legends.iter().any(|l| l.key_for_char('a', None).is_some()) {
             legends.push(Legend::us());
         }
-        if self.configured == legends && self.assumed == assumed {
+        self.trust = trust;
+        if self.configured == legends {
             return;
         }
-        self.assumed = assumed;
         self.configured = legends;
         self.legends = self.configured.clone();
         self.stray = None;
         // Those typed so far may well show again which layout it is
-        for t in self.typed.clone() {
-            self.learn_layout(t.c, t.modifiers);
+        for i in 0..self.typed.len() {
+            self.learn_layout(self.typed[i].c, self.typed[i].modifiers);
+            self.typed[i].legend = self.legends[0];
         }
         self.update_reportable();
     }
@@ -143,11 +178,93 @@ impl TerminalKeys {
         self.stray
     }
 
+    /// How far the layouts set can be trusted.
+    pub fn trust(&self) -> &LayoutTrust {
+        &self.trust
+    }
+
     /// Whether the layout in use was set, and everything typed is on it: then
     /// a character that never arrived says that its key was not pressed or
     /// does not work.
     pub fn layout_known(&self) -> bool {
-        !self.assumed && self.stray.is_none() && self.unplaced().0.is_empty()
+        !self.trust.guessed
+            && self.trust.unknown_latin().is_none()
+            && self.stray.is_none()
+            && self.unplaced().0.is_empty()
+    }
+
+    /// Whether a letter that never arrived says that. The letters are on any
+    /// Latin layout, so for them it does not have to be known which one it
+    /// is, unless they may have moved, or some keys typed another script.
+    pub fn letters_known(&self) -> bool {
+        self.trust.unknown_latin().is_none()
+            && !self.unplaced().0.iter().any(|c| is_other_script(*c))
+    }
+
+    /// Whether `key` may have been pressed with Caps Lock on all the same: what
+    /// it types then was typed, and taken for another key that has the same
+    /// capital (both W and S of a Greek keyboard type a capital sigma), or it
+    /// types nothing then (the µ of a Belgian one, in some terminals).
+    pub fn hidden_by_caps_lock(&self, key: KeyCode) -> bool {
+        self.typed.iter().filter(|t| t.c.is_uppercase()).any(|t| {
+            self.placed(t)
+                .and_then(|(legend, _)| legend.chars(key))
+                .is_some_and(|(plain, capital)| capital == t.c || plain == 'µ')
+        })
+    }
+
+    /// Layouts set, other than the one taken to be in use, that everything
+    /// typed fits at least as well: all that a Japanese keyboard types is on a
+    /// US one too, and Dvorak only has the same characters on other keys.
+    pub fn other_fits(&self) -> Vec<&'static Legend> {
+        if self.trust.chosen || self.typed.is_empty() {
+            return Vec::new();
+        }
+        let typed = |c: char| {
+            self.typed
+                .iter()
+                .any(|t| t.c.to_lowercase().eq(c.to_lowercase()))
+        };
+        // Of the keys every keyboard has
+        let never_came = |legend: &'static Legend| {
+            Legend::typing_keys()
+                .filter(|key| !matches!(key.0, 86 | 89 | 124))
+                .filter_map(|key| plain_press(self.kind, legend, key))
+                .filter(|c| !typed(*c))
+                .count()
+        };
+        let (used, others) = (self.legends[0], &self.legends[1..]);
+        // What the key next to the left Shift types tells nothing: layouts that
+        // share a table differ there
+        let tells = |t: &&Typed| {
+            let place = place(self.kind, used, t.c, t.modifiers);
+            !place.foreign && place.key.is_some_and(|key| key.0 != 86)
+        };
+        let fits = |l: &Legend| {
+            let mut typed = self.typed.iter().filter(tells);
+            typed.all(|t| self.fits(l, t.c, t.modifiers))
+        };
+        others
+            .iter()
+            .copied()
+            .filter(|l| fits(l) && never_came(l) <= never_came(used))
+            .collect()
+    }
+
+    /// Which key is missing if `legend` is the layout in use and not the one
+    /// taken for it, on which `key` is: the one that types the same there, or
+    /// none.
+    pub fn missing_on(&self, legend: &'static Legend, key: KeyCode) -> Option<KeyCode> {
+        let place = |t: &Typed| place(self.kind, legend, t.c, t.modifiers).key;
+        if !self.typed.iter().any(|t| place(t) == Some(key)) {
+            // An accent key there types nothing
+            return plain_press(self.kind, legend, key).map(|_| key);
+        }
+        let (plain, _) = self.legends[0].chars(key)?;
+        let there = Legend::typing_keys().find(|k| legend.chars(*k).is_some_and(|c| c.0 == plain));
+        // Not every keyboard has these: a British layout types the backslash
+        // with the one next to the left Shift
+        there.filter(|k| !matches!(k.0, 86 | 89 | 124))
     }
 
     /// Whether Caps Lock is on, as the letters typed show it.
@@ -208,6 +325,7 @@ impl TerminalKeys {
             .copied()
             .chain(ctrl_chord.then(Legend::us))
             .filter_map(move |legend| place(self.kind, legend, c, modifiers).key)
+            .chain(dotless_i(c))
     }
 
     /// Note a key press: what it says about the layout, and the character if
@@ -224,10 +342,12 @@ impl TerminalKeys {
             return;
         }
         let modifiers = event.modifiers & (ALTGR | KeyModifiers::SHIFT);
+        let news = self.learn_layout(c, modifiers);
+        let legend = self.legends[0];
         let known = self
             .typed
             .iter_mut()
-            .find(|t| t.c == c && t.modifiers == modifiers);
+            .find(|t| t.c == c && t.modifiers == modifiers && t.legend == legend);
         if let Some(typed) = known {
             typed.presses = typed.presses.saturating_add(u32::from(!again));
         } else if self.typed.len() < TYPED_MAX {
@@ -235,11 +355,19 @@ impl TerminalKeys {
                 c,
                 modifiers,
                 presses: 1,
+                legend,
+                key: self.key_for(event),
             });
         }
-        if self.learn_layout(c, modifiers) {
+        if news {
             self.update_reportable();
         }
+    }
+
+    /// Whether `legend` may be the layout in use, by a character typed.
+    fn fits(&self, legend: &Legend, c: char, modifiers: KeyModifiers) -> bool {
+        let place = place(self.kind, legend, c, modifiers);
+        place.key.is_some() && !place.foreign
     }
 
     /// What a typed character says about the layout. Returns whether that is
@@ -250,11 +378,7 @@ impl TerminalKeys {
         if c.is_ascii_alphabetic() && self.stray.is_some_and(is_other_script) {
             self.stray = None;
         }
-        let fits = |l: &&'static Legend| {
-            let place = place(self.kind, l, c, modifiers);
-            place.key.is_some() && !place.foreign
-        };
-        match self.legends.iter().position(fits) {
+        match self.legends.iter().position(|l| self.fits(l, c, modifiers)) {
             Some(0) => {}
             // (What AltGr types says nothing: it is not in the tables)
             Some(i) if !modifiers.contains(ALTGR) => {
@@ -274,10 +398,62 @@ impl TerminalKeys {
 
     /// The keys of the characters typed, as the layout is known by now.
     pub fn typed_keys(&self) -> Vec<KeyCode> {
-        self.typed
-            .iter()
-            .filter_map(|t| place(self.kind, self.legends[0], t.c, t.modifiers).key)
-            .collect()
+        let placed = self.typed.iter().filter_map(|t| self.placed(t));
+        placed.map(|(_, key)| key).collect()
+    }
+
+    /// Keys that presses were taken for before it showed which layout is in
+    /// use, and that typed none of the characters after all.
+    pub fn misplaced_keys(&self) -> Vec<KeyCode> {
+        let typed = self.typed_keys();
+        let taken_for = self.typed.iter().filter_map(|t| t.key);
+        taken_for.filter(|key| !typed.contains(key)).collect()
+    }
+
+    /// Keys that type the same as another one, so that a press shows neither
+    /// of them to work: the two of a Japanese keyboard with a backslash.
+    pub fn twin_keys(&self) -> &'static [KeyCode] {
+        match self.legends.iter().any(|l| l.id() == "jp") {
+            true => &[KeyCode(89), KeyCode(124)],
+            false => &[],
+        }
+    }
+
+    /// Whether one of the layouts set has accent keys, which can swallow the
+    /// key pressed after them.
+    pub fn has_accent_keys(&self) -> bool {
+        self.legends.iter().any(|legend| {
+            Legend::typing_keys()
+                .filter_map(|key| legend.chars(key))
+                .any(|(plain, _)| matches!(plain, '´' | '¨' | '^' if legend.id() != "jp"))
+        })
+    }
+
+    /// The key a character came from and the layout it was typed on, as they
+    /// are known by now: the one in use then, if that was more than a guess,
+    /// or else the one in use now.
+    fn placed(&self, t: &Typed) -> Option<(&'static Legend, KeyCode)> {
+        let then = Some(t.legend).filter(|l| self.was_in_use(l));
+        then.into_iter()
+            .chain(self.legends.iter().copied())
+            .find_map(|l| Some((l, place(self.kind, l, t.c, t.modifiers).key?)))
+            .or_else(|| Some((self.legends[0], dotless_i(t.c)?)))
+    }
+
+    /// Whether `legend` was in use for certain: by characters typed that it
+    /// has without Shift, and the others set not at all. One symbol alone may
+    /// be typed with AltGr, like `[` on a German keyboard.
+    fn was_in_use(&self, legend: &'static Legend) -> bool {
+        let tells = |t: &&Typed| {
+            let key = place(self.kind, legend, t.c, t.modifiers).key;
+            let plain = key.and_then(|key| legend.chars(key)).map(|(c, _)| c);
+            let mut others = self.legends.iter().filter(|l| **l != legend);
+            plain.is_some_and(|plain| t.c.to_lowercase().eq(plain.to_lowercase()))
+                && others.all(|l| !self.fits(l, t.c, t.modifiers))
+        };
+        let typed_then = self.typed.iter().filter(|t| t.legend == legend);
+        let telling: HashSet<char> = typed_then.filter(tells).map(|t| t.c).collect();
+        telling.len() > 1 || telling.iter().any(|c| c.is_alphabetic())
     }
 
     /// The characters typed that no key of the layout types, with or without
@@ -338,10 +514,11 @@ impl TerminalKeys {
         let shift = event.modifiers.contains(KeyModifiers::SHIFT);
         let mut c = typed;
         let mut capital = typed.is_uppercase();
-        if is_other_script(typed) {
-            if let Some(us) = self.us_letter(typed) {
-                c = us;
-            }
+        let us_key = is_other_script(typed).then(|| self.us_key(typed)).flatten();
+        if let Some(((plain, _), on_shift_level)) = us_key {
+            c = plain;
+            // Arabic and Thai have no capitals that show it
+            capital |= on_shift_level;
         }
         let mut modifiers = event.modifiers;
         if c.is_ascii_alphabetic() {
@@ -355,7 +532,15 @@ impl TerminalKeys {
             };
             modifiers.set(KeyModifiers::SHIFT, capital);
         } else {
-            if self.kind == TerminalKind::Kitty && shift {
+            if let Some(((_, shifted), on_shift_level)) = us_key {
+                let with_shift = match self.kind {
+                    TerminalKind::PressOnly => on_shift_level,
+                    _ => shift,
+                };
+                if with_shift {
+                    c = shifted;
+                }
+            } else if self.kind == TerminalKind::Kitty && shift {
                 let key = place(self.kind, self.legends[0], c, event.modifiers).key;
                 if let Some((_, shifted)) = key.and_then(|k| self.legends[0].chars(k)) {
                     c = shifted;
@@ -370,18 +555,22 @@ impl TerminalKeys {
         }
     }
 
-    /// The US letter on the key that types `c`, a letter of another script.
+    /// What the key that types `c`, a letter of another script, types on a US
+    /// layout without and with Shift, and whether `c` is what it types with
+    /// Shift.
     ///
     /// The layouts set come first: the same letter is on another key of a
     /// Russian, a Bulgarian and a Serbian keyboard.
-    fn us_letter(&self, c: char) -> Option<char> {
+    fn us_key(&self, c: char) -> Option<((char, char), bool)> {
         self.legends
             .iter()
             .copied()
             .chain(Legend::known())
-            .find_map(|l| l.key_for_char(c, None))
-            .and_then(|key| Legend::us().chars(key))
-            .map(|(plain, _)| plain)
+            .find_map(|l| {
+                let key = l.key_for_char(c, None)?;
+                let (plain, shifted) = l.chars(key)?;
+                Some((Legend::us().chars(key)?, c == shifted && c != plain))
+            })
     }
 
     /// The keys of a command keystroke's character, for telling it from test
@@ -476,10 +665,18 @@ fn plain_press(kind: TerminalKind, legend: &Legend, key: KeyCode) -> Option<char
         '`' if !grave_key || legend.id() == "mk" => None,
         // The key left of the 1 of a Japanese keyboard switches the input mode
         '半' | ' ' => None,
+        // Both of these keys of a Japanese keyboard type a backslash, so
+        // neither can be told to work
+        '\\' | '¥' if legend.id() == "jp" => None,
         '<' if kind == TerminalKind::Console && legend == Legend::us() => Some('\\'),
-        '¥' if kind == TerminalKind::Console => Some('\\'),
         c => Some(c),
     }
+}
+
+/// The key of the Turkish dotless i, on a layout that does not have it: the I
+/// key, whose capital is the same.
+fn dotless_i(c: char) -> Option<KeyCode> {
+    (c == 'ı').then_some(KeyCode(23))
 }
 
 /// Whether a character is a letter of a script other than Latin, whose
@@ -857,7 +1054,7 @@ mod tests {
                 .collect()
         };
         // Only an ISO keyboard has key 86, and only Japanese and Brazilian
-        // ones 89 and 124
+        // ones 89 and 124. Both of those type a backslash on a Japanese one
         assert_eq!(not_checkable(PressOnly, "us"), [86, 89, 124]);
         assert_eq!(not_checkable(Console, "us"), [86, 89, 124]);
         assert_eq!(not_checkable(Kitty, "us"), [89, 124]);
@@ -867,7 +1064,10 @@ mod tests {
         assert_eq!(not_checkable(Kitty, "gb"), [89, 124]);
         assert_eq!(not_checkable(Kitty, "ru"), [89, 124]);
         assert_eq!(not_checkable(Kitty, "br"), [26, 40, 124]);
-        assert_eq!(not_checkable(Kitty, "jp"), [41]);
+        assert_eq!(not_checkable(Kitty, "jp"), [41, 89, 124]);
+        for kind in [PressOnly, Console] {
+            assert!(not_checkable(kind, "jp").ends_with(&[89, 124]));
+        }
     }
 
     #[test]
@@ -1033,5 +1233,130 @@ mod tests {
         assert!(keys.caps_lock());
         keys.note_caps_lock(&enter);
         assert!(!keys.caps_lock());
+    }
+
+    #[test]
+    fn commands_work_on_scripts_without_capitals() {
+        let command = |kind, ids: &[&str], c, modifiers| {
+            let key = keys(kind, ids).command_key(&typed(c, modifiers));
+            (key.code, key.modifiers)
+        };
+        let ch = CtKeyCode::Char;
+        // Only the character says that Shift was down
+        for (id, plain, shifted) in [("ara", 'ش', 'ِ'), ("ir", 'ش', 'ؤ'), ("th", 'ฟ', 'ฤ')]
+        {
+            let legend = Legend::for_xkb(id).unwrap();
+            assert_eq!(legend.chars(KeyCode(30)), Some((plain, shifted)), "{id}");
+            let ids = ["us", id];
+            assert_eq!(
+                command(PressOnly, &ids, plain, NONE),
+                (ch('a'), NONE),
+                "{id}"
+            );
+            assert_eq!(
+                command(PressOnly, &ids, shifted, NONE),
+                (ch('A'), SHIFT),
+                "{id}"
+            );
+            // The others say so themselves
+            assert_eq!(command(Kitty, &ids, plain, SHIFT), (ch('A'), SHIFT), "{id}");
+        }
+        // The keys of the US `/` and `1`
+        assert_eq!(
+            command(PressOnly, &["us", "th"], 'ฦ', NONE),
+            (ch('?'), NONE)
+        );
+        assert_eq!(
+            command(PressOnly, &["us", "th"], 'ฝ', NONE),
+            (ch('/'), NONE)
+        );
+        assert_eq!(command(Kitty, &["us", "th"], 'ฝ', SHIFT), (ch('?'), NONE));
+        assert_eq!(
+            command(PressOnly, &["us", "th"], 'ๅ', NONE),
+            (ch('1'), NONE)
+        );
+        // Plain on an Arabic keyboard, with Shift on a Persian one
+        assert_eq!(
+            command(PressOnly, &["us", "ara"], 'ؤ', NONE),
+            (ch('c'), NONE)
+        );
+        assert_eq!(
+            command(PressOnly, &["us", "ru"], 'Ф', NONE),
+            (ch('A'), SHIFT)
+        );
+        assert_eq!(
+            command(PressOnly, &["us", "ru"], 'ф', NONE),
+            (ch('a'), NONE)
+        );
+    }
+
+    #[test]
+    fn a_key_stays_where_it_was_typed_when_the_layout_is_switched() {
+        let codes = |keys: &TerminalKeys| -> Vec<u16> {
+            let mut codes: Vec<u16> = keys.typed_keys().iter().map(|k| k.0).collect();
+            codes.sort_unstable();
+            codes
+        };
+        // English, then Russian: ';' and '.' are on other keys there
+        let mut us_ru = keys(PressOnly, &["us", "ru"]);
+        type_plain(&mut us_ru, "q;.ф");
+        assert_eq!(us_ru.legend().id(), "ru");
+        assert_eq!(codes(&us_ru), [16, 30, 39, 52]);
+        assert!(us_ru.misplaced_keys().is_empty());
+        // A guess before anything showed which layout it is does not count
+        let mut us_de = keys(PressOnly, &["us", "de"]);
+        type_plain(&mut us_de, "-zö");
+        assert_eq!(codes(&us_de), [21, 39, 53]);
+        let mut misplaced = us_de.misplaced_keys();
+        misplaced.sort_by_key(|k| k.0);
+        assert_eq!(misplaced, [KeyCode(12), KeyCode(44)]);
+        // Nor does one character that AltGr may have typed
+        let mut de_us = keys(PressOnly, &["de", "us"]);
+        type_plain(&mut de_us, "[ö-");
+        assert_eq!(de_us.legend().id(), "de");
+        assert_eq!(codes(&de_us)[1..], [39, 53]);
+    }
+
+    #[test]
+    fn a_turkish_dotless_i_is_the_i_key_on_any_layout() {
+        let mut keys = keys(PressOnly, &["us"]);
+        type_plain(&mut keys, "ı");
+        assert_eq!(keys.typed_keys(), [KeyCode(23)]);
+        // It still shows that the layout is not the one set
+        assert_eq!(keys.stray_char(), Some('ı'));
+        assert!(!keys.layout_known() && keys.letters_known());
+        // The others are on no key: what they are is not known
+        type_plain(&mut keys, "İé");
+        assert_eq!(keys.unplaced(), (vec!['İ', 'é'], 2));
+        assert_eq!(
+            super::TerminalKeys::new(PressOnly, &legends(&["tr"])).key_for(&typed('ı', NONE)),
+            Some(KeyCode(23))
+        );
+    }
+
+    #[test]
+    fn how_far_the_layout_is_trusted_decides_what_is_known() {
+        let trust = |guessed, no_table: &[&str]| LayoutTrust {
+            chosen: false,
+            guessed,
+            no_table: no_table.iter().map(|id| id.to_string()).collect(),
+        };
+        let known = |trust: LayoutTrust| {
+            let mut keys = keys(Kitty, &["us"]);
+            keys.set_layouts(&legends(&["us"]), trust);
+            type_plain(&mut keys, "abc1");
+            (keys.layout_known(), keys.letters_known())
+        };
+        assert_eq!(known(trust(false, &[])), (true, true));
+        assert_eq!(known(trust(true, &[])), (false, true));
+        assert_eq!(known(trust(false, &["fr:ergol"])), (false, false));
+        // Its letters say themselves that they are on none of the layouts
+        assert_eq!(known(trust(false, &["bg:bekl"])), (true, true));
+        // Changing the trust alone keeps what was learned
+        let mut keys = keys(Kitty, &["us", "de"]);
+        type_plain(&mut keys, "ö");
+        keys.set_layouts(&legends(&["us", "de"]), trust(true, &[]));
+        assert_eq!(keys.legend().id(), "de");
+        assert!(!keys.layout_known());
     }
 }

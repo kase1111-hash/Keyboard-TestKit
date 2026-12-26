@@ -9,8 +9,8 @@ use crate::config::{
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
     key_name, key_plan, FormFactor, InputPath, KeyCode, KeyEvent, KeyEventType, KeySource,
-    KeyboardId, KeyboardState, KeyboardUse, Legend, Link, NoRawInput, PressKind, SystemKeyboard,
-    TerminalKeys,
+    KeyboardId, KeyboardState, KeyboardUse, LayoutTrust, Legend, Link, NoRawInput, PressKind,
+    SystemKeyboard, TerminalKeys,
 };
 use crate::report::{
     AutoTestInfo, DeviceEntry, FindingEntry, KeyCoverage, KeyboardInfo, ReportInput, SessionReport,
@@ -583,6 +583,8 @@ pub struct App {
     pub keyboards: Vec<KeyboardUse>,
     /// The way keys take to this program
     pub input_path: InputPath,
+    /// Whether the terminal's listener has said which layout is typed on
+    layout_shared: bool,
     /// What was typed on each of `keyboards`
     typed_on: TypedKeys,
     /// The source to change to at the next run or reset (see
@@ -680,6 +682,7 @@ impl App {
             system_keyboard,
             keyboards: Vec::new(),
             input_path: InputPath::default(),
+            layout_shared: false,
             typed_on: TypedKeys::default(),
             next_input_source: None,
             auto_test,
@@ -712,11 +715,29 @@ impl App {
             .unwrap_or(self.system_keyboard.layout);
         self.legend().activate();
         self.update_key_plan();
+        // What the keys pressed since the last reset showed still holds
+        let mut pressed: Vec<KeyCode> = self
+            .keyboard_state
+            .all_keys()
+            .filter(|(_, state)| state.press_count > 0)
+            .map(|(key, _)| *key)
+            .collect();
+        pressed.sort_by_key(|k| k.0);
+        for key in pressed {
+            self.learn_layout(key);
+        }
     }
 
-    /// The legend key names follow: the one set, or the system's.
+    /// The legend key names follow: the one set, or that of the layout typed
+    /// on, as far as a terminal shows it, or the system's.
     pub fn legend(&self) -> &'static Legend {
-        Legend::for_xkb(&self.config.keyboard.legends).unwrap_or(self.system_keyboard.legends[0])
+        if let Some(chosen) = Legend::for_xkb(&self.config.keyboard.legends) {
+            chosen
+        } else if self.input_source != InputSource::Evdev && self.layout_shared {
+            self.auto_test.terminal_keys().legend()
+        } else {
+            self.system_keyboard.legends[0]
+        }
     }
 
     /// The layouts the user may be typing on: the one set, then the system's.
@@ -730,20 +751,51 @@ impl App {
         legends
     }
 
+    /// How far [`App::typed_legends`] can be trusted: over SSH this system does
+    /// not know the keyboard, and a layout it is set to may have no table.
+    pub fn layout_trust(&self) -> LayoutTrust {
+        let chosen = Legend::for_xkb(&self.config.keyboard.legends);
+        let remote = self.input_path.remote;
+        let system = &self.system_keyboard;
+        let variant_of = |id: &str, l: &Legend| {
+            !Legend::other_script(id) && Legend::of_base_layout(id) == Some(l)
+        };
+        // Choosing German says no more about a German variant than the system,
+        // unless that is set to German itself as well
+        let open = |id: &&String| {
+            chosen.is_none_or(|l| {
+                let variants = system.no_table.iter().filter(|id| variant_of(id, l));
+                let set = system.legends.iter().filter(|set| **set == l);
+                Legend::other_script(id) || (variant_of(id, l) && set.count() <= variants.count())
+            })
+        };
+        LayoutTrust {
+            chosen: chosen.is_some(),
+            guessed: chosen.is_none() && remote,
+            // (Those of another computer say nothing about this keyboard)
+            no_table: system
+                .no_table
+                .iter()
+                .filter(|id| !remote && open(id))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Take over what the terminal listener knows about the layout (see
     /// [`AutoTest::set_terminal_keys`]). Key names follow the layout typed on
     /// unless one was chosen, and one that is not among those set is
     /// mentioned once.
     pub fn set_terminal_keys(&mut self, keys: &TerminalKeys) {
-        let before = self.auto_test.terminal_keys();
-        let fitted = before.stray_char().is_none();
-        let other_legend = before.legend() != keys.legend();
+        let fitted = self.auto_test.terminal_keys().stray_char().is_none();
+        let before = self.legend();
         self.auto_test.set_terminal_keys(keys);
+        self.layout_shared = true;
         if self.input_source == InputSource::Evdev {
             return;
         }
-        if other_legend && self.config.keyboard.legends.is_empty() {
-            keys.legend().activate();
+        if self.legend() != before {
+            self.legend().activate();
         }
         if let (true, Some(c), Some(advice)) =
             (fitted, keys.stray_char(), self.auto_test.layout_advice())
@@ -789,7 +841,11 @@ impl App {
         } else if self.keyboard_layout != self.system_keyboard.layout {
             format!("{name}, from the keys pressed")
         } else if self.system_keyboard.configured {
-            format!("{name}, guessed from the system language (change it in Settings)")
+            let system = match self.input_path.remote {
+                true => "the language of the computer you are connected to",
+                false => "the system language",
+            };
+            format!("{name}, guessed from {system} (change it in Settings)")
         } else {
             format!("{name} assumed (change it in Settings)")
         }
@@ -802,7 +858,10 @@ impl App {
         } else if self.keyboard_layout != self.system_keyboard.layout {
             "worked out from the keys pressed"
         } else if self.system_keyboard.configured {
-            "guessed from the system language"
+            match self.input_path.remote {
+                true => "guessed from the language of the computer connected to",
+                false => "guessed from the system language",
+            }
         } else {
             "assumed"
         }
@@ -820,7 +879,7 @@ impl App {
             self.set_status("config.toml not used: defaults in effect - see Dashboard".to_string());
         } else if !load.adjusted.is_empty() {
             self.set_status(format!(
-                "config.toml: {} value(s) out of range were adjusted - see Dashboard",
+                "config.toml: {} value(s) not usable, others in effect - see Dashboard",
                 load.adjusted.len()
             ));
         }
@@ -871,7 +930,13 @@ impl App {
 
     /// Tell the app where key events come from. Call once at startup.
     pub fn set_input_source(&mut self, source: InputSource) {
+        let before = self.legend();
         self.input_source = source;
+        // Until the terminal's listener says more
+        self.layout_shared = false;
+        if self.legend() != before {
+            self.legend().activate();
+        }
         self.auto_test.set_input_source(source);
         // The manual views must not show results the source cannot measure
         self.polling_test.set_input_source(source);
@@ -1215,7 +1280,9 @@ impl App {
             0 => "Auto test complete".to_string(),
             n => format!("Auto test over, {n} step(s) skipped"),
         };
-        self.set_status(if issues == 0 {
+        self.set_status(if issues == 0 && self.auto_test.checked_keys() == 0 {
+            format!("{run}: no issues detected, but no key was checked - {AFTER_RUN_HINT}")
+        } else if issues == 0 {
             format!("{run}: no issues detected - {AFTER_RUN_HINT}")
         } else {
             format!("{run}: {issues} issue(s) found - {AFTER_RUN_HINT}")
@@ -4042,5 +4109,175 @@ mod tests {
         app.config.keyboard.size = FormFactor::Tkl;
         app.update_key_plan();
         assert_eq!(app.auto_test.coverage().len(), 4);
+    }
+
+    #[test]
+    fn key_names_stay_those_of_the_layout_typed_on() {
+        use crate::keyboard::{key_name, TerminalKind::PressOnly};
+        let legend = |id| Legend::for_xkb(id).unwrap();
+        let mut app = App::new(Config::default());
+        app.system_keyboard.legends = vec![legend("us"), legend("de")];
+        app.system_keyboard.configured = true;
+        app.set_input_source(InputSource::TerminalPressOnly);
+        let mut keys = TerminalKeys::new(PressOnly, &app.typed_legends());
+        app.set_terminal_keys(&keys);
+        assert_eq!(app.legend().name, "US");
+
+        // An umlaut showed that German is in use
+        keys.set_legends(&[legend("de"), legend("us")]);
+        app.set_terminal_keys(&keys);
+        let labels = |app: &App| app.settings_items()[9].value.clone();
+        let check = |app: &App| {
+            assert_eq!(key_name(KeyCode(44)), "Y");
+            assert_eq!(labels(app), "Auto: German");
+            assert_eq!(app.keyboard_info().key_names, "German");
+        };
+        check(&app);
+        // Settings that have nothing to do with it
+        for setting in [7, 8] {
+            app.settings_selected = setting;
+            app.adjust_setting(true);
+            check(&app);
+        }
+        // One chosen counts, whatever is typed
+        app.config.keyboard.legends = "fr".to_string();
+        app.apply_keyboard_config();
+        assert_eq!(key_name(KeyCode(44)), "W");
+        app.set_terminal_keys(&keys);
+        assert_eq!(app.keyboard_info().key_names, "French");
+        app.config.keyboard.legends.clear();
+        app.apply_keyboard_config();
+        check(&app);
+
+        // The keyboard itself does not say: back to the system's first
+        app.set_input_source(InputSource::Evdev);
+        app.set_terminal_keys(&keys);
+        assert_eq!(key_name(KeyCode(44)), "Z");
+        assert_eq!(app.keyboard_info().key_names, "US");
+
+        // Nor does a terminal before anything was typed
+        app.system_keyboard.legends = vec![legend("de")];
+        app.set_input_source(InputSource::TerminalPressOnly);
+        assert_eq!(app.legend().name, "German");
+        Legend::us().activate();
+    }
+
+    #[test]
+    fn settings_do_not_forget_the_layout_the_keys_showed() {
+        let mut app = evdev_app();
+        app.system_keyboard.layout = KeyboardLayout::Ansi;
+        app.apply_keyboard_config();
+        app.process_event(&press(86, 0));
+        app.process_event(&release(86, 0));
+        assert_eq!(app.keyboard_layout, KeyboardLayout::Iso);
+        for setting in [7, 9] {
+            app.settings_selected = setting;
+            app.adjust_setting(true);
+            app.adjust_setting(false);
+            assert_eq!(app.keyboard_layout, KeyboardLayout::Iso);
+            assert!(app.layout_summary().contains("from the keys pressed"));
+        }
+        // One that was chosen counts, and Auto finds it again
+        app.settings_selected = 8;
+        app.adjust_setting(true);
+        assert_eq!(app.keyboard_layout, KeyboardLayout::Ansi);
+        app.adjust_setting(false);
+        assert_eq!(app.keyboard_layout, KeyboardLayout::Iso);
+        // Another keyboard: start over
+        app.reset_all();
+        app.settings_selected = 7;
+        app.adjust_setting(true);
+        assert_eq!(app.keyboard_layout, KeyboardLayout::Ansi);
+        Legend::us().activate();
+    }
+
+    #[test]
+    fn over_ssh_the_layout_is_that_of_another_computer() {
+        let mut app = App::new(Config::default());
+        app.system_keyboard.legends = vec![Legend::for_xkb("de").unwrap()];
+        app.system_keyboard.configured = true;
+        assert!(!app.layout_trust().guessed);
+        assert!(app.layout_summary().contains("the system language"));
+        app.input_path.remote = true;
+        // Still the likeliest one
+        assert_eq!(app.typed_legends()[0].id(), "de");
+        assert!(app.layout_trust().guessed);
+        let summary = app.layout_summary();
+        assert!(
+            summary.contains("computer you are connected to"),
+            "{summary}"
+        );
+        assert!(app.layout_source().contains("connected to"));
+        // The user knows better
+        app.config.keyboard.legends = "de".to_string();
+        let trust = app.layout_trust();
+        assert!(trust.chosen && !trust.guessed);
+    }
+
+    #[test]
+    fn choosing_the_labels_does_not_settle_which_variant_is_typed_on() {
+        let mut app = App::new(Config::default());
+        app.system_keyboard.legends = vec![Legend::for_xkb("fr").unwrap()];
+        app.system_keyboard.no_table = vec!["fr:ergol".to_string()];
+        assert_eq!(app.layout_trust().unknown_latin(), Some("fr:ergol"));
+        app.config.keyboard.legends = "fr".to_string();
+        assert_eq!(app.layout_trust().unknown_latin(), Some("fr:ergol"));
+        app.config.keyboard.legends = "us".to_string();
+        assert_eq!(app.layout_trust().unknown_latin(), None);
+    }
+
+    #[test]
+    fn a_run_that_checked_no_key_is_not_called_clean() {
+        let mut config = Config::default();
+        config.keyboard.size = FormFactor::Numpad;
+        let mut app = App::new(config);
+        app.set_input_source(InputSource::TerminalPressOnly);
+        app.start_auto_test();
+        let mut now = Instant::now();
+        while !app.auto_test.is_complete() {
+            now += Duration::from_secs(10);
+            app.auto_test.tick_at(now);
+        }
+        app.refresh_findings();
+        app.set_completion_status();
+        let status = app.get_status().unwrap().to_string();
+        assert!(status.contains("but no key was checked"), "{status}");
+        let result = app.generate_report().summary.result;
+        assert!(result.starts_with("No issues found, but"), "{result}");
+        assert!(
+            result.contains("Key sweep not possible with this input"),
+            "{result}"
+        );
+    }
+    #[test]
+    fn a_layout_that_is_set_next_to_its_variant_can_be_chosen() {
+        let mut app = App::new(Config::default());
+        let us = Legend::us();
+        app.config.keyboard.legends = "us".to_string();
+        // Set to the variant only, choosing US does not make it US
+        for (legends, no_table, unknown) in [
+            (vec![us], vec!["us:norman"], true),
+            (vec![us, us], vec!["us:norman"], false),
+            (vec![us, us], vec!["us:norman", "us:hbs2"], true),
+        ] {
+            app.system_keyboard.legends = legends;
+            app.system_keyboard.no_table = no_table.iter().map(|id| id.to_string()).collect();
+            let trust = app.layout_trust();
+            assert_eq!(trust.unknown_latin().is_some(), unknown, "{no_table:?}");
+        }
+    }
+
+    #[test]
+    fn over_ssh_an_unknown_layout_of_the_server_does_not_count() {
+        let mut app = App::new(Config::default());
+        app.system_keyboard.legends = vec![Legend::for_xkb("fr").unwrap()];
+        app.system_keyboard.no_table = vec!["fr:ergol".to_string()];
+        app.input_path.remote = true;
+        for chosen in ["", "fr"] {
+            app.config.keyboard.legends = chosen.to_string();
+            let trust = app.layout_trust();
+            assert!(trust.no_table.is_empty(), "{chosen}");
+            assert_eq!(trust.guessed, chosen.is_empty());
+        }
     }
 }

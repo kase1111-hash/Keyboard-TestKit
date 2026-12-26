@@ -46,7 +46,7 @@ use crate::keyboard::coverage::{
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
     is_other_script, key_name, keymap, InputPath, KeyCode, KeyEvent, KeyEventType, KeyboardId,
-    KeyboardState, KeyboardUse, Legend, Link, NoRawInput, TerminalKeys, TerminalKind,
+    KeyboardState, KeyboardUse, LayoutTrust, Legend, Link, NoRawInput, TerminalKeys, TerminalKind,
 };
 use crate::tests::virtual_detect::DiagnosticResult;
 use std::collections::{HashMap, HashSet};
@@ -578,8 +578,28 @@ impl AutoTest {
     }
 
     /// Whether the input source can report `key`, on the layout in use.
-    fn can_report(&self, key: KeyCode) -> bool {
+    pub fn can_report(&self, key: KeyCode) -> bool {
         self.input_source == InputSource::Evdev || self.terminal_keys.can_report(key)
+    }
+
+    /// Keys that presses were taken for, but that may not be the ones that were
+    /// pressed: from before it showed which layout is in use, or because
+    /// another key types the same.
+    pub fn unproven_keys(&self) -> Vec<KeyCode> {
+        if self.input_source == InputSource::Evdev {
+            return Vec::new();
+        }
+        let mut keys = self.terminal_keys.misplaced_keys();
+        keys.retain(|key| !self.seen_keys.contains(key));
+        keys.extend(self.terminal_keys.twin_keys());
+        keys
+    }
+
+    /// Whether the sweep has nothing to ask for, because the input source can
+    /// tell none of the keyboard's keys: a numpad through a terminal that
+    /// takes its keys for the main block's.
+    fn nothing_checkable(&self) -> bool {
+        self.plan_keys().is_empty() && !self.unreportable_keys().is_empty()
     }
 
     /// Whether numpad keys arrive as the main block's: `5` is `5`. Then they
@@ -1143,6 +1163,10 @@ impl AutoTest {
         let Some(step) = self.current_step() else {
             return false;
         };
+        if step == StepKind::Sweep && self.nothing_checkable() {
+            self.finish_step(step, StepOutcome::Unsupported, now);
+            return false;
+        }
         let elapsed = now.saturating_duration_since(self.step_started.unwrap_or(now));
 
         let passed = match step {
@@ -1417,11 +1441,13 @@ impl AutoTest {
 
     /// The keys that were pressed, as far as that shows that they work: not
     /// those another key sent as part of a shortcut, nor those that were
-    /// only pressed on a keyboard that is not under test.
+    /// only pressed on a keyboard that is not under test, nor the
+    /// [`AutoTest::unproven_keys`].
     pub fn working_keys(&self, state: &KeyboardState, input: &InputPath) -> HashSet<KeyCode> {
+        let unproven = self.unproven_keys();
         state
             .all_keys()
-            .filter(|(_, state)| state.press_count > 0)
+            .filter(|(key, state)| state.press_count > 0 && !unproven.contains(key))
             .map(|(key, _)| *key)
             .filter(|key| self.vouched_for(*key, input))
             .collect()
@@ -1437,11 +1463,12 @@ impl AutoTest {
     /// Keys pressed in the sweep that are none of those it checks: media and
     /// macro keys, or a section the chosen keyboard size does not have.
     fn other_keys(&self) -> Vec<KeyCode> {
+        let unproven = self.unproven_keys();
         let mut keys: Vec<KeyCode> = self
             .seen_keys
             .iter()
             .copied()
-            .filter(|k| !self.plan.iter().any(|s| s.keys.contains(k)))
+            .filter(|k| !self.plan.iter().any(|s| s.keys.contains(k)) && !unproven.contains(k))
             .collect();
         keys.sort_by_key(|k| reading_order(*k));
         keys
@@ -1692,6 +1719,9 @@ impl AutoTest {
                 .collect();
             let mut registered = self.working_keys(ctx.keyboard_state, ctx.input);
             registered.extend(&held_down);
+            for key in self.unproven_keys() {
+                registered.remove(&key);
+            }
             let coverage = self.coverage_knowing(&registered);
             let other_keys = self.other_keys();
             let pad = self.size == FormFactor::Pad;
@@ -1733,7 +1763,7 @@ impl AutoTest {
                     others_seen: !other_keys.is_empty() || !self.sweep_chords.is_empty(),
                     seen: &self.seen_keys,
                     registered: &registered,
-                    layout_known: self.terminal_keys.layout_known(),
+                    keys: &self.terminal_keys,
                     input: ctx.input,
                     main,
                     // Too many keys missing at once, and nothing since: not
@@ -1751,7 +1781,9 @@ impl AutoTest {
                 .iter()
                 .any(|c| c.section == KeySection::Main && c.verified > 0);
             if let Some(layout) = self.guessed_layout.filter(|l| !l.has_iso_key()) {
-                if self.input_source == InputSource::Evdev && main_block {
+                let iso_key = KeyCode(86);
+                let registered = registered.contains(&iso_key) || self.seen_keys.contains(&iso_key);
+                if self.input_source == InputSource::Evdev && main_block && !registered {
                     findings.push(Finding::new(
                         Severity::Info,
                         "Not checked",
@@ -2159,9 +2191,16 @@ impl AutoTest {
                      the checks: press those keys again."
                         .to_string()
                 }
-                None => "Characters typed with AltGr cannot be traced: press each key by itself. \
-                         If you did, choose your layout in Settings (Key Labels)."
-                    .to_string(),
+                None => format!(
+                    "Characters typed with AltGr, or right after an accent key (^ ´ `), cannot \
+                     be traced: press that key again by itself. If that does not help, {}.",
+                    match self.terminal_keys.trust() {
+                        trust if trust.no_table.is_empty() => {
+                            "choose your layout in Settings (Key Labels)"
+                        }
+                        trust => switch_to_us(trust),
+                    }
+                ),
             },
         ))
     }
@@ -2189,8 +2228,15 @@ impl AutoTest {
     pub fn layout_advice(&self) -> Option<String> {
         let c = self.terminal_keys.stray_char()?;
         let types = |l: &&'static Legend| l.key_for_char(c, None).is_some();
-        // Settings has the layouts that keyboards are sold with
-        Some(if Legend::printed().any(|l| types(&l)) {
+        let trust = self.terminal_keys.trust();
+        // Settings has the layouts that keyboards are sold with. (A layout
+        // that is known to fit none would be wrong again)
+        Some(if let Some(id) = trust.no_table.first() {
+            format!(
+                "{} (this program does not know the layout {id})",
+                switch_to_us(trust)
+            )
+        } else if Legend::printed().any(|l| types(&l)) {
             "choose your layout in Settings (Key Labels)".to_string()
         } else if let Some(legend) = Legend::known().find(types) {
             format!(
@@ -2199,7 +2245,7 @@ impl AutoTest {
                 legend.name
             )
         } else {
-            "switch the system to a US layout for the test".to_string()
+            switch_to_us(trust).to_string()
         })
     }
 
@@ -2371,7 +2417,8 @@ impl AutoTest {
         let verified = self.checked_keys();
         let skipped = self.skipped_steps();
         if verified == 0 {
-            // Every key skipped: the run says nothing about the keys
+            // Every key skipped, or none that could be checked: the run says
+            // nothing about the keys
             return "Auto test complete: no issues detected, but no key was checked in the sweep"
                 .to_string();
         }
@@ -2684,7 +2731,8 @@ struct Sweep<'a> {
     registered: &'a HashSet<KeyCode>,
     /// Whether a terminal's characters tell for certain which digit and
     /// punctuation keys they came from
-    layout_known: bool,
+    /// Which keys the terminal's characters stand for, as far as known
+    keys: &'a TerminalKeys,
     input: &'a InputPath,
     /// The keyboard under test, if known
     main: Option<&'a KeyboardUse>,
@@ -2713,7 +2761,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         others_seen,
         seen,
         registered,
-        layout_known,
+        keys,
         input,
         main,
         silence,
@@ -2825,9 +2873,17 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     let laptop = size == FormFactor::Laptop || (size_unknown && link == Link::Internal);
     let media_keys = others.iter().filter(|k| replaces_function_key(**k)).count() > 1;
     let by_choice = outcome == StepOutcome::Skipped;
+    // Keys of the main block that work, but typed another layout
+    let untraced = match source {
+        InputSource::Evdev => 0,
+        _ => keys.unplaced().0.len(),
+    };
+    let swept = |c: &SectionCoverage| {
+        c.swept() || (c.section == KeySection::Main && (c.verified + untraced) * 3 >= c.checkable)
+    };
     let main_swept = coverage
         .iter()
-        .any(|c| c.section == KeySection::Main && c.swept());
+        .any(|c| c.section == KeySection::Main && swept(c));
     let mut dead = Vec::new();
     // Those and the ones that registered only after the sweep
     let mut missed: Vec<KeyCode> = Vec::new();
@@ -2858,7 +2914,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         };
         // (When the keyboard went away the user had not left anything)
         let given_up = !keyboard_gone && section.given_up(&required, by_choice, seen);
-        if section.swept() && (!cut_short || given_up) {
+        if swept(section) && (!cut_short || given_up) {
             unusual.extend(may_lack);
             missed.extend(&section.required);
             if media_row && required.len() > section.a_few() {
@@ -2979,12 +3035,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             );
         }
     } else {
-        findings.extend(terminal_missing_findings(
-            dead,
-            unusual,
-            layout_known,
-            input,
-        ));
+        findings.extend(terminal_missing_findings(dead, unusual, keys, input));
     }
 
     not_reached.retain(|(_, keys)| !keys.is_empty());
@@ -3407,6 +3458,20 @@ fn borrowed_keys_finding(keys: Vec<KeyCode>, chords: &[Chord], judged: bool) -> 
     Some(finding.about(keys))
 }
 
+/// What to do about a layout there is no table for. What the system is set to
+/// is asked at the start, and does not say which of several layouts is on:
+/// after a Latin one, whose letters are no other than those of a US layout,
+/// the user has to say that it is US now.
+fn switch_to_us(trust: &LayoutTrust) -> &'static str {
+    match trust.unknown_latin() {
+        Some(_) => {
+            "switch the system to a US layout, start this program again and choose US in Settings \
+             (Key Labels)"
+        }
+        None => "switch the system to a US layout for the test",
+    }
+}
+
 /// Keys that never registered through a terminal, which may just not pass
 /// them on.
 ///
@@ -3414,23 +3479,55 @@ fn borrowed_keys_finding(keys: Vec<KeyCode>, chords: &[Chord], judged: bool) -> 
 fn terminal_missing_findings(
     missing: Vec<KeyCode>,
     unusual: Vec<KeyCode>,
-    layout_known: bool,
+    keys: &TerminalKeys,
     input: &InputPath,
 ) -> Vec<Finding> {
     // Letters and the named keys reach the terminal on any Latin layout,
     // digits and punctuation on one we know. The desktop may keep modifier
     // and function keys to itself.
+    let is_letter = |k: KeyCode| matches!(k.0, 16..=25 | 30..=38 | 44..=50);
+    let (layout_known, letters_known) = (keys.layout_known(), keys.letters_known());
+    let other_fits = keys.other_fits();
     let (definite, mut uncertain): (Vec<KeyCode>, Vec<KeyCode>) =
         missing.into_iter().partition(|k| {
-            reported_on_any_layout(*k) || (layout_known && reported_on_a_known_layout(*k))
+            let reported = if is_letter(*k) {
+                letters_known
+            } else {
+                reported_on_any_layout(*k) || (layout_known && reported_on_a_known_layout(*k))
+            };
+            let missing_on_all = other_fits
+                .iter()
+                .all(|legend| keys.missing_on(legend, *k).is_some());
+            reported && missing_on_all && !keys.hidden_by_caps_lock(*k)
         });
     uncertain.extend(unusual);
+    let doubts = layout_doubts(&uncertain, keys, input);
+    // The same characters, but on other keys
+    let or_else: String = other_fits
+        .iter()
+        .filter_map(|legend| {
+            let (there, here): (Vec<KeyCode>, Vec<KeyCode>) = definite
+                .iter()
+                .filter_map(|k| Some((keys.missing_on(legend, *k)?, *k)))
+                .filter(|(there, here)| there != here)
+                .unzip();
+            (!here.is_empty()).then(|| {
+                format!(
+                    " If you typed on the {} layout, which fits as well, {} did not register, \
+                     not {}.",
+                    legend.name,
+                    key_list(there.into_iter()),
+                    key_list(here.into_iter())
+                )
+            })
+        })
+        .collect();
     let better = if cfg!(target_os = "linux") {
         format!(" {}", input.raw_input_advice())
     } else {
         String::new()
     };
-    let finding = |severity, keys: Vec<KeyCode>, advice: &str| {
+    let finding = |severity, keys: Vec<KeyCode>, advice: String| {
         Finding::new(
             severity,
             "Not registered",
@@ -3448,20 +3545,80 @@ fn terminal_missing_findings(
         findings.push(finding(
             Severity::Warning,
             definite,
-            "If your keyboard has them and you pressed them, the keys may be dead; check them \
-             in a text editor. If it does not have them, choose its size under Settings.",
+            format!(
+                "If your keyboard has them and you pressed them, the keys may be dead; check \
+                 them in a text editor.{or_else}{} If it does not have them, choose its size \
+                 under Settings.",
+                if keys.has_accent_keys() {
+                    " (Pressed right after an accent key, a key can get lost: press it again by \
+                     itself.)"
+                } else {
+                    ""
+                }
+            ),
         ));
     }
     if !uncertain.is_empty() {
         findings.push(finding(
             Severity::Info,
             uncertain,
-            "Not evidence of a fault: the desktop or the terminal may keep function and \
-             modifier keys to itself, accent keys type nothing by themselves, not every \
-             keyboard has all of these, or they were not pressed.",
+            format!(
+                "Not evidence of a fault: the desktop or the terminal may keep function and \
+                 modifier keys to itself, accent keys type nothing by themselves, not every \
+                 keyboard has all of these, or they were not pressed.{doubts}"
+            ),
         ));
     }
     findings
+}
+
+/// Why keys that never registered may have been pressed all the same, as far
+/// as that is due to the layout, and what to do about it.
+fn layout_doubts(missing: &[KeyCode], keys: &TerminalKeys, input: &InputPath) -> String {
+    let mut doubts = String::new();
+    let sharing: Vec<KeyCode> = missing
+        .iter()
+        .copied()
+        .filter(|k| keys.hidden_by_caps_lock(*k))
+        .collect();
+    if !sharing.is_empty() {
+        doubts.push_str(&format!(
+            " With Caps Lock on, {} types the same capital as another key, or nothing: press it \
+             again with Caps Lock off.",
+            key_list(sharing.iter().copied())
+        ));
+    }
+    let mut typing = missing.iter().filter(|k| Legend::us().chars(**k).is_some());
+    let judged = |k: &&KeyCode| reported_on_any_layout(**k) || reported_on_a_known_layout(**k);
+    if !typing.clone().any(|k| judged(&k)) {
+        return doubts;
+    }
+    let trust = keys.trust();
+    if let Some(id) = trust.unknown_latin() {
+        doubts.push_str(&format!(
+            " The system is set to the layout {id}, which this program does not know, so \
+             these may be other keys than their names say: {}.",
+            switch_to_us(trust)
+        ));
+    } else if trust.guessed {
+        doubts.push_str(if input.remote {
+            " The layout is that of the computer you are connected to, and your keyboard may \
+             have another one: choose yours in Settings (Key Labels) or with --legends to \
+             have digits and punctuation judged as well."
+        } else {
+            " The system does not say which layout you type on: choose it in Settings (Key \
+             Labels) or with --legends to have digits and punctuation judged as well."
+        });
+    } else if typing.any(|k| {
+        let fits = keys.other_fits();
+        fits.iter().any(|l| keys.missing_on(l, *k).is_none())
+    }) {
+        doubts.push_str(
+            " All that was typed fits another layout this system is set to as well: choose \
+             yours in Settings (Key Labels) or with --legends to have these keys judged.",
+        );
+    }
+    doubts
 }
 
 /// What the sweep checked and what it did not. Sections in `judged` have a
@@ -3480,11 +3637,18 @@ fn coverage_finding(
         .iter()
         .map(|c| c.section.name().to_lowercase())
         .collect();
-    let mut detail = format!("Registered: {}.", counts.join(", "));
+    let mut detail = if tested.is_empty() {
+        String::new()
+    } else {
+        format!("Registered: {}.", counts.join(", "))
+    };
     let mut advice = String::new();
     if !names.is_empty() {
         let names = names.join(", ");
-        detail.push_str(&format!(" Not tested: {names}."));
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str(&format!("Not tested: {names}."));
         advice = format!(
             "If your keyboard has the parts that were not tested ({names}), run the auto \
              test again and press them too."
@@ -8121,5 +8285,753 @@ mod tests {
                 assert!(issues(&findings).is_empty(), "{findings:#?}");
             }
         }
+    }
+
+    /// What the keys of a keyboard type without and with Shift, in the order
+    /// of [`Legend::typing_keys`]; a space for a key that types nothing.
+    type Board = Vec<(KeyCode, char, char)>;
+
+    fn board(plain: &str, shifted: &str) -> Board {
+        assert_eq!((plain.chars().count(), shifted.chars().count()), (50, 50));
+        Legend::typing_keys()
+            .zip(plain.chars().zip(shifted.chars()))
+            .map(|(key, (plain, shifted))| (key, plain, shifted))
+            .collect()
+    }
+
+    /// The keyboard a legend is for, its accent keys typing nothing.
+    fn board_of(id: &str) -> Board {
+        let legend = Legend::for_xkb(id).unwrap();
+        let mut board = Board::new();
+        for key in Legend::typing_keys() {
+            let (plain, shifted) = legend.chars(key).unwrap();
+            let accent = matches!(plain, '´' | '¨' | '^') && id != "jp";
+            // (Japanese keyboards have no key next to the left Shift)
+            let live = !accent && plain != '半' && !(id == "jp" && key.0 == 86);
+            // Both of these type the same there
+            let plain = if id == "jp" && plain == '¥' {
+                '\\'
+            } else {
+                plain
+            };
+            board.push((key, if live { plain } else { ' ' }, shifted));
+        }
+        board
+    }
+
+    /// The presses of one sweep: what every key types, but for those in
+    /// `dead`. With `caps`, Caps Lock is among them, where it is.
+    fn press_all(board: &Board, dead: &[u16], caps: bool) -> String {
+        let mut typed = String::new();
+        let mut caps_lock = false;
+        for (key, plain, shifted) in board {
+            caps_lock |= caps && key.0 == 30;
+            if *plain == ' ' || dead.contains(&key.0) {
+                continue;
+            }
+            let letter = plain.is_alphabetic() && shifted.is_uppercase();
+            typed.push(if caps_lock && letter {
+                *shifted
+            } else {
+                *plain
+            });
+        }
+        typed
+    }
+
+    /// The layouts the system is set to, and what else is known about them.
+    fn layouts(ids: &[&str], no_table: &[&str]) -> (Vec<&'static Legend>, LayoutTrust) {
+        let legends = ids.iter().map(|id| Legend::for_xkb(id).unwrap()).collect();
+        let trust = LayoutTrust {
+            no_table: no_table.iter().map(|id| id.to_string()).collect(),
+            ..LayoutTrust::default()
+        };
+        (legends, trust)
+    }
+
+    struct Swept {
+        test: AutoTest,
+        findings: Vec<Finding>,
+        report: crate::report::KeyCoverage,
+    }
+
+    impl Swept {
+        /// The typing keys that are said not to have registered, as a fault or
+        /// not.
+        fn missing(&self, fault: bool) -> Vec<u16> {
+            let mut keys: Vec<u16> = self
+                .findings
+                .iter()
+                .filter(|f| f.category == "Not registered" && f.is_issue() == fault)
+                .flat_map(|f| f.keys.iter().copied())
+                .filter(|k| Legend::typing_keys().any(|t| t == *k))
+                .map(|k| k.0)
+                .collect();
+            keys.sort_unstable();
+            keys
+        }
+
+        /// What to do about the keys that are no fault.
+        fn advice(&self) -> &str {
+            let mut findings = self.findings.iter();
+            findings
+                .find(|f| f.category == "Not registered" && !f.is_issue())
+                .map_or("", |f| f.advice.as_str())
+        }
+
+        /// Typing keys the report has as registered.
+        fn registered(&self) -> usize {
+            let keys = self.report.sections.iter().flat_map(|s| &s.registered);
+            keys.filter(|k| Legend::typing_keys().any(|t| t.0 == k.code))
+                .count()
+        }
+    }
+
+    /// Run the sweep through a terminal as the program does it.
+    fn sweep_through_terminal(
+        source: InputSource,
+        (legends, trust): (Vec<&'static Legend>, LayoutTrust),
+        input: &InputPath,
+        typed: &str,
+    ) -> Swept {
+        use crossterm::event::{KeyCode as Ct, KeyEvent as CtEvent, KeyModifiers};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut listener = crate::keyboard::KeyboardListener::new(tx);
+        listener.set_release_reporting(source.has_release_events());
+        listener.set_layouts(&legends, trust);
+        let mut t = AutoTest::new(source);
+        let layout = if legends.iter().any(|l| l.id() == "jp") {
+            KeyboardLayout::Jis
+        } else {
+            KeyboardLayout::Iso
+        };
+        t.set_key_plan(key_plan(layout, true, FormFactor::Full));
+        t.set_terminal_keys(listener.terminal_keys());
+        t.start();
+        t.tick_at(Instant::now() + IDLE_DURATION);
+        t.step_started = Some(Instant::now());
+        let mut parts = ctx_parts();
+        for c in typed.chars() {
+            let shift = c.is_uppercase() && source == InputSource::TerminalPressOnly;
+            let modifiers = if shift {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            listener.send_event(&CtEvent::new(Ct::Char(c), modifiers));
+            while let Ok(event) = rx.try_recv() {
+                t.process_event(&event);
+                parts.8.process_event(&event);
+            }
+            t.set_terminal_keys(listener.terminal_keys());
+        }
+        // Enter, the arrows and so on work
+        let expected = t.expected_keys().to_vec();
+        let named = |k: &KeyCode| Legend::typing_keys().all(|typing| typing != *k);
+        t.seen_keys.extend(expected.into_iter().filter(named));
+        t.finish_step(StepKind::Sweep, StepOutcome::TimedOut, Instant::now());
+        let findings = t.analyze(&AnalysisContext {
+            input,
+            ..ctx!(parts)
+        });
+        Swept {
+            report: crate::report::KeyCoverage::new(
+                &t,
+                &parts.8,
+                &InputPath::default(),
+                &findings,
+                None,
+            ),
+            test: t,
+            findings,
+        }
+    }
+
+    const TERMINALS: [InputSource; 2] = [
+        InputSource::TerminalPressOnly,
+        InputSource::TerminalWithRelease,
+    ];
+
+    #[test]
+    fn a_layout_variant_without_a_table_accuses_no_key() {
+        let ergol = board(
+            "`1234567890/=qcopwjmd y[]asenflrtiu'\\zx-vb.hg,k<  ",
+            "~€«»$%^&*#@_+QCOPWJMD!Y{}ASENFLRTIU\"|ZX?VB:HG;K>  ",
+        );
+        let polytonic = board(
+            "`1234567890-=;ςερτυθιοπ  ασδφγηξκλ  \\ζχψωβνμ,./«  ",
+            "~!@#$%^&*()_+:ΣΕΡΤΥΘΙΟΠ  ΑΣΔΦΓΗΞΚΛ  |ΖΧΨΩΒΝΜ<>?»  ",
+        );
+        for (system, board) in [
+            (layouts(&["fr"], &["fr:ergol"]), &ergol),
+            (layouts(&["us", "fr"], &["fr:ergol"]), &ergol),
+            (layouts(&["us"], &["gr:polytonic"]), &polytonic),
+        ] {
+            for source in TERMINALS {
+                for caps in [false, true] {
+                    let typed = press_all(board, &[], caps && source == TERMINALS[0]);
+                    let run = sweep_through_terminal(
+                        source,
+                        system.clone(),
+                        &InputPath::default(),
+                        &typed,
+                    );
+                    assert_eq!(run.missing(true), [0_u16; 0], "{:?} {source:?}", system.1);
+                    // Choosing the layout it is a variant of would be wrong
+                    // again
+                    let advice = run.test.layout_advice().unwrap_or_default();
+                    let all = format!("{}{advice}", run.advice());
+                    assert!(!all.contains("--legends"), "{all}");
+                    assert!(!all.contains("choose your layout"), "{all}");
+                    assert!(all.contains("switch the system to a US layout"), "{all}");
+                }
+            }
+        }
+        // It is said which layout it is
+        let system = layouts(&["fr"], &["fr:ergol"]);
+        let typed = press_all(&ergol, &[], false);
+        let run = sweep_through_terminal(TERMINALS[1], system, &InputPath::default(), &typed);
+        let advice = run.test.layout_advice().unwrap();
+        assert!(advice.contains("fr:ergol"), "{advice}");
+        // A letter that did not arrive is on another key than on the base
+        // layout, so no key can be named as the dead one
+        for dead in [17, 30, 33, 50] {
+            let system = layouts(&["fr"], &["fr:ergol"]);
+            let typed = press_all(&ergol, &[dead], false);
+            let run = sweep_through_terminal(TERMINALS[1], system, &InputPath::default(), &typed);
+            assert_eq!(run.missing(true), [0_u16; 0], "{dead}");
+            assert!(!run.missing(false).is_empty(), "{dead}");
+            let advice = run.advice();
+            assert!(
+                advice.contains("may be other keys than their names say"),
+                "{advice}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_accent_key_among_the_letters_is_not_missed() {
+        // Where Dvorak has the apostrophe, its international variant has an
+        // accent, which types nothing by itself
+        for source in TERMINALS {
+            let board = board(
+                "`1234567890[] ,.pyfgcrl/=aoeuidhtns-\\;qjkxbmwvz\\  ",
+                "~!@#$%^&*(){} <>PYFGCRL?+AOEUIDHTNS_|:QJKXBMWVZ|  ",
+            );
+            let typed = press_all(&board, &[], false);
+            let system = layouts(&["us:dvorak-intl"], &[]);
+            let run = sweep_through_terminal(source, system, &InputPath::default(), &typed);
+            assert_eq!(run.missing(true), [0_u16; 0], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_dead_key_is_named_on_layout_variants_with_a_table() {
+        for (system, typed_on, dead) in [
+            (["us", "bg:phonetic"], "bg:phonetic", 16),
+            (["us", "bg:bas_phonetic"], "bg:bas_phonetic", 43),
+            (["us", "ru:phonetic"], "ru:phonetic", 27),
+            (["us", "ru:phonetic"], "us", 13),
+            (["us:dvp", "us:dvp"], "us:dvp", 16),
+            (["us", "de:neo"], "de:neo", 39),
+            (["de", "us:intl"], "us", 27),
+        ] {
+            for source in TERMINALS {
+                let sweep = |dead: &[u16]| {
+                    let typed = press_all(&board_of(typed_on), dead, false);
+                    let system = layouts(&system, &[]);
+                    sweep_through_terminal(source, system, &InputPath::default(), &typed)
+                };
+                let what = format!("{system:?} {source:?}");
+                assert_eq!(sweep(&[]).missing(true), [0_u16; 0], "{what}");
+                assert_eq!(sweep(&[dead]).missing(true), [dead], "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_greek_keys_with_a_capital_sigma_are_told_apart() {
+        let system = || layouts(&["us", "gr"], &[]);
+        let greek = board_of("gr");
+        let source = InputSource::TerminalPressOnly;
+        let sweep =
+            |typed: &str| sweep_through_terminal(source, system(), &InputPath::default(), typed);
+        // Caps Lock comes before the home row
+        let run = sweep(&press_all(&greek, &[], true));
+        assert!(run.missing(true).is_empty(), "{:?}", run.missing(true));
+        assert!(!run.missing(false).contains(&31) && !run.missing(false).contains(&17));
+        assert_eq!(sweep(&press_all(&greek, &[31], true)).missing(true), [31]);
+        // With W dead S types a capital sigma, which may have been W's
+        let run = sweep(&press_all(&greek, &[17], true));
+        assert!(run.missing(true).is_empty() && run.missing(false).contains(&17));
+        assert!(run.advice().contains("Caps Lock off"), "{}", run.advice());
+        assert_eq!(sweep(&press_all(&greek, &[17], false)).missing(true), [17]);
+        // Caps Lock on from the start: both type the capital
+        let all: String = greek.iter().map(|(_, plain, _)| *plain).collect();
+        let run = sweep(&all.replace(' ', "").to_uppercase());
+        assert!(run.missing(true).is_empty(), "{:?}", run.missing(true));
+        assert!(run.missing(false).contains(&17));
+    }
+
+    #[test]
+    fn switching_the_layout_in_the_sweep_takes_no_key_back() {
+        for (other, legends) in [("ru", ["us", "ru"]), ("bg", ["us", "bg"])] {
+            for source in TERMINALS {
+                // The top rows in English, the others in the second layout
+                let sweep = |dead: &[u16]| {
+                    let english = press_all(&board_of("us"), dead, false);
+                    let english: String = english.chars().take(25).collect();
+                    let rest: Board = board_of(other).split_off(25);
+                    let typed = english + &press_all(&rest, dead, false);
+                    let system = layouts(&legends, &[]);
+                    sweep_through_terminal(source, system, &InputPath::default(), &typed)
+                };
+                let run = sweep(&[]);
+                assert!(run.missing(true).is_empty(), "{:?}", run.missing(true));
+                let main = &run.test.coverage()[0];
+                let typing = |k: &&KeyCode| Legend::typing_keys().any(|t| t == **k);
+                let missing: Vec<&KeyCode> = main.required.iter().filter(typing).collect();
+                assert!(missing.is_empty(), "{other} {source:?} {missing:?}");
+                // The view and the report agree
+                let verified = Legend::typing_keys()
+                    .filter(|k| run.test.verified_keys().contains(k))
+                    .count();
+                assert_eq!(run.registered(), verified);
+                // A key that is dead in the first part is not forgotten
+                let run = sweep(&[17, 38]);
+                assert_eq!(run.missing(true), [17, 38], "{other} {source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_guess_vouches_for_no_key() {
+        // The two keys of a Norwegian keyboard that type `|` and `\` stand for
+        // the US backslash key until an å shows which layout it is
+        for source in TERMINALS {
+            let sweep = |dead: &[u16]| {
+                let typed = press_all(&board_of("no"), dead, false);
+                let system = layouts(&["us", "no"], &[]);
+                sweep_through_terminal(source, system, &InputPath::default(), &typed)
+            };
+            assert!(sweep(&[]).missing(true).is_empty());
+            let run = sweep(&[43]);
+            assert_eq!(run.missing(true), [43], "{source:?}");
+            let missing: Vec<u16> = run.report.sections[0]
+                .missing
+                .iter()
+                .map(|k| k.code)
+                .collect();
+            assert!(missing.contains(&43), "{missing:?}");
+        }
+    }
+
+    #[test]
+    fn over_ssh_the_layout_of_the_server_proves_no_key_dead() {
+        let remote = InputPath {
+            remote: true,
+            ..InputPath::default()
+        };
+        for source in TERMINALS {
+            let sweep = |system: &str, chosen: bool, typed_on: &str, dead: &[u16]| {
+                let (legends, mut trust) = layouts(&[system], &[]);
+                trust.guessed = !chosen;
+                trust.chosen = chosen;
+                let typed = press_all(&board_of(typed_on), dead, false);
+                sweep_through_terminal(source, (legends, trust), &remote, &typed)
+            };
+            // A Japanese keyboard types nothing that a US one could not
+            let run = sweep("us", false, "jp", &[]);
+            assert!(run.missing(true).is_empty(), "{:?}", run.missing(true));
+            assert_eq!(sweep("us", false, "jp", &[18]).missing(true), [18]);
+            // A matching layout: the letters are certain, and it is said how
+            // to have the rest judged
+            let run = sweep("de", false, "de", &[18, 53]);
+            assert_eq!(run.missing(true), [18]);
+            assert!(run.missing(false).contains(&53));
+            assert!(run.advice().contains("connected to"), "{}", run.advice());
+            assert!(run.advice().contains("--legends"), "{}", run.advice());
+            assert_eq!(sweep("de", true, "de", &[18, 53]).missing(true), [18, 53]);
+        }
+    }
+
+    #[test]
+    fn what_fits_two_of_the_layouts_set_is_judged_on_neither() {
+        let source = InputSource::TerminalPressOnly;
+        let sweep = |system: &[&str], typed_on: &str, dead: &[u16]| {
+            let typed = press_all(&board_of(typed_on), dead, false);
+            let system = layouts(system, &[]);
+            sweep_through_terminal(source, system, &InputPath::default(), &typed)
+        };
+        // The key right of the minus types `^` on a Japanese keyboard
+        let run = sweep(&["us", "jp"], "jp", &[]);
+        assert!(run.missing(true).is_empty(), "{:?}", run.missing(true));
+        assert!(run.missing(false).contains(&13));
+        assert!(
+            run.advice().contains("fits another layout"),
+            "{}",
+            run.advice()
+        );
+        // On a US one these are dead whatever else is set up
+        for dead in [13, 26, 27, 43, 53, 18] {
+            assert_eq!(sweep(&["us", "jp"], "us", &[dead]).missing(true), [dead]);
+        }
+        assert_eq!(sweep(&["us", "jp"], "jp", &[13]).missing(true), [13]);
+        // The terminals that name the key tell the two apart
+        let typed = press_all(&board_of("jp"), &[13], false);
+        let run = sweep_through_terminal(
+            InputSource::TerminalWithRelease,
+            layouts(&["us", "jp"], &[]),
+            &InputPath::default(),
+            &typed,
+        );
+        assert_eq!(run.test.terminal_keys().legend().id(), "jp");
+        assert_eq!(run.missing(true), [13]);
+    }
+
+    #[test]
+    fn a_key_missing_on_two_layouts_with_the_same_characters_is_named_on_both() {
+        // A dead S: O on Dvorak. Nothing typed says which of the two it is
+        for source in TERMINALS {
+            let typed = press_all(&board_of("us:dvorak"), &[31], false);
+            let sweep = |system: &[&str], chosen: bool| {
+                let (legends, mut trust) = layouts(system, &[]);
+                trust.chosen = chosen;
+                let input = InputPath::default();
+                sweep_through_terminal(source, (legends, trust), &input, &typed)
+            };
+            let advice = |run: &Swept| {
+                let mut issues = run.findings.iter().filter(|f| f.is_issue());
+                issues.next().unwrap().advice.clone()
+            };
+            let run = sweep(&["us", "us:dvorak"], false);
+            assert_eq!(run.missing(true), [24]);
+            let told = advice(&run);
+            assert!(
+                told.contains("on the Dvorak layout")
+                    && told.contains("S did not register, not O."),
+                "{told}"
+            );
+            // Unless the user said so
+            let run = sweep(&["us:dvorak", "us"], true);
+            assert_eq!(run.missing(true), [31]);
+            assert!(!advice(&run).contains("layout, which fits"));
+        }
+        // Nor does the key next to the left Shift: the Colemak of the
+        // Philippines has another character there. With releases, `<` without
+        // Shift is known to be from that key
+        let source = InputSource::TerminalWithRelease;
+        let colemak = board(
+            "`1234567890-=qwfpgjluy;[]arstdhneio'\\zxcvbkm,./<  ",
+            "~!@#$%^&*()_+QWFPGJLUY:{}ARSTDHNEIO\"|ZXCVBKM<>?>  ",
+        );
+        let typed = press_all(&colemak, &[18], false);
+        let system = layouts(&["us", "us:colemak"], &[]);
+        let run = sweep_through_terminal(source, system, &InputPath::default(), &typed);
+        assert_eq!(run.missing(true), [33]);
+        let mut issues = run.findings.iter().filter(|f| f.is_issue());
+        let told = &issues.next().unwrap().advice;
+        assert!(told.contains("E did not register, not F."), "{told}");
+    }
+
+    #[test]
+    fn a_turkish_keyboard_on_a_us_system_has_no_dead_letter() {
+        let source = InputSource::TerminalPressOnly;
+        let sweep = |typed_on: &str, dead: &[u16]| {
+            let typed = press_all(&board_of(typed_on), dead, true);
+            sweep_through_terminal(source, layouts(&["us"], &[]), &InputPath::default(), &typed)
+        };
+        let run = sweep("tr", &[]);
+        assert!(run.missing(true).is_empty(), "{:?}", run.missing(true));
+        assert_eq!(sweep("tr", &[23]).missing(true), [23]);
+        // Other keyboards with letters of their own have the same letters
+        assert!(sweep("de", &[]).missing(true).is_empty());
+        assert_eq!(sweep("de", &[18]).missing(true), [18]);
+    }
+
+    #[test]
+    fn the_two_backslash_keys_of_a_japanese_keyboard_are_not_checked() {
+        for source in TERMINALS {
+            for dead in [&[][..], &[89], &[124], &[89, 124]] {
+                let typed = press_all(&board_of("jp"), dead, false);
+                let system = layouts(&["jp"], &[]);
+                let run = sweep_through_terminal(source, system, &InputPath::default(), &typed);
+                assert!(run.missing(true).is_empty() && !run.missing(false).contains(&89));
+                let find = |category| run.findings.iter().find(|f| f.category == category);
+                let not_checked = &find("Not checked").unwrap().keys;
+                assert!(not_checked.contains(&KeyCode(89)) && not_checked.contains(&KeyCode(124)));
+                let registered = run.report.sections.iter().flat_map(|s| &s.registered);
+                assert!(!registered.clone().any(|k| matches!(k.code, 89 | 124)));
+                assert!(find("Other keys").is_none());
+                // They are traced, though
+                assert!(run.test.untraced_row().is_none());
+            }
+        }
+        // The backslash of other keyboards is one key
+        let run = sweep_through_terminal(
+            TERMINALS[0],
+            layouts(&["br"], &[]),
+            &InputPath::default(),
+            &press_all(&board_of("br"), &[], false),
+        );
+        let backslash = Legend::for_xkb("br")
+            .unwrap()
+            .key_for_char('\\', None)
+            .unwrap();
+        assert!(run.test.verified_keys().contains(&backslash));
+    }
+
+    #[test]
+    fn a_character_changed_by_an_accent_key_is_to_be_typed_again() {
+        // `^`, then `1`
+        let typed = DE_KEYS.replacen('1', "¹", 1);
+        let run = sweep_through_terminal(
+            InputSource::TerminalPressOnly,
+            layouts(&["de"], &[]),
+            &InputPath::default(),
+            &typed,
+        );
+        let advice = run.test.untraced_finding().unwrap().advice;
+        let again = advice.find("right after an accent key").unwrap();
+        assert!(
+            advice[again..].contains("press that key again by itself"),
+            "{advice}"
+        );
+        assert!(
+            again < advice.find("If that does not help").unwrap(),
+            "{advice}"
+        );
+        // A key that got lost that way is no dead one
+        let run = sweep_through_terminal(
+            InputSource::TerminalPressOnly,
+            layouts(&["de"], &[]),
+            &InputPath::default(),
+            &DE_KEYS.replacen('q', "", 1),
+        );
+        let dead = run.findings.iter().find(|f| f.is_issue()).unwrap();
+        assert!(
+            dead.advice.contains("right after an accent key"),
+            "{}",
+            dead.advice
+        );
+        // US keyboards have none
+        let us = press_all(&board_of("us"), &[16], false);
+        let system = layouts(&["us"], &[]);
+        let run = sweep_through_terminal(TERMINALS[0], system, &InputPath::default(), &us);
+        let dead = run.findings.iter().find(|f| f.is_issue()).unwrap();
+        assert!(!dead.advice.contains("accent"), "{}", dead.advice);
+    }
+
+    #[test]
+    fn a_sweep_with_nothing_to_check_was_not_possible() {
+        let mut t = AutoTest::new(InputSource::TerminalPressOnly);
+        let numpad = |t: &mut AutoTest| {
+            t.set_key_plan(key_plan(KeyboardLayout::Ansi, false, FormFactor::Numpad));
+        };
+        numpad(&mut t);
+        let t0 = Instant::now();
+        t.start_at(t0);
+        t.tick_at(t0 + IDLE_DURATION);
+        assert_eq!(t.current_step(), Some(StepKind::Sweep));
+        t.tick_at(t0 + IDLE_DURATION);
+        assert_eq!(
+            t.outcome_of(StepKind::Sweep),
+            Some(StepOutcome::Unsupported)
+        );
+        assert_eq!(t.current_step(), Some(StepKind::RapidTap));
+        t.skip_step_at(t0 + Duration::from_secs(6));
+        let parts = ctx_parts();
+        let findings = t.analyze(&ctx!(parts));
+        assert!(!findings.iter().any(Finding::is_issue), "{findings:?}");
+        let has = |text: &str| {
+            findings
+                .iter()
+                .any(|f| f.title.contains(text) || f.detail.contains(text))
+        };
+        assert!(has("no key was checked in the sweep"), "{findings:?}");
+        assert!(has("cannot be checked via"), "{findings:?}");
+        assert!(!has("Registered: ."), "{findings:?}");
+        // The numpad has keys of its own here
+        let mut t = AutoTest::new(InputSource::TerminalWithRelease);
+        numpad(&mut t);
+        t.start_at(t0);
+        t.tick_at(t0 + IDLE_DURATION);
+        t.tick_at(t0 + IDLE_DURATION);
+        assert_eq!(t.current_step(), Some(StepKind::Sweep));
+    }
+
+    #[test]
+    fn an_iso_key_that_registered_is_not_called_unchecked() {
+        let told = |keys: &[u16]| {
+            let mut t = AutoTest::new(InputSource::Evdev);
+            t.set_key_plan(key_plan(KeyboardLayout::Ansi, false, FormFactor::Auto));
+            t.set_guessed_layout(Some(KeyboardLayout::Ansi));
+            let t0 = Instant::now();
+            t.start_at(t0);
+            t.tick_at(t0 + IDLE_DURATION);
+            let mut at = t0 + IDLE_DURATION;
+            for key in keys {
+                at += Duration::from_millis(100);
+                t.process_event(&evt(*key, KeyEventType::Press, at, 0));
+            }
+            t.tick_at(at + StepKind::Sweep.timeout());
+            let parts = ctx_parts();
+            let findings = t.analyze(&ctx!(parts));
+            findings
+                .iter()
+                .any(|f| f.title.starts_with("The key between left Shift"))
+        };
+        assert!(told(&[30, 31, 32]));
+        assert!(!told(&[30, 31, 32, 86]));
+    }
+    #[test]
+    fn what_to_do_about_an_unknown_layout_works() {
+        // The list of layouts is read at the start, and the one that is not
+        // known stays on it: the user has to say that it is US now
+        let typed = press_all(&board_of("us"), &[18], false);
+        for source in TERMINALS {
+            let system = layouts(&["us", "fr"], &["fr:ergol"]);
+            let run = sweep_through_terminal(source, system, &InputPath::default(), &typed);
+            assert_eq!(run.missing(true), [0_u16; 0]);
+            assert!(run.missing(false).contains(&18));
+            let advice = run.advice();
+            let switch = advice.find("switch the system to a US layout").unwrap();
+            let start = advice.find("start this program again").unwrap();
+            let choose = advice.find("choose US in Settings (Key Labels)").unwrap();
+            assert!(switch < start && start < choose, "{advice}");
+            let (legends, _) = layouts(&["us", "us", "fr"], &[]);
+            let chosen = LayoutTrust {
+                chosen: true,
+                ..LayoutTrust::default()
+            };
+            let run =
+                sweep_through_terminal(source, (legends, chosen), &InputPath::default(), &typed);
+            assert_eq!(run.missing(true), [18]);
+        }
+        // Of another script the letters show when it was switched
+        let system = layouts(&["us"], &["gr:polytonic"]);
+        let run = sweep_through_terminal(
+            TERMINALS[0],
+            system,
+            &InputPath::default(),
+            &format!("{typed}ἀ"),
+        );
+        let advice = run.test.layout_advice().unwrap();
+        assert!(!advice.contains("again"), "{advice}");
+    }
+
+    #[test]
+    fn a_layout_that_was_moved_to_a_table_of_its_own_names_a_dead_key() {
+        for (id, dead) in [
+            ("nl", 18),
+            ("hr", 3),
+            ("ro:std", 39),
+            ("hu:qwerty", 21),
+            ("fr:latin9", 30),
+            ("br:nodeadkeys", 53),
+            ("de:qwerty", 44),
+            ("us:dvorak-l", 19),
+        ] {
+            for source in TERMINALS {
+                let sweep = |dead: &[u16]| {
+                    let mut board = board_of(id);
+                    // Accent keys, and one that not every keyboard has
+                    for (key, plain, _) in &mut board {
+                        let accent = matches!(*plain, '~' | '°') || (key.0 != 41 && *plain == '`');
+                        if accent || key.0 == 86 {
+                            *plain = ' ';
+                        }
+                    }
+                    let typed = press_all(&board, dead, false);
+                    let system = layouts(&[id], &[]);
+                    sweep_through_terminal(source, system, &InputPath::default(), &typed)
+                };
+                assert_eq!(sweep(&[]).missing(true), [0_u16; 0], "{id} {source:?}");
+                assert_eq!(sweep(&[dead]).missing(true), [dead], "{id} {source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_british_keyboard_without_the_iso_key_has_no_dead_backslash() {
+        // All it types is on a US keyboard too, but for the backslash, which
+        // the key next to the left Shift types
+        let source = TERMINALS[0];
+        let sweep = |legends: &[&str], typed_on: &str, dead: &[u16]| {
+            let mut dead = dead.to_vec();
+            dead.push(86);
+            let typed = press_all(&board_of(typed_on), &dead, false);
+            let system = layouts(legends, &[]);
+            sweep_through_terminal(source, system, &InputPath::default(), &typed)
+        };
+        for legends in [["us", "gb"], ["gb", "us"]] {
+            let run = sweep(&legends, "gb", &[]);
+            assert_eq!(run.missing(true), [0_u16; 0], "{legends:?}");
+            let run = sweep(&legends, "gb", &[39]);
+            assert_eq!(run.missing(true), [39], "{legends:?}");
+        }
+        // On a US keyboard alone it is dead
+        assert_eq!(sweep(&["us"], "us", &[43]).missing(true), [43]);
+        // All that a Swiss one types is on a German one, and what does not
+        // come is an accent key there
+        for legends in [["us", "de", "ch"], ["de", "us", "ch"]] {
+            let run = sweep(&legends, "ch", &[]);
+            assert_eq!(run.missing(true), [0_u16; 0], "{legends:?}");
+        }
+    }
+
+    #[test]
+    fn a_croatian_keyboard_is_not_taken_for_a_us_one() {
+        // The key left of the 1 comes last, and types what it does on a US one
+        let typed = press_all(&board_of("hr"), &[86], false);
+        let typed: String = typed.chars().skip(1).chain(['`']).collect();
+        for source in TERMINALS {
+            for legends in [&["us", "hr"][..], &["hr", "us"], &["hr"]] {
+                let system = layouts(legends, &[]);
+                let run = sweep_through_terminal(source, system, &InputPath::default(), &typed);
+                assert_eq!(run.missing(true), [0_u16; 0], "{legends:?} {source:?}");
+                assert!(run.test.untraced_row().is_none(), "{legends:?} {source:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_main_block_that_types_another_layout_is_not_spilt_on() {
+        // Few of these letters can be traced, but all of the keys work
+        let typed = "ქწერტყუიოპასდფგჰჯკლზხცვბნმ1a";
+        for source in TERMINALS {
+            let sweep = |typed: &str| {
+                let system = layouts(&["us"], &["in:tamilnet_TAB"]);
+                sweep_through_terminal(source, system, &InputPath::default(), typed)
+            };
+            let run = sweep(typed);
+            assert_eq!(run.missing(true), [0_u16; 0], "{source:?}");
+            let spill = |run: &Swept| run.findings.iter().any(|f| f.advice.contains("spill"));
+            assert!(!spill(&run), "{source:?}");
+            // The same few and nothing else
+            assert!(spill(&sweep("1a")), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn caps_lock_may_silence_the_micro_sign() {
+        let source = InputSource::TerminalPressOnly;
+        let sweep = |dead: &[u16], caps: bool| {
+            let typed = press_all(&board_of("be"), dead, caps);
+            let system = layouts(&["be"], &[]);
+            sweep_through_terminal(source, system, &InputPath::default(), &typed)
+        };
+        let run = sweep(&[43], true);
+        assert_eq!(run.missing(true), [0_u16; 0]);
+        assert!(run.missing(false).contains(&43));
+        assert!(run.advice().contains("Caps Lock off"), "{}", run.advice());
+        assert_eq!(sweep(&[43], false).missing(true), [43]);
+        assert_eq!(sweep(&[32], true).missing(true), [32]);
+        // Where it types the capital, that is on the layout
+        let typed = press_all(&board_of("be"), &[32], true).replace('µ', "\u{39c}");
+        let system = layouts(&["be"], &[]);
+        let run = sweep_through_terminal(source, system, &InputPath::default(), &typed);
+        assert!(run.test.untraced_row().is_none());
+        assert_eq!(run.missing(true), [32]);
     }
 }

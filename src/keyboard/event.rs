@@ -1,7 +1,7 @@
 //! Keyboard event types and crossterm-based listener
 
 use super::legends::Legend;
-use super::terminal::{TerminalKeys, TerminalKind};
+use super::terminal::{LayoutTrust, TerminalKeys, TerminalKind};
 use super::KeyCode;
 use crossterm::event::{
     KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind, KeyEventState, KeyModifiers,
@@ -337,6 +337,11 @@ impl KeyboardListener {
     /// likeliest first.
     pub fn set_legends(&mut self, legends: &[&'static Legend]) {
         self.terminal.set_legends(legends);
+    }
+
+    /// [`KeyboardListener::set_legends`], and how far they can be trusted.
+    pub fn set_layouts(&mut self, legends: &[&'static Legend], trust: LayoutTrust) {
+        self.terminal.set_layouts(legends, trust);
     }
 
     /// Which keys the terminal's events stand for, with what the characters
