@@ -177,8 +177,9 @@ impl SectionPlan {
     /// Those of the `missing` keys that a healthy keyboard may not have.
     ///
     /// A keyboard with a whole navigation block has Print Screen, Scroll Lock
-    /// and Pause, only the first of them, or none; and it may have another
-    /// key in place of Insert. Any other gap in the block is a dead key.
+    /// and Pause, only the first of them, or none; it may have another key in
+    /// place of Insert, and of Scroll Lock or Pause. Any other gap in the block
+    /// is a dead key.
     pub fn lacked(&self, missing: &[KeyCode]) -> Vec<KeyCode> {
         let gone = |keys: &[u16]| keys.iter().all(|k| missing.contains(&KeyCode(*k)));
         let edit_keys_gone = missing.iter().filter(|k| EDIT_KEYS.contains(&k.0)).count();
@@ -189,7 +190,7 @@ impl SectionPlan {
             !whole_block
                 || match key.0 {
                     99 => gone(&SYSTEM_KEYS),
-                    70 | 119 => gone(&[70, 119]),
+                    70 | 119 => gone(&[70, 119]) || !missing.contains(&PRINT_SCREEN),
                     _ => edit_keys_gone == 1,
                 }
         };
@@ -204,8 +205,12 @@ const CAPS_LOCK: KeyCode = KeyCode(58);
 const MENU: KeyCode = KeyCode(127);
 const DELETE: KeyCode = KeyCode(111);
 const HOME: KeyCode = KeyCode(102);
+const PRINT_SCREEN: KeyCode = KeyCode(99);
 /// Not on every full-size keyboard: some have an Fn key there.
 pub const INSERT: KeyCode = KeyCode(110);
+/// Few keyboards have one of these two, but not the other.
+pub const SCROLL_LOCK: KeyCode = KeyCode(70);
+pub const PAUSE: KeyCode = KeyCode(119);
 
 const FUNCTION_ROW: [u16; 12] = [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88];
 /// Insert, Delete, Home, End, Page Up, Page Down
@@ -500,7 +505,8 @@ mod tests {
             assert_eq!(lacked(size, &[110, 99, 70, 119]), [110, 99, 70, 119]);
             assert_eq!(lacked(size, &[99]), [0; 0]);
             assert_eq!(lacked(size, &[99, 119]), [0; 0]);
-            assert_eq!(lacked(size, &[119]), [0; 0]);
+            assert_eq!(lacked(size, &[119]), [119]);
+            assert_eq!(lacked(size, &[70]), [70]);
             assert_eq!(lacked(size, &[110, 102]), [0; 0]);
             assert_eq!(lacked(size, &[104]), [0; 0]);
         }

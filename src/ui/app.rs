@@ -162,12 +162,12 @@ impl TypedOn {
         Self::tested_with(&self.run_keys)
     }
 
-    /// Whether `keys` are more than a command given on the keyboard (Ctrl+N
-    /// where the N or the Ctrl of the one under test is dead): Ctrl and a
-    /// letter, or two.
+    /// Whether `keys` are more than commands given on the keyboard (Ctrl+N
+    /// where the N or the Ctrl of the one under test is dead): Ctrl and up to
+    /// four letters, for skip, abort and scrolling.
     fn tested_with(keys: &HashSet<KeyCode>) -> bool {
         let ctrl = [KeyCode(29), KeyCode(97)];
-        let commands = ctrl.iter().any(|k| keys.contains(k)) && keys.len() <= 3;
+        let commands = ctrl.iter().any(|k| keys.contains(k)) && keys.len() <= 5;
         !keys.is_empty() && !commands
     }
 }
@@ -231,6 +231,22 @@ impl TypedKeys {
         }
     }
 
+    /// Keys of the sweep that only arrived in commands, given on a keyboard
+    /// with no part in it.
+    fn command_keys(&self) -> HashSet<KeyCode> {
+        let swept = || self.keyboards.iter().filter(|k| k.swept());
+        if swept().next().is_none() {
+            return HashSet::new();
+        }
+        self.keyboards
+            .iter()
+            .filter(|k| !k.swept())
+            .flat_map(|k| &k.sweep_keys)
+            .filter(|key| !swept().any(|k| k.has(key)))
+            .copied()
+            .collect()
+    }
+
     /// Work out which keyboard is under test and what the others say.
     ///
     /// The halves of a keyboard and a separate numpad may be keyboards of
@@ -251,6 +267,14 @@ impl TypedKeys {
             })
             .or_else(|| all().max_by_key(|k| k.presses));
         path.tested = main.map(|k| k.id.clone());
+        let in_run = main.is_some_and(|k| k.in_run());
+        let commanding = |k: &&TypedOn| in_run && !k.run_keys.is_empty() && !k.in_run();
+        path.commanding = self
+            .keyboards
+            .iter()
+            .filter(commanding)
+            .map(|k| k.id.clone())
+            .collect();
 
         path.foreign.clear();
         path.foreign_presses.clear();
@@ -264,13 +288,14 @@ impl TypedKeys {
                     *path.foreign_presses.entry(*key).or_insert(0) += presses;
                 }
             }
-            let keys = if typed.swept() || run.state() == AutoTestState::Idle {
-                &typed.keys
-            } else {
-                &typed.sweep_keys
-            };
             let on_main = |k: &KeyCode| main.is_some_and(|main| main.has(k));
-            path.elsewhere.extend(keys.iter().filter(|k| !on_main(k)));
+            if typed.swept() || run.state() == AutoTestState::Idle {
+                path.elsewhere
+                    .extend(typed.keys.iter().filter(|k| !on_main(k)));
+            } else if swept.is_empty() {
+                path.elsewhere
+                    .extend(typed.sweep_keys.iter().filter(|k| !on_main(k)));
+            }
         }
         path.elsewhere.sort_unstable_by_key(|k| k.0);
         path.elsewhere.dedup();
@@ -1216,6 +1241,10 @@ impl App {
             }
         }
         self.auto_test.process_event(event);
+        if self.auto_test.current_step() == Some(StepKind::Sweep) {
+            let commands = self.typed_on.command_keys();
+            self.auto_test.set_command_keys(commands);
+        }
 
         // Update shortcut overlay if a new shortcut was just detected
         if let Some(last) = self.shortcut_test.recent_shortcuts(1).first() {
@@ -3704,10 +3733,57 @@ mod tests {
             "{:?}",
             app.findings
         );
-        // That the N came from the laptop is said
+        // The N of the laptop does not count for the other one, so there is
+        // nothing to say about two keyboards
+        assert!(missing(&mut app).contains(&KeyCode(49)));
         let two = found(&mut app, "Two keyboards");
-        assert_eq!(two.len(), 1, "{:?}", app.findings);
-        assert!(two[0].is_issue() && two[0].detail.contains("N"), "{two:?}");
+        assert!(!two.iter().any(|f| f.is_issue()), "{two:?}");
+        let report = app.generate_report();
+        let main = &report.keys.sections[0];
+        let names = |keys: &[crate::report::KeyEntry]| -> Vec<u16> {
+            keys.iter().map(|k| k.code).collect()
+        };
+        assert_eq!(names(&main.missing), [37, 49], "{main:?}");
+        assert!(!names(&main.registered).contains(&49), "{main:?}");
+    }
+
+    #[test]
+    fn scrolling_from_another_keyboard_checks_no_keys() {
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, mut at) = sweeping_app();
+        at = type_on(&mut app, &usb, &[30, 31, 33], at);
+        // Ctrl+D and Ctrl+U before the user came to those keys
+        for key in [32, 22, 32, 32, 22, 32, 32] {
+            at = type_on(&mut app, &laptop, &[29, key], at);
+        }
+        let checked = |app: &App| {
+            let mut keys: Vec<u16> = app.auto_test.verified_keys().iter().map(|k| k.0).collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(checked(&app), [30, 31, 33]);
+        // They count once they arrive from the keyboard itself
+        at = type_on(&mut app, &usb, &[32], at);
+        assert_eq!(checked(&app), [30, 31, 32, 33]);
+        // Ctrl is dead
+        at = type_on(&mut app, &usb, &all_but(&[29]), at);
+        type_on(&mut app, &laptop, &[29, 49], at);
+        app.skip_auto_step();
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        app.refresh_findings();
+        let issues: Vec<&Finding> = app.findings.iter().filter(|f| f.is_issue()).collect();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].keys, codes(&[29]));
+
+        // A second half of the keyboard that starts with Ctrl is no command
+        let right = keyboard("Right half", Link::Usb);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY[..30], at);
+        type_on(&mut app, &right, &[97, 36, 37, 38, 49, 50, 51], at);
+        assert_eq!(checked(&app).len(), 30 + 7);
     }
 
     #[test]

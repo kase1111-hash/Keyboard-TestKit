@@ -178,6 +178,9 @@ pub struct InputPath {
     pub foreign: HashSet<KeyCode>,
     /// Presses on those keyboards outside the sweep, of any key
     pub foreign_presses: HashMap<KeyCode, u32>,
+    /// Keyboards that only gave commands in the run (Ctrl+N), beside the one
+    /// under test
+    pub commanding: Vec<KeyboardId>,
     /// Presses on each keyboard since the auto test ended
     pub after_run: Vec<KeyboardUse>,
     /// The latest press of the sweep on the keyboard under test or a part of

@@ -41,7 +41,7 @@ use super::{
 use crate::keyboard::chord::{Chord, ChordDetector};
 use crate::keyboard::coverage::{
     is_letter, key_plan, may_be_absent, reading_order, replaces_function_key, section_of,
-    smaller_size, FormFactor, KeySection, SectionPlan, INSERT,
+    smaller_size, FormFactor, KeySection, SectionPlan, INSERT, PAUSE, SCROLL_LOCK,
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
@@ -440,6 +440,9 @@ pub struct AutoTest {
     expected_keys: Vec<KeyCode>,
     /// Keys pressed during the sweep
     seen_keys: HashSet<KeyCode>,
+    /// Keys that only arrived as part of a command given on another keyboard
+    /// than the one under test: they are not among `seen_keys`
+    command_keys: HashSet<KeyCode>,
     /// How often each was pressed, not counting presses that came from
     /// another key sending a shortcut
     sweep_presses: HashMap<KeyCode, u32>,
@@ -514,6 +517,7 @@ impl AutoTest {
             guessed_layout: None,
             expected_keys: Vec::new(),
             seen_keys: HashSet::new(),
+            command_keys: HashSet::new(),
             sweep_presses: HashMap::new(),
             other_presses: HashMap::new(),
             chord_keys: HashSet::new(),
@@ -1090,6 +1094,23 @@ impl AutoTest {
         }
     }
 
+    /// Say which keys of the sweep only arrived in a command given on another
+    /// keyboard, such as the Ctrl+N of a laptop where the N of the keyboard
+    /// under test is dead. They do not count, until they arrive from that one
+    /// or the other proves to be a part of it.
+    pub fn set_command_keys(&mut self, commands: HashSet<KeyCode>) {
+        if commands.is_empty() && self.command_keys.is_empty() {
+            return;
+        }
+        self.seen_keys
+            .extend(self.command_keys.difference(&commands));
+        self.command_keys = commands;
+        for key in &self.command_keys {
+            self.seen_keys.remove(key);
+        }
+        self.filter_expected_keys();
+    }
+
     /// Take the Ctrl+N or Ctrl+C that ends the sweep of a pad out of the list
     /// of its keys: hardly a pad has them, so they come from another keyboard.
     fn forget_command_on_a_pad(&mut self, step: StepKind) {
@@ -1124,6 +1145,7 @@ impl AutoTest {
         self.phantom_events.clear();
         self.idle_pressed.clear();
         self.seen_keys.clear();
+        self.command_keys.clear();
         self.sweep_presses.clear();
         self.other_presses.clear();
         self.chord_keys.clear();
@@ -2700,13 +2722,17 @@ pub fn expected_keys_for_layout(layout: KeyboardLayout) -> Vec<KeyCode> {
 /// Whether a healthy keyboard may well not have `key`, whatever its layout:
 /// its absence from a sweep is mentioned, but is no issue. Caps Lock and the
 /// left Windows key are on nearly every keyboard (a 40% one has no room for
-/// Caps Lock), and so is Insert where there is a whole navigation block: a
-/// missing one of those is an issue (worded as a condition).
-fn absence_is_normal(key: KeyCode, size: FormFactor) -> bool {
+/// Caps Lock), and so is Insert where there is a whole navigation block, and
+/// Scroll Lock where there is Pause: a missing one of those is an issue
+/// (worded as a condition). `missing` are all that are.
+fn absence_is_normal(key: KeyCode, size: FormFactor, missing: &[KeyCode]) -> bool {
+    let whole_block = matches!(size, FormFactor::Full | FormFactor::Tkl);
     match key {
         CAPS_LOCK => size == FormFactor::Compact40,
         keymap::KEY_LSUPER => false,
-        INSERT => !matches!(size, FormFactor::Full | FormFactor::Tkl),
+        INSERT => !whole_block,
+        SCROLL_LOCK => !whole_block || missing.contains(&PAUSE),
+        PAUSE => !whole_block || missing.contains(&SCROLL_LOCK),
         _ => true,
     }
 }
@@ -2898,14 +2924,16 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         let required = alive(&section.required);
         let may_lack = alive(&section.may_lack);
         let media_row = section.section == KeySection::FunctionRow && (laptop || media_keys);
-        // Left with nothing but arrow keys to go: they were given up on, even
-        // if (nearly) all of them are missing
-        let only_arrows_left = by_choice
+        // Left with nothing else to go: the keys of the section were given up
+        // on, even if (nearly) all of them are missing. (The arrow keys on any
+        // keyboard, another section on one that is known to have it)
+        let only_this_left = by_choice
             && main_swept
-            && section.section == KeySection::Arrows
+            && (section.section == KeySection::Arrows
+                || (section.expected && section.section != KeySection::Main))
             && coverage
                 .iter()
-                .filter(|c| c.section != KeySection::Arrows && (c.expected || c.verified > 0))
+                .filter(|c| c.section != section.section && (c.expected || c.verified > 0))
                 .filter(|c| c.section != KeySection::FunctionRow || !media_keys)
                 .all(|c| alive(&c.required).is_empty());
         let mut judge = |severity, missing: &[KeyCode]| {
@@ -2922,7 +2950,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             } else {
                 dead.extend(required);
             }
-        } else if cut_short && !only_arrows_left {
+        } else if cut_short && !only_this_left {
             not_reached.push((section, [required, may_lack].concat()));
         } else if !required.is_empty() {
             // (Of a main block that did nothing, Caps Lock is not worth a
@@ -2989,7 +3017,8 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             if let Some((smaller, mut lacked)) = smaller {
                 dead.retain(|k| !lacked.contains(k));
                 // (Caps Lock and the Windows key)
-                lacked.extend(unusual.extract_if(.., |k| !absence_is_normal(*k, size)));
+                let missing = unusual.clone();
+                lacked.extend(unusual.extract_if(.., |k| !absence_is_normal(*k, size, &missing)));
                 findings.push(small_keyboard_finding(smaller, lacked, doubt));
             }
             if !dead.is_empty() {
@@ -2997,8 +3026,8 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             }
         }
         let (common, rare): (Vec<KeyCode>, Vec<KeyCode>) = unusual
-            .into_iter()
-            .partition(|k| !absence_is_normal(*k, size));
+            .iter()
+            .partition(|k| !absence_is_normal(**k, size, &unusual));
         if !common.is_empty() {
             findings.push(
                 Finding::new(
@@ -3234,6 +3263,8 @@ fn common_keys_advice(keys: &[KeyCode]) -> String {
         ),
         (CAPS_LOCK, "Some keyboards have no Caps Lock. "),
         (INSERT, "Some keyboards have an Fn key in place of Insert. "),
+        (SCROLL_LOCK, "Some keyboards have no Scroll Lock. "),
+        (PAUSE, "Some keyboards have no Pause key. "),
     ] {
         if keys.contains(&key) {
             advice.push_str(why);
@@ -3802,7 +3833,7 @@ fn two_keyboards_finding(
         return None;
     }
     let mut others: Vec<KeyboardUse> = ctx.keyboards.iter().map(in_run).collect();
-    others.retain(|k| k.id != main.id && k.presses > 0);
+    others.retain(|k| k.id != main.id && k.presses > 0 && !ctx.input.commanding.contains(&k.id));
     others.sort_by_key(|k| std::cmp::Reverse(k.presses));
     let most = others.first().map_or(0, |k| k.presses);
     if most < SECOND_KEYBOARD_PRESSES && elsewhere.is_empty() {
@@ -3810,7 +3841,7 @@ fn two_keyboards_finding(
         later.retain(|k| k.id != main.id);
         let title = if later.is_empty() {
             later = others;
-            "Another keyboard was used after the key sweep"
+            "Another keyboard was used as well"
         } else {
             "Another keyboard was used after the auto test"
         };
@@ -7607,6 +7638,43 @@ mod tests {
         }
 
         #[test]
+        fn a_dead_block_that_is_all_that_is_left_is_not_passed_over_with_ctrl_n() {
+            let numpad = keys_of(ANSI, F::Numpad);
+            let block = [&EDIT_KEYS[..], &SYSTEM_KEYS].concat();
+            for (size, dead, alive) in [
+                (F::Full, &numpad[..], 0),
+                (F::Full, &numpad, 4),
+                (F::Compact96, &numpad, 0),
+                (F::Tkl, &FUNCTION_ROW, 0),
+                (F::Tkl, &FUNCTION_ROW, 2),
+                (F::Tkl, &block, 0),
+            ] {
+                let keys = without(&keys_of(ANSI, size), &dead[alive..]);
+                let findings = ctrl_n(size, &keys);
+                let found = issues(&findings);
+                assert_eq!(found.len(), 1, "{size:?}: {findings:#?}");
+                assert_eq!(found[0].severity, Severity::Warning);
+                assert!(found[0].advice.contains("If "), "{:?}", found[0]);
+                for key in &dead[alive..] {
+                    naming(&findings, *key);
+                }
+                // With another block to go as well, nobody can tell
+                let findings = ctrl_n(size, &without(&keys, &ARROWS));
+                assert!(issues(&findings).is_empty(), "{size:?}: {findings:#?}");
+            }
+            // A laptop's function row may send media keys
+            let keys = without(&keys_of(ANSI, F::Laptop), &FUNCTION_ROW);
+            let findings = ctrl_n(F::Laptop, &keys);
+            assert!(issues(&findings).is_empty(), "{findings:#?}");
+            // Nobody said that there is a numpad
+            let findings = ctrl_n(
+                F::Auto,
+                &[&keys_of(ANSI, F::Tkl)[..], &numpad[..3]].concat(),
+            );
+            assert!(issues(&findings).is_empty(), "{findings:#?}");
+        }
+
+        #[test]
         fn dead_arrow_keys_are_not_passed_over_with_ctrl_n() {
             // Nothing else is missing, so that is what the user gave up on
             for (size, alive) in [
@@ -8012,19 +8080,24 @@ mod tests {
                         sorted(lacking.iter().copied())
                     );
                 }
-                for dead in [&[99u16][..], &[119], &[70], &[70, 99], &[111], &[107]] {
+                for dead in [&[99u16][..], &[70, 99], &[99, 119], &[111], &[107]] {
                     let findings = sweep_and_go_on(size, &without(&keys, dead));
                     assert_eq!(sorted(critical(&findings)), dead, "{size:?}");
                 }
 
-                // Some have Fn in place of Insert
-                for lacking in [&[110u16][..], &[110, 99, 70, 119]] {
+                // Some have Fn in place of Insert, or lack one of the others
+                for (lacking, key, name) in [
+                    (&[110u16][..], 110, "Insert"),
+                    (&[110, 99, 70, 119], 110, "Insert"),
+                    (&[70], 70, "Scroll Lock"),
+                    (&[119], 119, "Pause"),
+                ] {
                     let (t, findings, waited) = sweep((ANSI, size), &without(&keys, lacking));
                     let found = issues(&findings);
                     assert_eq!(found.len(), 1, "{size:?}: {findings:#?}");
                     assert_eq!(found[0].severity, Severity::Warning);
-                    assert_eq!(codes(found[0]), [110]);
-                    assert!(found[0].advice.contains("Insert"), "{:?}", found[0]);
+                    assert_eq!(codes(found[0]), [key]);
+                    assert!(found[0].advice.contains(name), "{:?}", found[0]);
                     assert!(!found[0].advice.contains("Caps Lock"), "{:?}", found[0]);
                     assert_eq!(t.outcome_of(StepKind::Sweep), Some(StepOutcome::Passed));
                     assert!(waited <= SWEEP_SETTLE, "{waited:?}");
@@ -8127,9 +8200,16 @@ mod tests {
             for size in [F::Tkl, F::Full] {
                 let keys = keys_of(ANSI, size);
                 // With one of the system keys there are the others
-                for (late, dead) in [(&[70u16, 119][..], &[99u16][..]), (&[70, 99], &[119])] {
-                    let findings = sweep_and_try(size, &without(&keys, &SYSTEM_KEYS), late);
-                    assert_eq!(critical(&findings), dead, "{size:?}: {findings:#?}");
+                for (late, dead, severity) in [
+                    ([70, 119], 99, Severity::Critical),
+                    // (Some keyboards have no Pause, though)
+                    ([70, 99], 119, Severity::Warning),
+                ] {
+                    let findings = sweep_and_try(size, &without(&keys, &SYSTEM_KEYS), &late);
+                    let found = issues(&findings);
+                    assert_eq!(found.len(), 1, "{size:?}: {findings:#?}");
+                    assert_eq!(codes(found[0]), [dead]);
+                    assert_eq!(found[0].severity, severity);
                 }
                 let findings = sweep_and_try(size, &without(&keys, &SYSTEM_KEYS), &[99]);
                 assert!(issues(&findings).is_empty(), "{size:?}: {findings:#?}");

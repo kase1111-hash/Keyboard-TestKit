@@ -292,7 +292,9 @@ into ranked findings with advice.
   that had a part in the sweep (or the input does not say which it came from)
 - A sweep left with Ctrl+N gives a warning on the missing keys of a section
   when most of it registered and the view listed them (14 or fewer), unless a
-  whole row at the end was still to go. Other keys not reached are Info
+  whole row at the end was still to go. So does a whole section that is all
+  that was left, if it is the arrow keys or the chosen size has it. Other keys
+  not reached are Info
 - A main block without any digit, without most punctuation or without the keys
   of one hand is taken for a smaller keyboard (sizes `auto` and `60`; `40` for
   a missing hand): one warning names the keys and the size to choose. Letters
@@ -301,8 +303,8 @@ into ranked findings with advice.
   warning. A function row that does nothing is Info on a laptop, or when at
   least two media, brightness or vendor keys (not volume) registered instead
 - On full size and TKL, Print Screen, Scroll Lock and Pause may be missing
-  together, or the last two; Insert missing alone is a warning; any other gap
-  is a dead key
+  together, or the last two; Insert, Scroll Lock or Pause missing alone is a
+  warning; any other gap is a dead key
 - Silence is not a dead keyboard: a sweep that times out after 20 s without
   any key, with more than 5 keys and more than a tenth of them missing, is a
   "Connection" warning. Only a key within 20 s after the sweep shows that the
@@ -318,8 +320,9 @@ into ranked findings with advice.
   or of all four modifiers is named as a special key; any other may be two
   fingers, and the user is asked to press each key by itself
 - Keys pressed on a second keyboard during the run are a warning ("Two
-  keyboards"); one used only after the run is information. The keyboard under
-  test is the one most presses of the sweep came from
+  keyboards"), except for commands (Ctrl and up to four letters), whose keys
+  do not count as registered. One used only after the run is information. The
+  keyboard under test is the one most presses of the sweep came from
 - Dead keys behind a virtual keyboard (a key remapper) are warnings: the
   remapper may have swallowed them
 
