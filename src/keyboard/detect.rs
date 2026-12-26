@@ -72,7 +72,8 @@ impl LayoutNames {
         let layouts = layouts
             .split(',')
             .map(|layout| (layout.trim(), variants.next().unwrap_or("")))
-            .filter(|(layout, _)| !layout.is_empty() && *layout != "(unset)")
+            // (localectl's ways to say that there is none)
+            .filter(|(layout, _)| !matches!(*layout, "" | "n/a" | "(unset)"))
             .map(|(layout, variant)| match variant {
                 "" => layout.to_string(),
                 v => format!("{layout}:{v}"),
@@ -251,22 +252,32 @@ fn console_keymap(name: &str) -> String {
         "abnt",
         "abnt2",
         "acentos",
+        "baltic",
+        "cy",
         "deadkeys",
         "euro",
+        "fi",
+        "gz",
+        "heb",
+        "map",
+        "ms",
         "nodeadkeys",
         "pc",
         "qwertz",
         "utf",
         "utf8",
         "ws",
-        "8",
     ];
+    // latin1, cp1251, l4 (but not `rs-latin`, which is another script)
+    let encoding = |part: &str| {
+        part.ends_with(|c: char| c.is_ascii_digit())
+            && ["l", "cp", "iso", "ir", "8"]
+                .iter()
+                .any(|e| part.starts_with(e))
+    };
     let same_keys = |part: &str| {
         let part = part.to_ascii_lowercase();
-        let encoding = ["lat", "cp", "iso", "ir"]
-            .iter()
-            .any(|e| part.starts_with(e));
-        encoding || SAME_KEYS.contains(&part.as_str())
+        encoding(&part) || SAME_KEYS.contains(&part.as_str())
     };
     match name {
         "dvorak-programmer" => return "us:dvp".to_string(),
@@ -302,6 +313,14 @@ fn xkb_layout(name: &str) -> &str {
         "bg_bds" => "bg",
         "bg_pho" => "bg:phonetic",
         "hu101" => "hu:qwerty",
+        "ro_std" => "ro:std",
+        "croat" => "hr",
+        "slovene" => "si",
+        "sr" => "rs",
+        "et" => "ee",
+        "fa" => "ir",
+        "tr_q" => "tr",
+        "tr_f" => "tr:f",
         "dvorak" => "us:dvorak",
         "colemak" => "us:colemak",
         other => other,
@@ -418,9 +437,24 @@ fn parse_windows(output: &str) -> Option<LayoutNames> {
         0x0001_041F => "tr:f",
         0x0001_0416 => "br",
         0x0001_080C => "be",
-        0x0002_0422 => "ua",
         0x0001_1009 => "ca:multix",
         0x0000_0C0C => "ca:fr-legacy",
+        0x0002_0407 | 0x0003_0407 => "de",
+        0x0001_040C => "fr:afnor",
+        0x0002_040C => "fr:bepo",
+        0x0001_0415 => "pl:qwertz",
+        // What Windows sets up for these languages has another number than
+        // the language alone, which stands for an older layout
+        0x0003_0402 => "bg",
+        0x0002_040D => "il",
+        0x0000_0418 => "ro:winkeys",
+        0x0001_0418 => "ro:std",
+        0x0002_0418 => "ro",
+        0x0002_0422 => "ua",
+        0x0002_0426 => "lv",
+        0x0000_0427 => "lt:ibm",
+        0x0001_0427 => "lt",
+        0x0005_0429 => "ir",
         _ => "",
     };
     if !known.is_empty() {
@@ -649,7 +683,7 @@ mod tests {
             system("fr", "ergol"),
             (vec!["fr"], vec!["fr:ergol".to_string()])
         );
-        assert_eq!(system("nl", ""), (vec!["us"], vec!["nl".to_string()]));
+        assert_eq!(system("vn", ""), (vec!["us"], vec!["vn".to_string()]));
         // Another script: its letters cannot be placed at all
         let bekl = vec!["bg:bekl".to_string()];
         assert_eq!(system("us,bg", ",bekl"), (vec!["us"], bekl));
@@ -689,5 +723,57 @@ mod tests {
         }
         assert_eq!(Legend::for_xkb("us:00030409"), None);
         assert!(Legend::other_script("ru:00010419") && !Legend::other_script("us:00030409"));
+    }
+    #[test]
+    fn a_layout_localectl_does_not_know_is_no_layout() {
+        for unknown in ["n/a", "(unset)"] {
+            let out = format!("       VC Keymap: {unknown}\n      X11 Layout: {unknown}\n");
+            assert_eq!(choose(parse_localectl(&out).to_vec()), None, "{unknown}");
+            let mut all = parse_localectl("X11 Layout: us\n").to_vec();
+            all.extend(parse_localectl(&out));
+            assert_eq!(choose(all).unwrap().layouts, ["us"], "{unknown}");
+        }
+    }
+
+    #[test]
+    fn suffixes_of_console_keymaps_are_no_variants() {
+        for (keymap, layout) in [
+            ("us.map.gz", "us"),
+            ("us-latin1", "us"),
+            ("lt.baltic", "lt"),
+            ("lt.l4", "lt"),
+            ("pl2", "pl"),
+            ("croat", "hr"),
+            ("hu101", "hu:qwerty"),
+            ("ro_std", "ro:std"),
+        ] {
+            assert_eq!(console_keymap(keymap), layout, "{keymap}");
+            assert!(Legend::for_xkb(layout).is_some(), "{layout}");
+        }
+        // Names of xkb that localectl takes too: another script than `rs`
+        for keymap in ["rs-latin", "rs-latinyz"] {
+            let layout = console_keymap(keymap);
+            let legend = Legend::for_xkb(&layout).map(|l| l.id());
+            assert_ne!(legend, Some("rs"), "{keymap} {layout}");
+        }
+    }
+
+    #[test]
+    fn what_windows_sets_up_for_a_language_is_known() {
+        for (klid, legend) in [
+            ("00010418", "ro:std"),
+            ("0002040D", "il"),
+            ("00030402", "bg"),
+            ("00010427", "lt"),
+            ("00020426", "lv"),
+            ("00020422", "ua"),
+            // Chosen in Settings for them
+            ("00030407", "de"),
+            ("0002040C", "fr:bepo"),
+        ] {
+            let names = parse_windows(&format!("    1    REG_SZ    {klid}\r\n")).unwrap();
+            let id = Legend::for_xkb(&names.layouts[0]).map(|l| l.id());
+            assert_eq!(id, Some(legend), "{klid}");
+        }
     }
 }

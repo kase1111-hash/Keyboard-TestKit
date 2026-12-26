@@ -201,14 +201,15 @@ impl TerminalKeys {
             && !self.unplaced().0.iter().any(|c| is_other_script(*c))
     }
 
-    /// Whether what `key` types with Caps Lock on was typed, and taken for
-    /// another key that has the same capital: both W and S of a Greek keyboard
-    /// type a capital sigma.
-    pub fn shares_a_typed_capital(&self, key: KeyCode) -> bool {
+    /// Whether `key` may have been pressed with Caps Lock on all the same: what
+    /// it types then was typed, and taken for another key that has the same
+    /// capital (both W and S of a Greek keyboard type a capital sigma), or it
+    /// types nothing then (the µ of a Belgian one, in some terminals).
+    pub fn hidden_by_caps_lock(&self, key: KeyCode) -> bool {
         self.typed.iter().filter(|t| t.c.is_uppercase()).any(|t| {
             self.placed(t)
                 .and_then(|(legend, _)| legend.chars(key))
-                .is_some_and(|(_, capital)| capital == t.c)
+                .is_some_and(|(plain, capital)| capital == t.c || plain == 'µ')
         })
     }
 
@@ -256,10 +257,14 @@ impl TerminalKeys {
     pub fn missing_on(&self, legend: &'static Legend, key: KeyCode) -> Option<KeyCode> {
         let place = |t: &Typed| place(self.kind, legend, t.c, t.modifiers).key;
         if !self.typed.iter().any(|t| place(t) == Some(key)) {
-            return Some(key);
+            // An accent key there types nothing
+            return plain_press(self.kind, legend, key).map(|_| key);
         }
         let (plain, _) = self.legends[0].chars(key)?;
-        Legend::typing_keys().find(|k| legend.chars(*k).is_some_and(|(c, _)| c == plain))
+        let there = Legend::typing_keys().find(|k| legend.chars(*k).is_some_and(|c| c.0 == plain));
+        // Not every keyboard has these: a British layout types the backslash
+        // with the one next to the left Shift
+        there.filter(|k| !matches!(k.0, 86 | 89 | 124))
     }
 
     /// Whether Caps Lock is on, as the letters typed show it.

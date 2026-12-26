@@ -582,18 +582,28 @@ impl App {
     /// not know the keyboard, and a layout it is set to may have no table.
     pub fn layout_trust(&self) -> LayoutTrust {
         let chosen = Legend::for_xkb(&self.config.keyboard.legends);
-        // Choosing German says no more about a German variant than the system
+        let remote = self.input_path.remote;
+        let system = &self.system_keyboard;
+        let variant_of = |id: &str, l: &Legend| {
+            !Legend::other_script(id) && Legend::of_base_layout(id) == Some(l)
+        };
+        // Choosing German says no more about a German variant than the system,
+        // unless that is set to German itself as well
         let open = |id: &&String| {
-            chosen.is_none_or(|l| Legend::other_script(id) || Legend::of_base_layout(id) == Some(l))
+            chosen.is_none_or(|l| {
+                let variants = system.no_table.iter().filter(|id| variant_of(id, l));
+                let set = system.legends.iter().filter(|set| **set == l);
+                Legend::other_script(id) || (variant_of(id, l) && set.count() <= variants.count())
+            })
         };
         LayoutTrust {
             chosen: chosen.is_some(),
-            guessed: chosen.is_none() && self.input_path.remote,
-            no_table: self
-                .system_keyboard
+            guessed: chosen.is_none() && remote,
+            // (Those of another computer say nothing about this keyboard)
+            no_table: system
                 .no_table
                 .iter()
-                .filter(open)
+                .filter(|id| !remote && open(id))
                 .cloned()
                 .collect(),
         }
@@ -3412,5 +3422,36 @@ mod tests {
             result.contains("Key sweep not possible with this input"),
             "{result}"
         );
+    }
+    #[test]
+    fn a_layout_that_is_set_next_to_its_variant_can_be_chosen() {
+        let mut app = App::new(Config::default());
+        let us = Legend::us();
+        app.config.keyboard.legends = "us".to_string();
+        // Set to the variant only, choosing US does not make it US
+        for (legends, no_table, unknown) in [
+            (vec![us], vec!["us:norman"], true),
+            (vec![us, us], vec!["us:norman"], false),
+            (vec![us, us], vec!["us:norman", "us:hbs2"], true),
+        ] {
+            app.system_keyboard.legends = legends;
+            app.system_keyboard.no_table = no_table.iter().map(|id| id.to_string()).collect();
+            let trust = app.layout_trust();
+            assert_eq!(trust.unknown_latin().is_some(), unknown, "{no_table:?}");
+        }
+    }
+
+    #[test]
+    fn over_ssh_an_unknown_layout_of_the_server_does_not_count() {
+        let mut app = App::new(Config::default());
+        app.system_keyboard.legends = vec![Legend::for_xkb("fr").unwrap()];
+        app.system_keyboard.no_table = vec!["fr:ergol".to_string()];
+        app.input_path.remote = true;
+        for chosen in ["", "fr"] {
+            app.config.keyboard.legends = chosen.to_string();
+            let trust = app.layout_trust();
+            assert!(trust.no_table.is_empty(), "{chosen}");
+            assert_eq!(trust.guessed, chosen.is_empty());
+        }
     }
 }
