@@ -494,9 +494,11 @@ the folder you started the program in:
 Both say which keyboard was tested and how, which keys registered, did not
 register or were not tested, what was found and what to do about it, and list
 the numbers of all tests. Your user name, home folder and computer name are
-left out, and an existing file is never overwritten. When you quit, a summary
-is printed too: what was tested, skipped or not reached, and the issues with
-their advice.
+left out. A Bluetooth keyboard named after you, as in "Kim's Magic Keyboard",
+is listed as "Magic Keyboard". That does not work in every language, so check
+the keyboard's name before you publish a report. An existing file is never
+overwritten. When you quit, a summary is printed too: what was tested, skipped
+or not reached, and the issues with their advice.
 
 ```json
 {

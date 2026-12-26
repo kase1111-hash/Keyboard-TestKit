@@ -487,3 +487,35 @@ fn the_summary_rates_rollover_as_its_section_does() {
         .to_text()
         .contains("Max Rollover:    not tested (at most 1 held at once)"));
 }
+
+#[test]
+fn a_keyboard_only_a_remapper_can_read_is_not_named_after_its_owner() {
+    let mut app = evdev_app();
+    let keyd = KeyboardId {
+        name: "keyd virtual keyboard".into(),
+        link: Link::Virtual,
+        ..KeyboardId::default()
+    };
+    app.input_path.attached = vec![keyd.clone()];
+    app.input_path.grabbed = vec!["Kim's Magic Keyboard".into()];
+    let at = Instant::now() - Duration::from_secs(1);
+    app.note_key_sources(&[KeySource {
+        keyboard: keyd,
+        key: KeyCode(30),
+        at,
+        kind: PressKind::Pressed,
+    }]);
+    tap_at(&mut app, 30, at);
+    app.refresh_findings();
+    assert!(app.findings.iter().any(|f| f.detail.contains("Kim's")));
+    let report = app.generate_report();
+    for text in [
+        report.to_json().unwrap(),
+        report.to_text(),
+        report.to_markdown(),
+        report.to_csv(),
+    ] {
+        assert!(!text.contains("Kim"), "{text}");
+        assert!(text.contains("taken Magic Keyboard for itself"), "{text}");
+    }
+}

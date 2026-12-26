@@ -158,8 +158,9 @@ Physical Works + Virtual Fails = API/Permission Issue
 
 > **Current status:** the Shortcuts view records the modifier combos that
 > reach the app and flags known system shortcuts; interception itself is not
-> detected, and no keyboard hook is installed. Modifier keys only arrive through evdev or the kitty keyboard
-> protocol, so with other terminal input the view shows "n/a".
+> detected, and no keyboard hook is installed. Modifier keys only arrive
+> through evdev or the kitty keyboard protocol, so with other terminal input
+> the view shows "n/a".
 
 ---
 
@@ -401,8 +402,8 @@ into ranked findings with advice.
 
 **Rules:**
 - `null` stands for what the input could not measure
-- No user name, host name or home folder, also not in the name of a Bluetooth
-  keyboard
+- No user name, host name or home folder; the owner's name is taken out of a
+  keyboard's name where it is recognised ("Kim's Magic Keyboard")
 - Existing files are never overwritten; under `sudo` the files belong to the
   user who called it
 

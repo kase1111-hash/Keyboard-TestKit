@@ -178,14 +178,14 @@ fn install_signal_handler(running: Arc<AtomicBool>) {
     }
 }
 
-/// The options that take a value, and what that is.
-const VALUE_OPTIONS: [(&str, &str); 6] = [
-    ("--config", "the path of a config file"),
-    ("--preset", "a preset (see --list-presets)"),
-    ("--device", "the path of a keyboard (see --list-devices)"),
-    ("--size", "a keyboard size (see --help)"),
-    ("--layout", "a layout (see --help)"),
-    ("--legends", "a language (see --help)"),
+/// The options that take a value.
+const VALUE_OPTIONS: [&str; 6] = [
+    "--config",
+    "--preset",
+    "--device",
+    "--size",
+    "--layout",
+    "--legends",
 ];
 
 /// The options without a value.
@@ -206,21 +206,24 @@ const FLAGS: [&str; 11] = [
 /// Check the command line (without the program's name) and split every
 /// `--option=value` in two, so that the rest only knows one form.
 ///
-/// An option the program does not know is an error: ignored, it would have
-/// the user test something else than they asked for.
+/// What the program does not know or cannot follow is an error: ignored, it
+/// would have the user test something else than they asked for.
 fn check_args(args: impl IntoIterator<Item = String>) -> std::result::Result<Vec<String>, String> {
     let mut args = args.into_iter();
-    let mut checked = Vec::new();
+    let mut checked: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         let (name, joined) = match arg.split_once('=') {
             Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
             _ => (arg.as_str(), None),
         };
-        if let Some((_, what)) = VALUE_OPTIONS.iter().find(|(option, _)| *option == name) {
+        if VALUE_OPTIONS.contains(&name) {
             let value = joined
                 .or_else(|| args.next())
                 .filter(|value| !value.is_empty() && !value.starts_with("--"))
-                .ok_or_else(|| format!("{name}: give {what}"))?;
+                .ok_or_else(|| value_missing(name))?;
+            if checked.iter().any(|a| a == name) {
+                return Err(format!("{name} can only be given once"));
+            }
             checked.extend([name.to_string(), value]);
         } else if !FLAGS.contains(&name) {
             return Err(if name.starts_with('-') {
@@ -234,11 +237,41 @@ fn check_args(args: impl IntoIterator<Item = String>) -> std::result::Result<Vec
             checked.push(arg);
         }
     }
+    let has = |option: &str| checked.iter().any(|a| a == option);
+    if has("--mapper-install") && has("--device") {
+        return Err(
+            "--device does not work with --mapper-install: the service looks for the \
+             keyboard at every start, when its path may be another one"
+                .to_string(),
+        );
+    }
     Ok(checked)
+}
+
+/// What to say about an option that lacks its value.
+fn value_missing(name: &str) -> String {
+    match name {
+        "--config" => format!("{name}: give the path of a config file"),
+        "--preset" => format!("{name}: give the name of a preset (see --list-presets)"),
+        "--device" => format!("{name}: give the path of a keyboard (see --list-devices)"),
+        // These list the values there are
+        _ => keyboard_args(&mut KeyboardConfig::default(), &[name.to_string()])
+            .err()
+            .unwrap_or_default(),
+    }
 }
 
 /// Parse CLI arguments (see [`check_args`]) and return the mode to run
 fn parse_args(args: &[String]) -> CliMode {
+    // First of all: asked for help, no other option may do its work
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return CliMode::Help;
+    }
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        return CliMode::Version;
+    }
+
     // Check for mapper-related flags
     if args.iter().any(|a| a == "--mapper") {
         let preset = args
@@ -272,14 +305,6 @@ fn parse_args(args: &[String]) -> CliMode {
 
     if args.iter().any(|a| a == "--list-devices") {
         return CliMode::ListDevices;
-    }
-
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return CliMode::Help;
-    }
-
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        return CliMode::Version;
     }
 
     CliMode::Tui {
@@ -989,7 +1014,11 @@ fn report_device_changes(
     chosen: bool,
 ) {
     let mut batch = DeviceBatch::default();
-    for change in changes {
+    for mut change in changes {
+        if let EvdevDeviceChange::Disconnected { typed, .. } = &mut change {
+            // The user named it: it is the one to test before they type on it
+            *typed |= chosen && keyboards_left == 0;
+        }
         apply_device_change(app, change, keyboards_left, &mut batch);
     }
     // Keep saying so while nothing is connected (other messages expire)
@@ -1058,10 +1087,11 @@ fn apply_device_change(
         }
         EvdevDeviceChange::Disconnected { name, .. } => {
             if !batch.keyboard_lost {
-                app.set_status(format!(
-                    "Input device removed: {} (not the keyboard you type on)",
-                    name
-                ));
+                let which = match keyboards_left {
+                    0 => "no keyboard left",
+                    _ => "not the keyboard you type on",
+                };
+                app.set_status(format!("Input device removed: {name} ({which})"));
             }
         }
         EvdevDeviceChange::Connected { name, .. } => {
@@ -3029,8 +3059,9 @@ mod tests {
     #[test]
     fn every_option_the_help_lists_is_accepted() {
         let source = include_str!("main.rs");
-        let help = &source[source.find("fn print_help()").unwrap()..];
-        let help = &help[..help.find("\n}\n").unwrap()];
+        // (A checkout on Windows may have other line ends)
+        let help = source.lines().skip_while(|l| *l != "fn print_help() {");
+        let help: String = help.take_while(|l| *l != "}").collect();
         let mut found = 0;
         for word in help.split(|c: char| c.is_whitespace() || "\",()/".contains(c)) {
             let is_option = word.strip_prefix('-').is_some_and(|w| {
@@ -3101,5 +3132,87 @@ mod tests {
         let mut app = App::default();
         report_device_changes(&mut app, Vec::new(), 1, true);
         assert_eq!(app.get_status(), None);
+    }
+
+    #[test]
+    fn a_missing_value_is_answered_with_the_ones_there_are() {
+        for (line, known) in [
+            ("--size", "tkl, 75"),
+            ("--layout=", "abnt2"),
+            // More than --help has room for
+            ("--legends", "us:colemak"),
+            ("--legends --auto", "us:colemak"),
+            ("--preset", "--list-presets"),
+            ("--device", "--list-devices"),
+        ] {
+            let message = options(line).expect_err(line);
+            assert!(message.contains(known), "{line}: {message}");
+        }
+    }
+
+    #[test]
+    fn options_that_contradict_each_other_are_refused() {
+        // Only the first one was read, without a word
+        for line in [
+            "--device /dev/input/event3 --device /dev/input/event5",
+            "--size tkl --size=60",
+        ] {
+            let message = options(line).expect_err(line);
+            assert!(message.contains("only be given once"), "{message}");
+        }
+        assert!(options("--auto --auto --size tkl --layout iso").is_ok());
+        // The service file has no place for it
+        let message = options("--mapper-install --device=/dev/input/event5").unwrap_err();
+        assert!(message.contains("--device"), "{message}");
+        assert!(options("--mapper-install --preset asus-g14 --config a").is_ok());
+        assert!(options("--mapper --device /dev/input/event5").is_ok());
+    }
+
+    #[test]
+    fn asking_for_help_does_nothing_else() {
+        for line in ["--mapper-install --help", "--mapper -h", "--help --auto"] {
+            let args = options(line).unwrap();
+            assert!(matches!(parse_args(&args), CliMode::Help), "{line}");
+        }
+        let args = options("--mapper-uninstall --version").unwrap();
+        assert!(matches!(parse_args(&args), CliMode::Version));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chosen_keyboard_is_the_one_under_test_before_it_is_typed_on() {
+        let run = |left: usize, chosen: bool| {
+            let mut app = App::default();
+            app.set_input_source(InputSource::Evdev);
+            app.start_auto_test();
+            // The keyboard and its media keys
+            let gone = |name: &str| EvdevDeviceChange::Disconnected {
+                path: "/dev/input/event3".into(),
+                name: name.to_string(),
+                typed: false,
+            };
+            let changes = vec![gone("Keychron V3"), gone("Keychron V3")];
+            report_device_changes(&mut app, changes, left, chosen);
+            app
+        };
+        // The sweep would wait for it, and then report that no key registered
+        let app = run(0, true);
+        assert!(!app.auto_test_running());
+        assert_eq!(app.keyboard_disconnects(), 1);
+        let status = app.get_status().unwrap();
+        assert!(status.starts_with("Keyboard disconnected"), "{status}");
+        // One of its nodes, or a device that nobody chose
+        for (left, chosen, which) in [
+            (1, true, "(not the keyboard you type on)"),
+            (1, false, "(not the keyboard you type on)"),
+            // It may well have been the one to be typed on
+            (0, false, "(no keyboard left)"),
+        ] {
+            let app = run(left, chosen);
+            assert!(app.auto_test_running(), "{left} {chosen}");
+            assert_eq!(app.keyboard_disconnects(), 0);
+            let status = app.get_status().unwrap();
+            assert!(status.ends_with(which), "{status}");
+        }
     }
 }
