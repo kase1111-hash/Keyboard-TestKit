@@ -26,9 +26,9 @@ macro_rules! error   { ($($arg:tt)*) => { eprintln!("[ERROR] {}", format_args!($
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode as CtKeyCode,
-        KeyEvent as CtKeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+        Event, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind, KeyModifiers,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -50,8 +50,8 @@ use std::time::{Duration, Instant};
 use keyboard_testkit::{
     config::{Config, KeyboardConfig},
     keyboard::{
-        crossterm_to_keycode, keymap, FormFactor, KeyCode, KeyEvent, KeyboardListener,
-        LayoutChoice, Legend,
+        keymap, FormFactor, KeyCode, KeyEvent, KeyboardListener, LayoutChoice, Legend,
+        TerminalKeys, TerminalKind,
     },
     tests::{AutoTest, Finding, InputSource},
     ui::{
@@ -75,12 +75,12 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
-/// Leave the TUI screen: pop the keyboard flags (if `enhanced`) while still
-/// on the alternate screen, whose flag stack they were pushed on, then
+/// Leave the TUI screen: undo [`push_keyboard_flags`] (if `enhanced`) while
+/// still on the alternate screen, whose flag stack they were pushed on, then
 /// switch back to the shell's screen and show the cursor ratatui hid.
 fn leave_tui(out: &mut impl std::io::Write, enhanced: bool) -> std::io::Result<()> {
     if enhanced {
-        execute!(out, PopKeyboardEnhancementFlags)?;
+        execute!(out, PopKeyboardEnhancementFlags, DisableFocusChange)?;
     }
     execute!(out, LeaveAlternateScreen, DisableMouseCapture, cursor::Show)
 }
@@ -109,12 +109,14 @@ fn enable_keyboard_enhancement(out: &mut impl std::io::Write) -> bool {
     }
 }
 
-/// Ask for press/repeat/release events for every key, modifiers included.
+/// Ask for press/repeat/release events for every key, modifiers included, and
+/// to be told when the window loses the keyboard focus: keys let go after that
+/// are not reported.
 fn push_keyboard_flags(out: &mut impl std::io::Write) -> std::io::Result<()> {
     let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
         | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-    execute!(out, PushKeyboardEnhancementFlags(flags))
+    execute!(out, PushKeyboardEnhancementFlags(flags), EnableFocusChange)
 }
 
 /// Global flag for signal handler to indicate shutdown.
@@ -240,7 +242,7 @@ fn keyboard_args(config: &mut KeyboardConfig, args: &[String]) -> std::result::R
         } else if let Some(legend) = Legend::for_xkb(&id) {
             config.legends = legend.id().to_string();
         } else {
-            let ids: Vec<&str> = Legend::printed().map(|l| l.id()).collect();
+            let ids: Vec<&str> = Legend::known().map(|l| l.id()).collect();
             return unknown("--legends", &id, format!("auto, {}", ids.join(", ")));
         }
     }
@@ -458,8 +460,9 @@ fn print_help() {
     println!("  --size <size>                 Keyboard size: full, 96, tkl, 75, 65, 60, laptop,");
     println!("                                numpad, or auto (from the keys you press)");
     println!("  --layout <layout>             Physical layout: ansi, iso, jis, abnt2, ks or auto");
-    println!("  --legends <language>          What is printed on the keys, for key names: us, gb,");
-    println!("                                de, fr, es, jp, br, ... or auto (system setting)");
+    println!("  --legends <language>          What is printed on the keys, for key names and to");
+    println!("                                trace what you type to its key: us, gb, de, fr, es,");
+    println!("                                jp, br, ru, ... or auto (system setting)");
     println!();
     println!("MAPPER OPTIONS (Linux only):");
     println!("  --mapper                      Run as a key mapping daemon");
@@ -605,6 +608,8 @@ fn run_app(
             app.process_event(&key_event);
         }
 
+        share_layout(&mut app, &mut listener);
+
         // Timers: auto-test steps, stuck keys, live findings
         app.tick();
 
@@ -698,7 +703,15 @@ fn run_app(
         // The refresh rate is read every frame so Settings changes apply.
         if event::poll(frame_interval(app.config.ui.refresh_rate_hz))? {
             loop {
-                if let Event::Key(key) = event::read()? {
+                let event = event::read()?;
+                if event == Event::FocusLost {
+                    held = HeldKeyFilter::default();
+                    if !use_evdev {
+                        listener.focus_lost();
+                        app.set_status(FOCUS_LOST_STATUS.to_string());
+                    }
+                }
+                if let Event::Key(key) = event {
                     handle_terminal_key(&mut app, &mut listener, &mut held, use_evdev, key);
                     // The tests see each keystroke before the next key's
                     // command is decided: an Enter read in the same burst
@@ -822,6 +835,14 @@ fn apply_device_change(
         }
     }
 }
+
+/// Status shown when the terminal is the test input and loses the focus.
+const FOCUS_LOST_STATUS: &str =
+    "This window lost the keyboard focus: keys are not seen until you click it";
+
+/// Status shown when the auto test's result is dismissed with Caps Lock on.
+const CAPS_LOCK_STATUS: &str =
+    "Caps Lock is on: press it to turn it off - A runs again, e exports, q quits";
 
 /// Status hint shown when a key-test view is opened.
 const TEST_VIEW_HINT: &str =
@@ -1097,12 +1118,12 @@ fn command_for_key(
     // Settings view has its own key handling
     if view == AppView::Settings {
         return match key.code {
-            CtKeyCode::Char('q') | CtKeyCode::Esc => Command::SettingsBack,
+            CtKeyCode::Char('q' | 'Q') | CtKeyCode::Esc => Command::SettingsBack,
             CtKeyCode::Up => Command::SettingsUp,
             CtKeyCode::Down => Command::SettingsDown,
             CtKeyCode::Right => Command::SettingsIncrease,
             CtKeyCode::Left => Command::SettingsDecrease,
-            CtKeyCode::Char('s') => Command::SettingsSave,
+            CtKeyCode::Char('s' | 'S') => Command::SettingsSave,
             CtKeyCode::Tab => Command::NextView,
             CtKeyCode::BackTab => Command::PrevView,
             _ => Command::None,
@@ -1131,18 +1152,20 @@ fn command_for_key(
         };
     }
 
-    // Dashboard, Auto and Help: single-key commands
+    // Dashboard, Auto and Help: single-key commands. The sweep leaves Caps
+    // Lock on, so they work as capitals too, but for the two on one letter
+    // (see `command_for_event`)
     match c {
-        'q' => Command::Quit,
+        'q' | 'Q' => Command::Quit,
         ' ' => Command::TogglePause,
         'r' => Command::ResetCurrent,
         'R' => Command::ResetAll,
-        'e' => Command::Export,
+        'e' | 'E' => Command::Export,
         'A' => Command::StartAutoTest,
         'S' => Command::ShowView(AppView::Settings),
         '?' => Command::ShowView(AppView::Help),
-        'm' => Command::ToggleShortcuts,
-        't' => Command::ToggleTheme,
+        'm' | 'M' => Command::ToggleShortcuts,
+        't' | 'T' => Command::ToggleTheme,
         '1'..='9' | '0' if shortcuts_enabled => {
             // 1-9 are the first nine tabs, 0 the tenth (Auto)
             let index = c.to_digit(10).map_or(0, |d| (d as usize + 9) % 10);
@@ -1159,12 +1182,49 @@ fn command_for_event(
     held: &mut HeldKeyFilter,
     now: Instant,
 ) -> Command {
-    let command = command_for_key(key, app.view, AutoKeys::of(app, now), app.shortcuts_enabled);
+    let command_for = |key: &CtKeyEvent| {
+        command_for_key(key, app.view, AutoKeys::of(app, now), app.shortcuts_enabled)
+    };
+    let keys = app.auto_test.terminal_keys();
+    let typed = keys.command_key(key);
+    let mut command = command_for(&typed);
+    // With Caps Lock on, a letter arrives in the other case where the terminal
+    // does not report Shift. An `R` is most likely `r` then, and of the two
+    // that is also the one that clears less.
+    if keys.kind() == TerminalKind::PressOnly && keys.caps_lock() {
+        command = match command {
+            Command::None => command_for(&in_other_case(&typed)),
+            Command::ResetAll => Command::ResetCurrent,
+            command => command,
+        };
+    }
     if held.is_held(key, now) && !command.repeats_safely() {
         Command::None
     } else {
         command
     }
+}
+
+/// A letter key as it arrives with Caps Lock the other way round.
+fn in_other_case(key: &CtKeyEvent) -> CtKeyEvent {
+    let CtKeyCode::Char(c) = key.code else {
+        return *key;
+    };
+    let mut other = *key;
+    if c.is_ascii_uppercase() {
+        other.code = CtKeyCode::Char(c.to_ascii_lowercase());
+        other.modifiers.remove(KeyModifiers::SHIFT);
+    } else {
+        other.code = CtKeyCode::Char(c.to_ascii_uppercase());
+    }
+    other
+}
+
+/// Let the listener know which layouts the user may be typing on (Settings can
+/// change that), and the app what the characters typed say about it.
+fn share_layout(app: &mut App, listener: &mut KeyboardListener) {
+    listener.set_legends(&app.typed_legends());
+    app.set_terminal_keys(listener.terminal_keys());
 }
 
 /// Feed a terminal key event to the test pipeline and handle UI controls.
@@ -1175,6 +1235,8 @@ fn handle_terminal_key(
     use_evdev: bool,
     key: CtKeyEvent,
 ) {
+    listener.note_caps_lock(&key);
+    share_layout(app, listener);
     let command = command_for_event(&key, app, held, Instant::now());
 
     // When evdev is not in use, the terminal is the test input. Presses,
@@ -1184,26 +1246,26 @@ fn handle_terminal_key(
     // and neither may its autorepeat and release when the key is held a
     // little long. (With evdev its kernel copy predates the run.)
     if !use_evdev {
-        match key.kind {
-            KeyEventKind::Press if command == Command::StartAutoTest => {
-                listener.swallow_press(key.code);
-            }
-            KeyEventKind::Press => {
-                listener.send_press_with(key.code, key.modifiers);
-            }
-            KeyEventKind::Repeat => listener.send_repeat(key.code),
-            KeyEventKind::Release => {
-                listener.send_release_with(key.code, key.modifiers);
-            }
+        if matches!(command, Command::StartAutoTest | Command::ResetAll) {
+            listener.start_over();
+        }
+        if command == Command::StartAutoTest {
+            listener.swallow_press(&key);
+        } else {
+            listener.send_event(&key);
         }
     }
 
     // A reset clears the tests under the keystroke that asked for it: its
     // keys (Ctrl and R) are not rollover or stuck-key input for them
+    let keys = keystroke_keys(&key, listener.terminal_keys());
     match command {
-        Command::ResetCurrent => app.reset_current_on_chord(&keystroke_keys(&key)),
-        Command::ResetAll => app.reset_all_on_chord(&keystroke_keys(&key)),
+        Command::ResetCurrent => app.reset_current_on_chord(&keys),
+        Command::ResetAll => app.reset_all_on_chord(&keys),
         _ => apply_command(app, command),
+    }
+    if command == Command::DismissAutoResult && listener.terminal_keys().caps_lock() {
+        app.set_status(CAPS_LOCK_STATUS.to_string());
     }
 }
 
@@ -1211,12 +1273,11 @@ fn handle_terminal_key(
 /// modifier it was typed with (the terminal does not say which one was
 /// held). Legacy terminals send Shift+r as 'R'.
 ///
-/// The key is mapped from the character it typed by its US position, as
-/// evdev names it on QWERTY, QWERTZ and AZERTY. On Colemak or Dvorak evdev
-/// reports another key for the R, which the cleared tests then count: the
-/// app does not know the layout.
-fn keystroke_keys(key: &CtKeyEvent) -> Vec<KeyCode> {
-    let mut keys = vec![crossterm_to_keycode(key.code)];
+/// The key is traced from the character it typed on the layouts set. Where
+/// the system does not say that it is set to Colemak or Dvorak, evdev reports
+/// another key for the R, which the cleared tests then count.
+fn keystroke_keys(key: &CtKeyEvent, terminal: &TerminalKeys) -> Vec<KeyCode> {
+    let mut keys: Vec<KeyCode> = terminal.command_keycode(key).into_iter().collect();
     let shift = key.modifiers.contains(KeyModifiers::SHIFT)
         || matches!(key.code, CtKeyCode::Char(c) if c.is_uppercase());
     for (held, pair) in [
@@ -1238,7 +1299,6 @@ fn keystroke_keys(key: &CtKeyEvent) -> Vec<KeyCode> {
             keys.extend(pair);
         }
     }
-    keys.retain(|k| k.0 != 0);
     keys
 }
 
@@ -1573,7 +1633,7 @@ mod tests {
             apply_command(&mut app, command);
             // The evdev copy of the key, read in the same frame
             app.process_event(&KeyEvent::new(
-                crossterm_to_keycode(key.code),
+                keyboard_testkit::keyboard::crossterm_to_keycode(key.code),
                 keyboard_testkit::keyboard::KeyEventType::Press,
                 at(ms),
                 0,
@@ -2150,6 +2210,235 @@ mod tests {
         app.process_event(&evdev(CTRL, Press, now - Duration::from_millis(300)));
         reset(&mut app);
         assert_eq!(app.rollover_test.peak_summary(), "1");
+    }
+
+    /// An app and listener fed through the terminal path (no evdev).
+    struct Terminal {
+        app: App,
+        listener: KeyboardListener,
+        events: mpsc::Receiver<KeyEvent>,
+        held: HeldKeyFilter,
+        /// Keys that went down
+        pressed: Vec<u16>,
+    }
+
+    impl Terminal {
+        fn new(source: InputSource, legends: &str) -> Self {
+            let (tx, events) = mpsc::channel();
+            let mut listener = KeyboardListener::new(tx);
+            listener.set_release_reporting(source.has_release_events());
+            let mut config = Config::default();
+            config.keyboard.legends = legends.to_string();
+            let mut app = App::new(config);
+            app.set_input_source(source);
+            Self {
+                app,
+                listener,
+                events,
+                held: HeldKeyFilter::default(),
+                pressed: Vec::new(),
+            }
+        }
+
+        fn feed(&mut self, key: CtKeyEvent) {
+            handle_terminal_key(
+                &mut self.app,
+                &mut self.listener,
+                &mut self.held,
+                false,
+                key,
+            );
+            while let Ok(event) = self.events.try_recv() {
+                if event.event_type == keyboard_testkit::keyboard::KeyEventType::Press {
+                    self.pressed.push(event.key.0);
+                }
+                self.app.process_event(&event);
+            }
+        }
+
+        fn tap(&mut self, key: CtKeyEvent) {
+            self.feed(key);
+            if self.listener.release_reporting() {
+                self.feed(CtKeyEvent {
+                    kind: KeyEventKind::Release,
+                    ..key
+                });
+            }
+        }
+
+        /// The rows of the Auto view, as one text
+        fn auto_view(&mut self) -> String {
+            self.app.view = AppView::AutoTest;
+            let rows = self.app.current_results();
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|r| format!("{}: {}", r.label, r.value))
+                .collect();
+            rows.join("\n")
+        }
+    }
+
+    // (Windows names keys in its own way: see keyboard::terminal)
+    #[cfg(not(windows))]
+    #[test]
+    fn numpad_keys_are_numpad_keys_where_the_terminal_says_so() {
+        let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+        t.tap(CtKeyEvent {
+            state: crossterm::event::KeyEventState::KEYPAD,
+            ..plain('5')
+        });
+        t.tap(plain('5'));
+        assert_eq!(t.pressed, [76, 6]);
+        // F13 and media keys only come from such terminals
+        t.tap(press(CtKeyCode::F(13), KeyModifiers::NONE));
+        assert_eq!(t.pressed[2..], [183]);
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_tell_the_numpad_does_not_ask_for_it() {
+        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        t.app.start_auto_test();
+        t.app
+            .auto_test
+            .tick_at(Instant::now() + keyboard_testkit::tests::IDLE_DURATION);
+        let view = t.auto_view();
+        assert!(!view.contains("arrows, numpad"), "{view}");
+        assert!(view.contains("main block's digits and Enter"), "{view}");
+    }
+
+    #[test]
+    fn backspace_that_sends_ctrl_h_is_backspace() {
+        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        t.tap(ctrl('h'));
+        assert_eq!(t.pressed, [14]);
+    }
+
+    #[test]
+    fn typed_characters_are_traced_on_the_users_layout() {
+        for source in [
+            InputSource::TerminalPressOnly,
+            InputSource::TerminalWithRelease,
+        ] {
+            let mut t = Terminal::new(source, "de");
+            for c in "zy-ß<".chars() {
+                t.tap(plain(c));
+            }
+            assert_eq!(t.pressed, [21, 44, 53, 12, 86], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_chords_work_on_a_cyrillic_layout() {
+        for (key, expected) in [('с', AppState::Quitting), ('з', AppState::Paused)] {
+            let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+            t.tap(ctrl(key));
+            assert_eq!(t.app.state, expected, "{key}");
+        }
+        let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+        t.app.start_auto_test();
+        t.tap(ctrl('с'));
+        assert!(!t.app.auto_test_running());
+    }
+
+    #[test]
+    fn letters_no_key_types_are_shown_with_the_reason() {
+        let mut t = Terminal::new(InputSource::TerminalWithRelease, "us");
+        t.app.start_auto_test();
+        t.app
+            .auto_test
+            .tick_at(Instant::now() + keyboard_testkit::tests::IDLE_DURATION);
+        for c in "фыва".chars() {
+            t.tap(plain(c));
+        }
+        assert_eq!(t.app.total_events, 0);
+        let view = t.auto_view();
+        assert!(view.contains("ф ы в а"), "{view}");
+        t.app.auto_test.skip_step();
+        t.app.refresh_findings();
+        let findings = &t.app.findings;
+        assert!(!findings.iter().any(|f| f.is_issue()), "{findings:?}");
+        assert!(
+            findings.iter().any(|f| f.title.contains("ф ы в а")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_reset_forgets_characters_that_could_not_be_traced() {
+        let mut t = Terminal::new(InputSource::TerminalPressOnly, "de");
+        t.tap(plain('@'));
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(t.app.auto_test.untraced_row().is_some());
+        t.tap(legacy_shift('R'));
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(t.app.auto_test.untraced_row().is_none());
+    }
+
+    #[test]
+    fn caps_lock_left_on_by_the_sweep_does_not_change_what_keys_do() {
+        // A legacy terminal sends capitals, as it does for Shift
+        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        t.tap(legacy_shift('Q'));
+        assert_eq!(t.app.state, AppState::Quitting);
+
+        // `R` alone is Shift+R, but not after a row of capitals: resetting
+        // every test takes a Shift+R that is known to be one
+        let command = |t: &Terminal, view: AppView, key: CtKeyEvent| {
+            let mut app = App::new(t.app.config.clone());
+            app.set_terminal_keys(t.app.auto_test.terminal_keys());
+            app.view = view;
+            command_for_event(&key, &app, &mut HeldKeyFilter::default(), Instant::now())
+        };
+        let mut t = Terminal::new(InputSource::TerminalPressOnly, "us");
+        t.app.view = AppView::Rollover;
+        let (dashboard, oem) = (AppView::Dashboard, AppView::OemKeys);
+        assert_eq!(command(&t, dashboard, legacy_shift('R')), Command::ResetAll);
+        assert_eq!(command(&t, oem, legacy_shift('C')), Command::None);
+        for c in "ASDF".chars() {
+            t.tap(legacy_shift(c));
+        }
+        share_layout(&mut t.app, &mut t.listener);
+        assert_eq!(
+            command(&t, dashboard, legacy_shift('R')),
+            Command::ResetCurrent
+        );
+        assert_eq!(command(&t, dashboard, plain('r')), Command::ResetCurrent);
+        assert_eq!(
+            command(&t, dashboard, legacy_shift('A')),
+            Command::StartAutoTest
+        );
+        assert_eq!(command(&t, dashboard, plain('a')), Command::StartAutoTest);
+        assert_eq!(
+            command(&t, oem, legacy_shift('C')),
+            Command::ClearOemMappings
+        );
+        // Switched off again
+        t.tap(plain('g'));
+        share_layout(&mut t.app, &mut t.listener);
+        assert_eq!(command(&t, dashboard, plain('a')), Command::None);
+    }
+
+    // (The kitty protocol: Windows types the digit itself)
+    #[cfg(not(windows))]
+    #[test]
+    fn digits_typed_with_shift_on_azerty_switch_views() {
+        let mut t = Terminal::new(InputSource::TerminalWithRelease, "fr");
+        for (c, view) in [('é', 1), ('"', 2), ('à', 9)] {
+            t.tap(kitty_shift(c));
+            assert_eq!(t.app.view.index(), view, "Shift+{c}");
+            t.app.view = AppView::Dashboard;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_changes_are_reported_while_keys_are_held() {
+        let mut out = Vec::new();
+        push_keyboard_flags(&mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\x1b[?1004h"));
+        let mut out = Vec::new();
+        leave_tui(&mut out, true).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\x1b[?1004l"));
     }
 
     #[test]

@@ -72,6 +72,16 @@ impl Legend {
         LEGENDS.iter().filter(|l| l.printed)
     }
 
+    /// Every legend there is a table for, also those no keyboard is sold with.
+    pub fn known() -> impl Iterator<Item = &'static Legend> {
+        LEGENDS.iter()
+    }
+
+    /// The keys that type a character other than a space.
+    pub fn typing_keys() -> impl Iterator<Item = KeyCode> {
+        POSITIONS.iter().copied().map(KeyCode)
+    }
+
     /// The legend of an xkb layout: `de`, or `cz:qwerty` for a variant. A
     /// variant without a table of its own counts as its layout.
     pub fn for_xkb(id: &str) -> Option<&'static Legend> {
@@ -92,7 +102,7 @@ impl Legend {
     }
 
     /// The characters of a key without and with Shift.
-    fn chars(&self, key: KeyCode) -> Option<(char, char)> {
+    pub fn chars(&self, key: KeyCode) -> Option<(char, char)> {
         let i = POSITIONS.iter().position(|p| *p == key.0)?;
         Some((self.plain.chars().nth(i)?, self.shifted.chars().nth(i)?))
     }
@@ -479,6 +489,48 @@ const LEGENDS: &[Legend] = &[
         printed: false,
         plain: ";1234567890-=/'קראטוןםפ][שדגכעיחלךף,\\זסבהנמצתץ.<  ",
         shifted: "~!@#$%^&*)(_+QWERTYUIOP}{ASDFGHJKL:\"|ZXCVBNM><?>  ",
+    },
+    Legend {
+        name: "Kazakh",
+        xkb: &["kz"],
+        printed: false,
+        plain: "(\"әіңғ,.үұқөһйцукенгшщзхъфывапролджэ\\ячсмитьбю№<  ",
+        shifted: ")!ӘІҢҒ;:ҮҰҚӨҺЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭ/ЯЧСМИТЬБЮ?>  ",
+    },
+    Legend {
+        name: "Georgian",
+        xkb: &["ge"],
+        printed: false,
+        plain: "„1234567890-=ქწერტყუიოპ[]ასდფგჰჯკლ;'\\ზხცვბნმ,./«  ",
+        shifted: "“!@#$%^&*()_+QჭEღთYUIOP{}AშDFGHჟKL:\"|ძXჩVBNM<>?»  ",
+    },
+    Legend {
+        name: "Armenian",
+        xkb: &["am"],
+        printed: false,
+        plain: "՝ֆձ֊,։՞․՛)օէղճփբսմուկըթծցջվգեանիտհպր»ժդչյզլքխշռ?  ",
+        shifted: "՜ՖՁ—$…%և՚(ՕԷՂՃՓԲՍՄՈՒԿԸԹԾՑՋՎԳԵԱՆԻՏՀՊՐ«ԺԴՉՅԶԼՔԽՇՌ֊  ",
+    },
+    Legend {
+        name: "Arabic",
+        xkb: &["ara"],
+        printed: false,
+        plain: "ذ1234567890-=ضصثقفغعهخحجدشسيبلاتنمكط\\ئءؤرﻻىةوزظ|  ",
+        shifted: "\u{651}!@#$%^&*)(_+\u{64e}\u{64b}\u{64f}\u{64c}ﻹإ`÷×؛<>\u{650}\u{64d}][ﻷأـ،/:\"|~\u{652}}{ﻵآ',.؟…  ",
+    },
+    Legend {
+        name: "Persian",
+        xkb: &["ir"],
+        printed: false,
+        plain: "\u{200d}۱۲۳۴۵۶۷۸۹۰-=ضصثقفغعهخحجچشسیبلاتنمکگ\\ظطزرذدپو./<  ",
+        shifted: "÷!٬٫﷼٪×،*)(ـ+\u{652}\u{64c}\u{64d}\u{64b}\u{64f}\u{650}\u{64e}\u{651}][}{ؤئيإأآة»«:؛|ك\u{653}ژ\u{670}\u{200c}\u{654}ء><؟>  ",
+    },
+    Legend {
+        name: "Thai",
+        xkb: &["th"],
+        printed: false,
+        plain: "_ๅ/-ภถ\u{e38}\u{e36}คตจขชๆไำพะ\u{e31}\u{e35}รนยบลฟหกดเ\u{e49}\u{e48}าสวงฃผปแอ\u{e34}\u{e37}ทมใฝ<  ",
+        shifted: "%+๑๒๓๔\u{e39}฿๕๖๗๘๙๐\"ฎฑธ\u{e4d}\u{e4a}ณฯญฐ,ฤฆฏโฌ\u{e47}\u{e4b}ษศซ.ฅ()ฉฮ\u{e3a}\u{e4c}?ฒฬฦ>  ",
     },
 ];
 
