@@ -206,8 +206,8 @@ const FLAGS: [&str; 11] = [
 /// Check the command line (without the program's name) and split every
 /// `--option=value` in two, so that the rest only knows one form.
 ///
-/// What the program would ignore is an error: with a mistyped option it would
-/// test something else than it was asked to.
+/// An option the program does not know is an error: ignored, it would have
+/// the user test something else than they asked for.
 fn check_args(args: impl IntoIterator<Item = String>) -> std::result::Result<Vec<String>, String> {
     let mut args = args.into_iter();
     let mut checked = Vec::new();
