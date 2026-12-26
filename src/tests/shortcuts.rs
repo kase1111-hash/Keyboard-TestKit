@@ -230,6 +230,9 @@ pub struct ShortcutTest {
     last_shortcut: Option<ShortcutEvent>,
     /// System-registered shortcuts discovered at startup
     system_shortcuts: Vec<SystemShortcut>,
+    /// Whether the auto test is asking for every key (see
+    /// [`ShortcutTest::set_key_sweep`])
+    key_sweep: bool,
     /// Whether the input source reports modifier keys. Legacy terminals and
     /// the Windows console never do, so no combo can be recorded there.
     modifiers_reported: bool,
@@ -247,6 +250,7 @@ impl ShortcutTest {
             start_time: None,
             last_shortcut: None,
             system_shortcuts,
+            key_sweep: false,
             modifiers_reported: true,
         }
     }
@@ -255,6 +259,13 @@ impl ShortcutTest {
     /// which only evdev and the kitty keyboard protocol report.
     pub fn set_input_source(&mut self, source: InputSource) {
         self.modifiers_reported = source.can_report(keymap::KEY_LSHIFT);
+    }
+
+    /// Say whether the auto test is asking the user to press every key once:
+    /// a key by itself is no use of a shortcut then, though the system has one
+    /// on it.
+    pub fn set_key_sweep(&mut self, on: bool) {
+        self.key_sweep = on;
     }
 
     /// Get system-registered shortcuts
@@ -298,7 +309,7 @@ impl ShortcutTest {
         let description = Self::check_known_conflict(&combo);
         let is_known = description.is_some();
         // Without a modifier only a known system hotkey (PrintScreen) counts
-        if prefix.is_empty() && !is_known {
+        if prefix.is_empty() && (!is_known || self.key_sweep) {
             return;
         }
 
@@ -611,5 +622,21 @@ mod tests {
         assert_eq!(test.total_shortcuts(), 1);
         assert_eq!(test.conflict_count(), 0);
         assert_eq!(test.recent_shortcuts(1)[0].combo, "Ctrl+Shift+A");
+    }
+
+    #[test]
+    fn a_single_key_the_sweep_asks_for_is_no_shortcut() {
+        const PRINT_SCREEN: KeyCode = KeyCode(99);
+        let mut test = ShortcutTest::new();
+        test.set_key_sweep(true);
+        chord(&mut test, &[PRINT_SCREEN]);
+        assert_eq!((test.total_shortcuts(), test.conflict_count()), (0, 0));
+        // Not so with a modifier
+        chord(&mut test, &[KEY_LCTRL, KeyCode(17)]);
+        assert_eq!((test.total_shortcuts(), test.conflict_count()), (1, 1));
+        test.set_key_sweep(false);
+        chord(&mut test, &[PRINT_SCREEN]);
+        assert_eq!(test.recent_shortcuts(1)[0].combo, "PrintScreen");
+        assert_eq!(test.conflict_count(), 2);
     }
 }
