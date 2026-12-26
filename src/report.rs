@@ -35,7 +35,7 @@
 //! ```
 
 use crate::keyboard::coverage::reading_order;
-use crate::keyboard::{key_name, FormFactor, KeyCode, KeyboardState, KeyboardUse};
+use crate::keyboard::{key_name, FormFactor, InputPath, KeyCode, KeyboardState, KeyboardUse};
 use crate::tests::polling::rate_label;
 use crate::tests::{
     AutoTest, AutoTestState, Finding, ResultStatus, StepKind, StepOutcome, TestResult,
@@ -125,8 +125,8 @@ pub struct SessionSummary {
 pub struct KeyboardInfo {
     /// Where the key events came from, which limits what can be measured
     pub input_source: String,
-    /// The keyboards the key presses came from, the most used one first.
-    /// Empty when the input source does not say.
+    /// The keyboards the key presses came from: the one under test first,
+    /// then the most used. Empty when the input source does not say.
     pub devices: Vec<DeviceEntry>,
     /// Physical layout, e.g. "ISO (EU)"
     pub layout: String,
@@ -357,18 +357,19 @@ pub struct KeyStats {
 impl KeyCoverage {
     /// Sort the keys by what is known about them. What did not register is
     /// taken from `findings`, so that the report never contradicts them.
-    /// `bounces` are the keys that bounced, if that can be measured.
+    /// `bounces` are the keys that bounced, if that can be measured. Keys
+    /// typed on a keyboard that is not under test are left out.
     pub fn new(
         auto_test: &AutoTest,
         keyboard: &KeyboardState,
+        input: &InputPath,
         findings: &[Finding],
         bounces: Option<&[(KeyCode, u32)]>,
     ) -> Self {
         let source = auto_test.input_source();
-        let mut pressed: Vec<KeyCode> = keyboard
-            .all_keys()
-            .filter(|(_, state)| state.press_count > 0)
-            .map(|(key, _)| *key)
+        let mut pressed: Vec<KeyCode> = auto_test
+            .working_keys(keyboard, input)
+            .into_iter()
             .collect();
         pressed.sort_by_key(|k| reading_order(*k));
         let missing = AutoTest::failed_keys(findings);
@@ -435,7 +436,14 @@ impl KeyCoverage {
                     .iter()
                     .any(|(step, _)| *step == StepKind::Sweep),
             sections,
-            other: key_entries(pressed.iter().copied().filter(|k| !in_a_section(k))),
+            // (Hotkeys have no numbers, but the sweep heard them)
+            other: key_entries(
+                pressed
+                    .iter()
+                    .chain(auto_test.verified_keys())
+                    .copied()
+                    .filter(|k| !in_a_section(k)),
+            ),
             presses_approximate: !source.has_release_events(),
             per_key,
         }

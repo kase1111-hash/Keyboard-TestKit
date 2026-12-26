@@ -6,7 +6,9 @@
 //! pressed, so a Copilot key would vouch for a left Shift that is dead.
 //!
 //! The timing gives them away. The keys of such a chord go down one keyboard
-//! report apart and come up the same way, which fingers do not manage.
+//! report apart and come up the same way. Two fingers that press Win and the
+//! key next to it at once manage that now and then, so only some chords are
+//! certain to come from one key (see [`Chord::is_one_key`]).
 
 use super::keymap::{is_modifier, key_name, KEY_F23, KEY_LSHIFT, KEY_LSUPER};
 use super::KeyCode;
@@ -36,6 +38,12 @@ impl Chord {
     /// Whether it is sure to be the Copilot key's.
     pub fn is_copilot(&self) -> bool {
         self.keys.contains(&KEY_F23)
+    }
+
+    /// Whether one key must have sent it. Any other chord may as well be two
+    /// fingers on two keys.
+    pub fn is_one_key(&self) -> bool {
+        self.is_copilot() || self.keys.iter().filter(|k| is_modifier(**k)).count() >= 4
     }
 
     /// The shortcut as people write it: "Win+Shift+F23".
