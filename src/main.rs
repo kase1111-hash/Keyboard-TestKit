@@ -81,10 +81,12 @@ fn enter_tui(out: &mut impl std::io::Write) -> std::io::Result<()> {
 
 /// Leave the TUI screen: undo [`push_keyboard_flags`] (if `enhanced`) while
 /// still on the alternate screen, whose flag stack they were pushed on, then
-/// switch back to the shell's screen and show the cursor ratatui hid.
+/// switch back to the shell's screen and show the cursor ratatui hid. A mode
+/// that cannot be undone does not keep the others from it.
 fn leave_tui(out: &mut impl std::io::Write, enhanced: bool) -> std::io::Result<()> {
     if enhanced {
-        pop_keyboard_flags(out)?;
+        // (Windows has no such flags)
+        let _ = pop_keyboard_flags(out);
     }
     let _ = execute!(out, DisableBracketedPaste);
     execute!(out, LeaveAlternateScreen, DisableMouseCapture, cursor::Show)
