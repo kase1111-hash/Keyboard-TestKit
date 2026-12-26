@@ -523,6 +523,12 @@ fn export_includes_findings_from_the_last_moment() {
         t0 + Duration::from_millis(2),
         1000,
     ));
+    app.process_event(&timed(
+        30,
+        KeyEventType::Release,
+        t0 + Duration::from_millis(82),
+        80_000,
+    ));
     let path = std::env::temp_dir().join(format!(
         "keyboard-testkit-fresh-{}.json",
         std::process::id()

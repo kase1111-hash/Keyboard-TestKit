@@ -44,6 +44,32 @@ pub const CHATTER_PRESS_GAP_MS: u64 = 40;
 /// gap at all; its two holds are still a finger's.
 pub const MIN_FINGER_HOLD_MS: u64 = 20;
 
+/// A contact at least this long was made by a finger. Knobs, macro keys and
+/// security keys send presses of their own that last one report to some 25
+/// ms, one right after the other. Chatter comes from a switch somebody is
+/// pressing, so next to its short contacts there is a long one; a run of
+/// short contacts alone is what firmware sends and is not judged.
+pub const FINGER_CONTACT_MS: u64 = 30;
+
+/// How long after a release a very short contact ([`LATE_CONTACT_MS`]) still
+/// belongs to the keystroke before it. A worn switch closes again for a
+/// moment as late as 20-50 ms after the finger let go, when the spring
+/// settles. A finger can come back that soon too, but not leave again within
+/// a few ms.
+pub const LATE_CHATTER_MS: u64 = 60;
+
+/// How short a contact has to be to count that late: less than any tap, with
+/// one 8 ms report of a 125 Hz keyboard still below it.
+pub const LATE_CONTACT_MS: u64 = 10;
+
+/// A contact shorter than this with the re-press only after the bounce window
+/// is a tap the firmware sent: a key with one function when tapped and
+/// another when held (layer-tap) sends its tap when the finger lets go, and
+/// the finger can be back within the 40 ms of [`CHATTER_PRESS_GAP_MS`]. A
+/// contact that closes for a moment on the way down does so a few ms before
+/// it closes for good.
+pub const FIRMWARE_TAP_MS: u64 = 5;
+
 /// Whether a suspect re-press (see [`is_chatter_press`]) shows a switch
 /// artefact: a contact no finger makes, either the keystroke that ended just
 /// before it (`previous_hold`, a press bounce) or its own (`repress_hold`, a
@@ -74,14 +100,58 @@ pub fn is_contact_dropout(held_for: Option<Duration>, radio_free: bool) -> bool 
     radio_free || held_for.is_some_and(|hold| hold >= Duration::from_millis(HELD_KEY_MS))
 }
 
-/// Whether `bounces` on one key, `over_wireless` of them counted from events
-/// that came from a wireless keyboard, are a switch fault rather than
-/// something to check again. Once is worth a look but not yet a pattern.
+/// Whether `bounces` on one key, `explained` of them possibly by something
+/// else than the switch, are a switch fault rather than something to check
+/// again. Once is worth a look but not yet a pattern.
+///
 /// Over a wireless link nothing is conclusive: a radio stall that ends by
 /// delivering a whole keystroke (release, press, release) at once has the
-/// shape of a release bounce, and a flaky link stalls again and again.
-pub fn bounces_are_fault(bounces: u32, over_wireless: u32) -> bool {
-    bounces.saturating_sub(over_wireless) >= 2
+/// shape of a release bounce, and a flaky link stalls again and again. Nor is
+/// a held key that lets go for a moment on a USB keyboard: one with magnetic
+/// switches and rapid trigger does that by design when the finger eases off.
+pub fn bounces_are_fault(bounces: u32, explained: u32) -> bool {
+    bounces.saturating_sub(explained) >= 2
+}
+
+/// The bounces of one key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyBounces {
+    pub key: KeyCode,
+    /// All of them
+    pub total: u32,
+    /// Those in events that came from a wireless keyboard
+    pub wireless: u32,
+    /// Those where a held key let go for a moment, on a keyboard that may
+    /// have rapid trigger
+    pub while_held: u32,
+}
+
+impl KeyBounces {
+    /// Whether they are a switch fault (see [`bounces_are_fault`]).
+    pub fn is_fault(&self) -> bool {
+        bounces_are_fault(self.total, self.wireless + self.while_held)
+    }
+
+    /// "3 bounces"
+    pub fn count(&self) -> String {
+        let plural = if self.total == 1 { "" } else { "s" };
+        format!("{} bounce{plural}", self.total)
+    }
+
+    /// Which of them something else than the switch may explain: "wireless"
+    /// if all were, "1 wireless" if one was. Empty if none.
+    pub fn explained(&self) -> String {
+        let share = |n: u32, what: &str| match n {
+            0 => None,
+            n if n == self.total => Some(what.to_string()),
+            n => Some(format!("{n} {what}")),
+        };
+        let shares: Vec<String> = share(self.wireless, "wireless")
+            .into_iter()
+            .chain(share(self.while_held, "while held"))
+            .collect();
+        shares.join(", ")
+    }
 }
 
 /// A key whose keystrokes are all shorter than this is released by the
@@ -118,6 +188,21 @@ pub fn is_chatter_press(
 struct KeyHoldStats {
     /// Number of detected bounces
     bounce_count: u32,
+    /// Those counted from events that came from a wireless keyboard
+    wireless_bounces: u32,
+    /// Those that may be rapid trigger (see [`KeyBounces::while_held`])
+    held_bounces: u32,
+    /// Bounces of the current run of contacts (each a suspect re-press after
+    /// the one before), and how many of them were wireless: counted once one
+    /// of the contacts is a finger's (see [`FINGER_CONTACT_MS`])
+    pending: (u32, u32),
+    /// Whether the current run has a finger's contact in it
+    run_has_finger: bool,
+    /// Re-presses of earlier runs without a finger's contact: firmware taps
+    short_taps: u32,
+    /// Fast re-presses between two finger-length contacts, which a radio, a
+    /// rapid-trigger keyboard and a worn contact all produce
+    fast_represses: u32,
     /// Total press count
     press_count: u32,
     /// Minimum hold duration
@@ -146,10 +231,11 @@ struct KeyHoldStats {
     /// [`MIN_REPORTED_HOLD`]); keys the driver auto-releases are not judged
     reports_releases: bool,
     /// The current press is a suspect re-press after a finger-length
-    /// keystroke: chatter only if its own hold turns out short
-    suspect: bool,
-    /// Bounces counted from events that came from a wireless keyboard
-    wireless_bounces: u32,
+    /// keystroke: chatter only if its own hold turns out shorter than this
+    suspect: Option<Duration>,
+    /// The latest contact was counted as late chatter (see
+    /// [`LATE_CHATTER_MS`])
+    late_bounce: bool,
 }
 
 impl KeyHoldStats {
@@ -159,21 +245,70 @@ impl KeyHoldStats {
         self.bounce_count > 0 && self.wireless_bounces == self.bounce_count
     }
 
-    /// Whether the key's bounces are a switch fault (see [`bounces_are_fault`]).
-    fn bounce_is_fault(&self) -> bool {
-        bounces_are_fault(self.bounce_count, self.wireless_bounces)
+    fn key_bounces(&self, key: KeyCode) -> KeyBounces {
+        KeyBounces {
+            key,
+            total: self.bounce_count,
+            wireless: self.wireless_bounces,
+            while_held: self.held_bounces.min(self.bounce_count),
+        }
     }
 
-    /// The key's bounces as the view lists them, with the share that came
-    /// over a wireless link, as the bounce finding words it.
+    /// Whether the key's bounces are a switch fault (see [`bounces_are_fault`]).
+    fn bounce_is_fault(&self) -> bool {
+        self.key_bounces(KeyCode(0)).is_fault()
+    }
+
+    /// The key's bounces as the view lists them, with the share that
+    /// something else may explain, as the bounce finding words it.
     fn bounce_summary(&self) -> String {
-        let (n, w) = (self.bounce_count, self.wireless_bounces);
-        let plural = if n == 1 { "" } else { "s" };
-        match w {
-            0 => format!("{} bounce{}", n, plural),
-            w if w == n => format!("{} bounce{} (wireless)", n, plural),
-            w => format!("{} bounces ({} wireless)", n, w),
+        let bounces = self.key_bounces(KeyCode(0));
+        match bounces.explained() {
+            none if none.is_empty() => bounces.count(),
+            share => format!("{} ({share})", bounces.count()),
         }
+    }
+
+    /// A new keystroke: what is still pending was firmware tapping.
+    fn start_run(&mut self) {
+        self.short_taps += std::mem::take(&mut self.pending).0;
+        self.run_has_finger = false;
+    }
+
+    /// Note a bounce of the current run.
+    fn note_bounce(&mut self, wireless: bool) {
+        self.pending.0 += 1;
+        self.pending.1 += u32::from(wireless);
+        self.count_pending();
+    }
+
+    /// Count the pending bounces if a finger was at work.
+    fn count_pending(&mut self) {
+        if self.run_has_finger {
+            let (bounces, wireless) = std::mem::take(&mut self.pending);
+            self.bounce_count += bounces;
+            self.wireless_bounces += wireless;
+        }
+    }
+
+    /// Whether the contact before a press at `at` was a tap the firmware sent
+    /// (see [`FIRMWARE_TAP_MS`]).
+    fn follows_firmware_tap(&self, at: Instant, bounce_window: Duration) -> bool {
+        self.last_hold
+            .is_some_and(|hold| hold < Duration::from_millis(FIRMWARE_TAP_MS))
+            && self
+                .last_release
+                .is_some_and(|up| at.saturating_duration_since(up) >= bounce_window)
+    }
+
+    /// Whether a press at `at` comes so soon after a finger's keystroke that
+    /// a very short contact would still belong to it.
+    fn is_late_repress(&self, at: Instant) -> bool {
+        self.last_hold
+            .is_some_and(|hold| hold >= Duration::from_millis(FINGER_CONTACT_MS))
+            && self.last_release.is_some_and(|up| {
+                at.saturating_duration_since(up) < Duration::from_millis(LATE_CHATTER_MS)
+            })
     }
 }
 
@@ -187,10 +322,10 @@ pub struct HoldReleaseTest {
     precise_timestamps: bool,
     /// Whether releases are real (hold times are meaningless when synthesized)
     real_releases: bool,
-    /// Total bounces detected across all keys
-    total_bounces: u32,
     /// Total key presses
     total_presses: u32,
+    /// Keystrokes that have ended, whose holds make up the average
+    completed_holds: u32,
     /// Currently held keys for display
     held_keys: Vec<(KeyCode, Instant)>,
     /// Test start time
@@ -222,8 +357,8 @@ impl HoldReleaseTest {
             bounce_window: Self::clamp_window(bounce_window_ms),
             precise_timestamps: true,
             real_releases: true,
-            total_bounces: 0,
             total_presses: 0,
+            completed_holds: 0,
             held_keys: Vec::new(),
             start_time: None,
             last_event_time: None,
@@ -259,13 +394,13 @@ impl HoldReleaseTest {
         self.precise_timestamps
     }
 
-    /// Calculate average hold duration in ms
+    /// Calculate average hold duration in ms, over the keys that came back up
     pub fn avg_hold_ms(&self) -> Option<f64> {
-        if self.total_presses == 0 {
+        if self.completed_holds == 0 {
             return None;
         }
         let total: f64 = self.key_stats.values().map(|s| s.total_hold_ms).sum();
-        Some(total / self.total_presses as f64)
+        Some(total / f64::from(self.completed_holds))
     }
 
     /// Presses per second (of any keys) while keys are pressed in quick
@@ -285,7 +420,7 @@ impl HoldReleaseTest {
 
     /// Total bounces detected across all keys
     pub fn total_bounces(&self) -> u32 {
-        self.total_bounces
+        self.key_stats.values().map(|s| s.bounce_count).sum()
     }
 
     /// Total key presses seen
@@ -308,6 +443,36 @@ impl HoldReleaseTest {
             .filter(|(_, stats)| stats.bounce_count > 0)
             .map(|(key, stats)| (*key, stats.bounce_count))
             .collect()
+    }
+
+    /// The keys that bounced: faults first, then those that bounced most.
+    pub fn bounces(&self) -> Vec<KeyBounces> {
+        let mut bouncy: Vec<KeyBounces> = self
+            .key_stats
+            .iter()
+            .filter(|(_, stats)| stats.bounce_count > 0)
+            .map(|(key, stats)| stats.key_bounces(*key))
+            .collect();
+        bouncy.sort_by_key(|b| (!b.is_fault(), std::cmp::Reverse(b.total), b.key.0));
+        bouncy
+    }
+
+    /// Keys that sent runs of very short presses with none a finger makes
+    /// among them, and how many: firmware taps, or a switch so worn that a
+    /// whole keystroke falls to pieces. Most first.
+    pub fn short_taps(&self) -> Vec<(KeyCode, u32)> {
+        let mut keys: Vec<(KeyCode, u32)> = self
+            .key_stats
+            .iter()
+            .map(|(key, stats)| {
+                // The run going on may still turn out a finger's
+                let open = if stats.is_pressed { 0 } else { stats.pending.0 };
+                (*key, stats.short_taps + open)
+            })
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        keys.sort_by_key(|(key, n)| (std::cmp::Reverse(*n), key.0));
+        keys
     }
 
     /// Say which keys' events, from now until the next call, come from a
@@ -335,6 +500,30 @@ impl HoldReleaseTest {
     /// wireless keyboard (see [`HoldReleaseTest::note_wireless_keys`]).
     pub fn wireless_bounces(&self, key: KeyCode) -> u32 {
         self.key_stats.get(&key).map_or(0, |s| s.wireless_bounces)
+    }
+
+    /// Say what was seen but not judged, so that "None" is not taken to cover
+    /// it.
+    fn push_not_judged(&self, results: &mut Vec<TestResult>) {
+        let short = self.short_taps();
+        if !short.is_empty() {
+            let keys: Vec<String> = short
+                .iter()
+                .take(3)
+                .map(|(key, n)| format!("{} ({n})", key_name(*key)))
+                .collect();
+            results.push(TestResult::info(
+                "Not judged",
+                format!("{}: only very short taps (knob, macro?)", keys.join(", ")),
+            ));
+        }
+        let fast: u32 = self.key_stats.values().map(|s| s.fast_represses).sum();
+        if fast > 0 {
+            results.push(TestResult::info(
+                "Fast re-presses",
+                format!("{fast}, not judged (radio, rapid trigger or contact)"),
+            ));
+        }
     }
 
     /// Get currently held keys with durations
@@ -379,29 +568,41 @@ impl KeyboardTest for HoldReleaseTest {
                 // soon after its release/press. Terminal timestamps are read
                 // times, so this is only judged with device timestamps, and
                 // only for keys whose releases come from the key itself.
-                stats.suspect = false;
+                stats.suspect = None;
+                let after_late_bounce = std::mem::take(&mut stats.late_bounce);
                 let mut continues_hold = false;
-                if check_bounce
-                    && stats.reports_releases
+                let judged = check_bounce && stats.reports_releases;
+                if judged
                     && is_chatter_press(
                         event.timestamp,
                         stats.last_press,
                         stats.last_release,
                         bounce_window,
                     )
+                    && !stats.follows_firmware_tap(event.timestamp, bounce_window)
                 {
-                    if is_switch_chatter(stats.last_hold, None)
-                        || is_contact_dropout(stats.last_held_for, radio_free)
-                    {
-                        stats.bounce_count += 1;
-                        stats.wireless_bounces += u32::from(over_wireless);
-                        self.total_bounces += 1;
+                    if is_switch_chatter(stats.last_hold, None) {
+                        // (After a late bounce this is the next keystroke,
+                        // whose press bounce that was: counted already)
+                        if !after_late_bounce {
+                            stats.note_bounce(over_wireless);
+                        }
+                        continues_hold = true;
+                    } else if is_contact_dropout(stats.last_held_for, radio_free) {
+                        // (The hold before it was a finger's)
+                        stats.note_bounce(over_wireless);
+                        stats.held_bounces += u32::from(!over_wireless && !radio_free);
                         continues_hold = true;
                     } else {
                         // After a finger's keystroke this may be a release
                         // the radio delivered late: its own hold decides
-                        stats.suspect = true;
+                        stats.suspect = Some(Duration::from_millis(MIN_FINGER_HOLD_MS));
                     }
+                } else if judged && stats.is_late_repress(event.timestamp) {
+                    // Chatter only if it is over in a few ms
+                    stats.suspect = Some(Duration::from_millis(LATE_CONTACT_MS));
+                } else {
+                    stats.start_run();
                 }
                 if !continues_hold || stats.hold_started.is_none() {
                     stats.hold_started = Some(event.timestamp);
@@ -440,10 +641,18 @@ impl KeyboardTest for HoldReleaseTest {
                     if hold >= MIN_REPORTED_HOLD {
                         stats.reports_releases = true;
                     }
-                    if std::mem::take(&mut stats.suspect) && is_switch_chatter(None, Some(hold)) {
-                        stats.bounce_count += 1;
-                        stats.wireless_bounces += u32::from(over_wireless);
-                        self.total_bounces += 1;
+                    if hold >= Duration::from_millis(FINGER_CONTACT_MS) {
+                        stats.run_has_finger = true;
+                        stats.count_pending();
+                    }
+                    if let Some(limit) = stats.suspect.take() {
+                        let late = limit < Duration::from_millis(MIN_FINGER_HOLD_MS);
+                        if hold < limit {
+                            stats.note_bounce(over_wireless);
+                            stats.late_bounce = late;
+                        } else if !late {
+                            stats.fast_represses += 1;
+                        }
                     }
                     stats.last_hold = Some(hold);
                     stats.last_held_for = stats
@@ -451,6 +660,7 @@ impl KeyboardTest for HoldReleaseTest {
                         .map(|from| event.timestamp.saturating_duration_since(from));
                     let hold_ms = hold.as_secs_f64() * 1000.0;
                     stats.total_hold_ms += hold_ms;
+                    self.completed_holds += 1;
 
                     stats.min_hold_ms =
                         Some(stats.min_hold_ms.map(|m| m.min(hold_ms)).unwrap_or(hold_ms));
@@ -511,15 +721,13 @@ impl KeyboardTest for HoldReleaseTest {
                 "evdev (Linux, sudo/input group)",
             ));
         } else {
+            let total = self.total_bounces();
             if self.total_presses == 0 {
                 results.push(TestResult::info("Bounces Detected", "not tested yet"));
-            } else if self.total_bounces == 0 {
+            } else if total == 0 {
                 results.push(TestResult::ok("Bounces Detected", "None"));
             } else if self.key_stats.values().any(KeyHoldStats::bounce_is_fault) {
-                results.push(TestResult::error(
-                    "Bounces Detected",
-                    format!("{}", self.total_bounces),
-                ));
+                results.push(TestResult::error("Bounces Detected", format!("{total}")));
             } else if self
                 .key_stats
                 .values()
@@ -528,15 +736,13 @@ impl KeyboardTest for HoldReleaseTest {
                 // A radio stall can look the same: not a verdict on the switch
                 results.push(TestResult::warning(
                     "Bounces Detected",
-                    format!("{} (wireless link)", self.total_bounces),
+                    format!("{total} (wireless link)"),
                 ));
             } else {
                 // Once on a key is worth a look, not yet a pattern
-                results.push(TestResult::warning(
-                    "Bounces Detected",
-                    format!("{}", self.total_bounces),
-                ));
+                results.push(TestResult::warning("Bounces Detected", format!("{total}")));
             }
+            self.push_not_judged(&mut results);
             results.push(TestResult::info(
                 "Bounce Window",
                 format!(
@@ -559,6 +765,10 @@ impl KeyboardTest for HoldReleaseTest {
                     "held >={} ms before it, or on a PS/2 or laptop bus",
                     HELD_KEY_MS
                 ),
+            ));
+            results.push(TestResult::info(
+                "Counted too",
+                format!("a contact <{LATE_CONTACT_MS} ms up to {LATE_CHATTER_MS} ms after release"),
             ));
         }
 
@@ -605,6 +815,12 @@ impl KeyboardTest for HoldReleaseTest {
                     TestResult::warning(label, stats.bounce_summary())
                 });
             }
+            if bouncy.iter().any(|(_, stats)| stats.held_bounces > 0) {
+                results.push(TestResult::info(
+                    "  (while held)",
+                    "the contact, or rapid trigger set too fine",
+                ));
+            }
         }
 
         // Currently held keys
@@ -625,8 +841,8 @@ impl KeyboardTest for HoldReleaseTest {
 
     fn reset(&mut self) {
         self.key_stats.clear();
-        self.total_bounces = 0;
         self.total_presses = 0;
+        self.completed_holds = 0;
         self.held_keys.clear();
         self.start_time = None;
         self.last_event_time = None;
@@ -1129,6 +1345,28 @@ mod tests {
         let key_row = row(&results, &key_label);
         assert_eq!(key_row.status, ResultStatus::Error);
         assert_eq!(key_row.value, "3 bounces (1 wireless)");
+    }
+
+    #[test]
+    fn bounces_that_something_else_explains_are_no_fault() {
+        let key = |total, wireless, while_held| KeyBounces {
+            key: KeyCode(17),
+            total,
+            wireless,
+            while_held,
+        };
+        for (bounces, fault, explained) in [
+            (key(1, 0, 0), false, ""),
+            (key(2, 0, 0), true, ""),
+            (key(3, 0, 3), false, "while held"),
+            (key(4, 1, 2), false, "1 wireless, 2 while held"),
+            (key(4, 0, 2), true, "2 while held"),
+        ] {
+            assert_eq!(bounces.is_fault(), fault, "{bounces:?}");
+            assert_eq!(bounces.explained(), explained);
+        }
+        assert_eq!(key(1, 0, 0).count(), "1 bounce");
+        assert_eq!(key(2, 0, 0).count(), "2 bounces");
     }
 
     #[test]

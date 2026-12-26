@@ -2,9 +2,41 @@
 
 use super::auto_test::GOOD_ROLLOVER;
 use super::{InputSource, KeyboardTest, ResultStatus, TestResult};
+use crate::keyboard::coverage::reading_order;
 use crate::keyboard::{key_name, keymap, KeyCode, KeyEvent, KeyEventType};
 use std::collections::HashSet;
 use std::time::Instant;
+
+/// Where a key of the main block or the numpad sits: its row, and its place
+/// in the row, which is its column (keyboards wire the rows, offset as they
+/// are, one below the other).
+fn matrix_place(key: KeyCode) -> Option<(u16, u16)> {
+    let rows = [2..=13, 16..=27, 30..=40, 44..=53, 71..=73, 75..=77, 79..=81];
+    rows.iter()
+        .zip(0..)
+        .find(|(row, _)| row.contains(&key.0))
+        .map(|(row, n)| (n, key.0 - row.start()))
+}
+
+/// Whether `keys`, held together, are keys that block each other on a
+/// keyboard with limited rollover.
+///
+/// Such a keyboard loses (or makes up) a key when three others form a corner
+/// in its key matrix: two in one row, two in one column. Keys of a single
+/// row never do, so a hand laid on the home row registers in full on the
+/// cheapest keyboard and proves nothing. Q, W, A and S do: they share two
+/// rows and two columns.
+pub fn can_block_each_other(keys: &[KeyCode]) -> bool {
+    let places: Vec<(u16, u16)> = keys.iter().filter_map(|k| matrix_place(*k)).collect();
+    places.iter().any(|(row, column)| {
+        places.iter().any(|(other_row, other_column)| {
+            row != other_row
+                && column != other_column
+                && places.contains(&(*row, *other_column))
+                && places.contains(&(*other_row, *column))
+        })
+    })
+}
 
 /// Test for N-Key Rollover: how many keys register at once.
 ///
@@ -24,6 +56,11 @@ pub struct RolloverTest {
     max_keys: usize,
     /// Modifiers held when `max_keys` was reached
     peak_modifiers: usize,
+    /// The keys other than modifiers of that peak, in keyboard order
+    peak_keys: Vec<KeyCode>,
+    /// Most keys other than modifiers held at once with some among them that
+    /// can block each other (see [`can_block_each_other`])
+    proven_keys: usize,
     /// History of simultaneous key counts
     rollover_history: Vec<usize>,
     /// Detected ghost keys (keys registered without being pressed)
@@ -57,6 +94,8 @@ impl RolloverTest {
             max_simultaneous: 0,
             max_keys: 0,
             peak_modifiers: 0,
+            peak_keys: Vec::new(),
+            proven_keys: 0,
             rollover_history: Vec::new(),
             ghost_detections: Vec::new(),
             total_events: 0,
@@ -96,6 +135,35 @@ impl RolloverTest {
         self.max_keys
     }
 
+    /// The keys other than modifiers that registered at the peak, in the
+    /// order they are on the keyboard.
+    pub fn peak_keys(&self) -> &[KeyCode] {
+        &self.peak_keys
+    }
+
+    /// Modifiers held at the peak, which do not count toward it.
+    pub fn peak_modifiers(&self) -> usize {
+        self.peak_modifiers
+    }
+
+    /// Whether [`GOOD_ROLLOVER`] keys registered together that a keyboard
+    /// with limited rollover would not all have registered.
+    pub fn is_proven_good(&self) -> bool {
+        self.proven_keys >= GOOD_ROLLOVER
+    }
+
+    /// Currently held keys other than modifiers, in keyboard order.
+    pub fn held_keys(&self) -> Vec<KeyCode> {
+        let mut keys: Vec<KeyCode> = self
+            .pressed_keys
+            .iter()
+            .copied()
+            .filter(|k| !keymap::is_modifier(*k))
+            .collect();
+        keys.sort_by_key(|k| reading_order(*k));
+        keys
+    }
+
     /// The peak as shown on the Dashboard: "6", or "6 + 4 modifiers".
     pub fn peak_summary(&self) -> String {
         match self.peak_modifiers {
@@ -104,11 +172,12 @@ impl RolloverTest {
         }
     }
 
-    /// Get the rollover rating string (modifiers are not counted)
+    /// Get the rollover rating string (modifiers are not counted). Keyboards
+    /// stop at 6 keys or not at all, so 7 fingers do not make a "7KRO" one.
     pub fn rollover_rating(&self) -> String {
         match self.max_keys {
             0 => "Not tested".to_string(),
-            n if n >= 10 => "NKRO".to_string(),
+            n if n > GOOD_ROLLOVER => "NKRO".to_string(),
             n => format!("{}KRO", n),
         }
     }
@@ -163,6 +232,12 @@ impl RolloverTest {
     }
 }
 
+/// Key names for a row of the view.
+fn names(keys: &[KeyCode]) -> String {
+    let names: Vec<_> = keys.iter().map(|k| key_name(*k)).collect();
+    names.join(" + ")
+}
+
 impl Default for RolloverTest {
     fn default() -> Self {
         Self::new()
@@ -209,6 +284,10 @@ impl KeyboardTest for RolloverTest {
                 {
                     self.max_keys = keys;
                     self.peak_modifiers = modifiers;
+                    self.peak_keys = self.held_keys();
+                }
+                if keys > self.proven_keys && can_block_each_other(&self.held_keys()) {
+                    self.proven_keys = keys;
                 }
             }
             KeyEventType::Release => {
@@ -265,17 +344,19 @@ impl KeyboardTest for RolloverTest {
         } else {
             // 1-2 keys is not enough evidence either way (hold more keys to
             // test). 3-5 may be the keyboard's limit or just the number of
-            // keys the user held, which the test cannot tell apart.
-            let status = match self.max_keys {
-                0..=2 => ResultStatus::Info,
-                n if n < GOOD_ROLLOVER => ResultStatus::Warning,
-                _ => ResultStatus::Ok,
+            // keys the user held, which the test cannot tell apart. And 6
+            // or more only say something if they can block each other.
+            let (value, status) = match self.max_keys {
+                0 => (self.rollover_rating(), ResultStatus::Info),
+                n if n <= 2 => (
+                    format!("{n} so far: hold {GOOD_ROLLOVER}+ keys to test"),
+                    ResultStatus::Info,
+                ),
+                n if n < GOOD_ROLLOVER => (self.rollover_rating(), ResultStatus::Warning),
+                _ if self.is_proven_good() => (self.rollover_rating(), ResultStatus::Ok),
+                n => (format!("{n} keys, not proven yet"), ResultStatus::Info),
             };
-            results.push(TestResult::new(
-                "Max Rollover",
-                self.rollover_rating(),
-                status,
-            ));
+            results.push(TestResult::new("Max Rollover", value, status));
             results.push(TestResult::info(
                 "Peak Keys",
                 match self.peak_modifiers {
@@ -283,6 +364,20 @@ impl KeyboardTest for RolloverTest {
                     n => format!("{} keys + {} modifier(s)", self.max_keys, n),
                 },
             ));
+            if self.max_keys > 2 {
+                results.push(TestResult::info("  Registered", names(&self.peak_keys)));
+            }
+            if self.max_keys >= GOOD_ROLLOVER && !self.is_proven_good() {
+                results.push(TestResult::info(
+                    "  Hold Q W E A S D",
+                    "too: keys like these rarely block each other",
+                ));
+            } else if self.max_keys == GOOD_ROLLOVER {
+                results.push(TestResult::info(
+                    "  Held more than 6?",
+                    "6 is the usual USB limit (see NKRO mode)",
+                ));
+            }
             if !self.modifiers_reported {
                 results.push(TestResult::info(
                     "  Shift/Ctrl/Alt/Win",
@@ -332,12 +427,9 @@ impl KeyboardTest for RolloverTest {
 
         // Currently pressed key names
         if !self.pressed_keys.is_empty() {
-            let key_names: Vec<String> = self
-                .pressed_keys
-                .iter()
-                .map(|k| key_name(*k).into_owned())
-                .collect();
-            results.push(TestResult::info("Active Keys", key_names.join(" + ")));
+            let mut keys = self.pressed_keys();
+            keys.sort_by_key(|k| reading_order(*k));
+            results.push(TestResult::info("Active Keys", names(&keys)));
         }
 
         // Without releases the terminal listener tells taps from autorepeat
@@ -359,6 +451,8 @@ impl KeyboardTest for RolloverTest {
         self.max_simultaneous = 0;
         self.max_keys = 0;
         self.peak_modifiers = 0;
+        self.peak_keys.clear();
+        self.proven_keys = 0;
         self.rollover_history.clear();
         self.ghost_detections.clear();
         self.total_events = 0;
@@ -424,7 +518,7 @@ mod tests {
         // Win, Alt and Shift plus six letters: 10 keys down, but 6KRO
         let mut test = RolloverTest::new();
         test.set_input_source(InputSource::Evdev);
-        for key in [29u16, 125, 56, 42, 30, 31, 32, 33, 34, 35] {
+        for key in [29u16, 125, 56, 42, 16, 17, 18, 30, 31, 32] {
             test.process_event(&press(KeyCode(key)));
         }
         assert_eq!(test.max_rollover(), 10);
@@ -438,6 +532,59 @@ mod tests {
             test.process_event(&press(KeyCode(key)));
         }
         assert_eq!(test.rollover_rating(), "6KRO");
+    }
+
+    #[test]
+    fn keys_block_each_other_across_two_rows_and_two_columns() {
+        let blocks = |keys: &[u16]| {
+            let keys: Vec<KeyCode> = keys.iter().copied().map(KeyCode).collect();
+            can_block_each_other(&keys)
+        };
+        // Q W / A S, U I / J K, and on the numpad 4 5 / 1 2
+        assert!(blocks(&[16, 17, 30, 31]));
+        assert!(blocks(&[22, 23, 36, 37]));
+        assert!(blocks(&[75, 76, 79, 80]));
+        // One row, however long; one column; three corners only
+        assert!(!blocks(&[30, 31, 32, 33, 36, 37, 38, 39]));
+        assert!(!blocks(&[2, 16, 30, 44]));
+        assert!(!blocks(&[16, 17, 30]));
+        // Keys whose place in the matrix is anyone's guess
+        assert!(!blocks(&[57, 28, 103, 105, 106, 108]));
+        // The digits and the numpad are not above one another
+        assert!(!blocks(&[2, 3, 82, 83]));
+    }
+
+    #[test]
+    fn the_peak_names_its_keys_and_forgets_none_that_proves_more() {
+        // Six keys that can block each other, then eight that cannot: the
+        // count is the later one, the proof the earlier one's
+        let mut test = RolloverTest::new();
+        for key in [32u16, 16, 17, 30, 18, 31] {
+            test.process_event(&press(KeyCode(key)));
+        }
+        let keys = [16u16, 17, 18, 30, 31, 32].map(KeyCode);
+        assert_eq!(test.peak_keys(), keys);
+        assert!(test.is_proven_good());
+        for key in keys {
+            test.process_event(&release(key));
+        }
+        for key in 30..38 {
+            test.process_event(&press(KeyCode(key)));
+        }
+        assert_eq!(test.max_keys(), 8);
+        assert!(test.is_proven_good());
+        test.reset();
+        assert!(test.peak_keys().is_empty() && !test.is_proven_good());
+    }
+
+    #[test]
+    fn typing_one_key_is_no_1kro_verdict() {
+        let mut test = RolloverTest::new();
+        test.process_event(&press(KeyCode(30)));
+        test.process_event(&release(KeyCode(30)));
+        let max = row(&test, "Max Rollover");
+        assert_eq!(max.value, "1 so far: hold 6+ keys to test");
+        assert_eq!(max.status, ResultStatus::Info);
     }
 
     #[test]
@@ -625,8 +772,13 @@ mod tests {
             test.process_event(&press(KeyCode(key)));
         }
         assert_eq!(max_rollover_status(&test), ResultStatus::Warning);
-        // A keyboard that registers 7 held keys is fine
+        // 7 keys of one row prove nothing, but with Q and W they do: the
+        // keyboard is fine
         for key in 34..37 {
+            test.process_event(&press(KeyCode(key)));
+        }
+        assert_eq!(max_rollover_status(&test), ResultStatus::Info);
+        for key in [16, 17] {
             test.process_event(&press(KeyCode(key)));
         }
         assert_eq!(max_rollover_status(&test), ResultStatus::Ok);
