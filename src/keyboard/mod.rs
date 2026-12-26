@@ -68,7 +68,7 @@ pub use layout::{KeyboardLayout, LayoutChoice};
 pub use legends::Legend;
 pub use state::{KeyState, KeyboardState};
 pub(crate) use terminal::is_other_script;
-pub use terminal::{crossterm_to_keycode, TerminalKeys, TerminalKind};
+pub use terminal::{crossterm_to_keycode, LayoutTrust, TerminalKeys, TerminalKind};
 
 #[cfg(target_os = "linux")]
 pub use evdev_listener::{evdev_status, is_evdev_available, EvdevDeviceChange, EvdevListener};

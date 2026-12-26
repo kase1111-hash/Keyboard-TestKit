@@ -250,6 +250,12 @@ impl AutoTestInfo {
         }
     }
 
+    /// Whether `step` ended with `outcome`.
+    fn step_was(&self, step: StepKind, outcome: &str) -> bool {
+        let mut steps = self.steps.iter();
+        steps.any(|s| s.step == step.title() && s.outcome == outcome)
+    }
+
     /// "Key sweep skipped, Rollover not reached" for the steps with one of
     /// `outcomes`; empty if there are none.
     fn steps_with(&self, outcomes: &[&str]) -> String {
@@ -365,9 +371,10 @@ impl KeyCoverage {
         bounces: Option<&[(KeyCode, u32)]>,
     ) -> Self {
         let source = auto_test.input_source();
+        let unproven = auto_test.unproven_keys();
         let mut pressed: Vec<KeyCode> = keyboard
             .all_keys()
-            .filter(|(_, state)| state.press_count > 0)
+            .filter(|(key, state)| state.press_count > 0 && !unproven.contains(key))
             .map(|(key, _)| *key)
             .collect();
         pressed.sort_by_key(|k| reading_order(*k));
@@ -390,9 +397,11 @@ impl KeyCoverage {
                 for key in &plan.keys {
                     let list = if missing.contains(key) {
                         &mut entry.missing
-                    } else if pressed.contains(key) || auto_test.verified_keys().contains(key) {
+                    } else if pressed.contains(key)
+                        || (auto_test.verified_keys().contains(key) && !unproven.contains(key))
+                    {
                         &mut entry.registered
-                    } else if !source.can_report(*key) {
+                    } else if !auto_test.can_report(*key) {
                         &mut entry.not_checkable
                     } else if unconfirmed.contains(key) {
                         &mut entry.unconfirmed
@@ -430,10 +439,9 @@ impl KeyCoverage {
         };
         Self {
             swept: auto_test.current_step() == Some(StepKind::Sweep)
-                || auto_test
-                    .outcomes()
-                    .iter()
-                    .any(|(step, _)| *step == StepKind::Sweep),
+                || auto_test.outcomes().iter().any(|(step, outcome)| {
+                    *step == StepKind::Sweep && *outcome != StepOutcome::Unsupported
+                }),
             sections,
             other: key_entries(pressed.iter().copied().filter(|k| !in_a_section(k))),
             presses_approximate: !source.has_release_events(),
@@ -727,6 +735,9 @@ fn result_text(issues: u32, total_events: u64, auto_test: &AutoTestInfo, keys: u
         ),
         "complete" if keys == 0 => {
             format!("{found}, but no key was tested{missed}")
+        }
+        "complete" if auto_test.step_was(StepKind::Sweep, "unsupported") => {
+            format!("{found}, but the keys could not be checked{missed}")
         }
         "complete" if auto_test.steps.iter().any(|s| s.outcome == "skipped") => format!(
             "{found}, but the auto test is not complete: {keys} key{plural} registered{missed}"

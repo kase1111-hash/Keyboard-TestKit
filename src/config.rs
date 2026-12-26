@@ -31,7 +31,7 @@
 //! ```
 
 use crate::keyboard::remap::FnKeyMode;
-use crate::keyboard::{FormFactor, LayoutChoice};
+use crate::keyboard::{FormFactor, LayoutChoice, Legend};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -666,6 +666,17 @@ impl Config {
             WARNING_DURATION_SECS_MIN,
             WARNING_DURATION_SECS_MAX,
         );
+        let legends = &mut self.keyboard.legends;
+        if legends.trim() == "auto" {
+            legends.clear();
+        }
+        if !legends.trim().is_empty() && Legend::for_xkb(legends).is_none() {
+            changes.push(format!(
+                "keyboard.legends = {legends:?} is not a layout known here, using the \
+                 system's (start with --legends and no value for a list)"
+            ));
+            legends.clear();
+        }
         changes
     }
 
@@ -1265,5 +1276,34 @@ show_notifications = true
             toml::to_string_pretty(&config).unwrap(),
             toml::to_string_pretty(&original).unwrap()
         );
+    }
+
+    #[test]
+    fn an_unknown_key_label_layout_is_reported_and_not_used() {
+        let load = |legends: &str| {
+            let path = temp_path("legends");
+            fs::write(&path, format!("[keyboard]\nlegends = \"{legends}\"\n")).unwrap();
+            let load = Config::load_reporting_from(&path);
+            let _ = fs::remove_file(&path);
+            assert!(load.error.is_none() && !load.unreadable());
+            (load.config.keyboard.legends.clone(), load.notes())
+        };
+        for unknown in ["german", "klingon", "fr:ergol"] {
+            let (legends, notes) = load(unknown);
+            assert_eq!(legends, "", "{unknown}");
+            assert_eq!(notes.len(), 1);
+            let note = &notes[0];
+            assert!(
+                note.contains(&format!("keyboard.legends = \"{unknown}\"")),
+                "{note}"
+            );
+            assert!(note.contains("not a layout known here"), "{note}");
+            assert!(note.contains("--legends"), "{note}");
+        }
+        for known in ["de", "us:dvorak", "bg:phonetic", "de:nodeadkeys"] {
+            assert_eq!(load(known), (known.to_string(), Vec::new()));
+        }
+        assert_eq!(load(""), (String::new(), Vec::new()));
+        assert_eq!(load("auto"), (String::new(), Vec::new()));
     }
 }

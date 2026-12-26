@@ -26,10 +26,10 @@ macro_rules! error   { ($($arg:tt)*) => { eprintln!("[ERROR] {}", format_args!($
 use crossterm::{
     cursor,
     event::{
-        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
-        Event, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent, KeyEventKind, KeyModifiers,
-        KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
-        PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent,
+        KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -70,6 +70,15 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
+/// Enter the TUI screen, where pasted text arrives as such and not as
+/// keystrokes nobody made: keys that never come up, and commands.
+fn enter_tui(out: &mut impl std::io::Write) -> std::io::Result<()> {
+    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    // (Old Windows consoles do not have it)
+    let _ = execute!(out, EnableBracketedPaste);
+    Ok(())
+}
+
 /// Leave the TUI screen: undo [`push_keyboard_flags`] (if `enhanced`) while
 /// still on the alternate screen, whose flag stack they were pushed on, then
 /// switch back to the shell's screen and show the cursor ratatui hid.
@@ -77,6 +86,7 @@ fn leave_tui(out: &mut impl std::io::Write, enhanced: bool) -> std::io::Result<(
     if enhanced {
         pop_keyboard_flags(out)?;
     }
+    let _ = execute!(out, DisableBracketedPaste);
     execute!(out, LeaveAlternateScreen, DisableMouseCapture, cursor::Show)
 }
 
@@ -447,7 +457,7 @@ fn main() -> Result<()> {
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    enter_tui(&mut stdout)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -1406,7 +1416,7 @@ fn in_other_case(key: &CtKeyEvent) -> CtKeyEvent {
 /// Let the listener know which layouts the user may be typing on (Settings can
 /// change that), and the app what the characters typed say about it.
 fn share_layout(app: &mut App, listener: &mut KeyboardListener) {
-    listener.set_legends(&app.typed_legends());
+    listener.set_layouts(&app.typed_legends(), app.layout_trust());
     app.set_terminal_keys(listener.terminal_keys());
 }
 
@@ -2876,5 +2886,44 @@ mod tests {
         // refresh_rate_hz = 0 in a hand-edited config used to divide by zero
         assert_eq!(frame_interval(0), Duration::from_secs(1));
         assert_eq!(frame_interval(u32::MAX), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn pasted_text_is_told_from_keystrokes() {
+        // Asked for on every terminal, and undone however the program ends
+        let mut out = Vec::new();
+        enter_tui(&mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\x1b[?2004h"));
+        for enhanced in [false, true] {
+            let mut out = Vec::new();
+            leave_tui(&mut out, enhanced).unwrap();
+            assert!(String::from_utf8(out).unwrap().contains("\x1b[?2004l"));
+        }
+    }
+
+    #[test]
+    fn a_layout_there_is_no_table_for_cannot_be_chosen() {
+        let mut config = Config::default().keyboard;
+        let args = |id: &str| ["--legends", id].map(String::from).to_vec();
+        for (id, legend) in [("bg:phonetic", "bg:phonetic"), ("de:nodeadkeys", "de")] {
+            keyboard_args(&mut config, &args(id)).unwrap();
+            assert_eq!(config.legends, legend);
+        }
+        let error = keyboard_args(&mut config, &args("fr:ergol")).unwrap_err();
+        assert!(error.contains("'fr:ergol' is not one of"), "{error}");
+        assert!(error.contains("fr:bepo"), "{error}");
+    }
+
+    #[test]
+    fn a_layout_typed_on_over_ssh_is_shared_as_a_guess() {
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "");
+        t.app.input_path.remote = true;
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(t.listener.terminal_keys().trust().guessed);
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "de");
+        t.app.input_path.remote = true;
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(!t.listener.terminal_keys().trust().guessed);
+        Legend::us().activate();
     }
 }

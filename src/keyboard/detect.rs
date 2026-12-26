@@ -17,6 +17,9 @@ pub struct SystemKeyboard {
     pub legends: Vec<&'static Legend>,
     /// Whether anything was found; if not, a US keyboard is assumed
     pub configured: bool,
+    /// The configured layouts that no table fits, by their xkb names. The
+    /// legend of a Latin one is that of the layout it is a variant of.
+    pub no_table: Vec<String>,
 }
 
 impl SystemKeyboard {
@@ -28,11 +31,20 @@ impl SystemKeyboard {
     fn from_names(names: Option<LayoutNames>) -> Self {
         let configured = names.is_some();
         let names = names.unwrap_or_default();
-        let mut legends: Vec<&'static Legend> = names
-            .layouts
-            .iter()
-            .filter_map(|id| Legend::for_xkb(id))
-            .collect();
+        let mut legends: Vec<&'static Legend> = Vec::new();
+        let mut no_table = Vec::new();
+        for id in &names.layouts {
+            if let Some(legend) = Legend::for_xkb(id) {
+                legends.push(legend);
+                continue;
+            }
+            // (Letters of another script then say themselves that they
+            // cannot be placed)
+            if !Legend::other_script(id) {
+                legends.extend(Legend::of_base_layout(id));
+            }
+            no_table.push(id.clone());
+        }
         if legends.is_empty() {
             legends.push(Legend::us());
         }
@@ -40,6 +52,7 @@ impl SystemKeyboard {
             layout: names.physical_layout(),
             legends,
             configured,
+            no_table,
         }
     }
 }
@@ -229,9 +242,52 @@ fn parse_vconsole(contents: &str) -> LayoutNames {
 }
 
 /// The xkb layout of a console keymap such as `de-latin1-nodeadkeys`.
+///
+/// What follows the language mostly names an encoding or says something about
+/// accent keys. Anything else may be a variant like `fr-bepo` or `no-dvorak`.
 #[cfg(any(target_os = "linux", test))]
 fn console_keymap(name: &str) -> String {
-    match name.split(['-', '.']).next().unwrap_or("") {
+    const SAME_KEYS: &[&str] = &[
+        "abnt",
+        "abnt2",
+        "acentos",
+        "deadkeys",
+        "euro",
+        "nodeadkeys",
+        "pc",
+        "qwertz",
+        "utf",
+        "utf8",
+        "ws",
+        "8",
+    ];
+    let same_keys = |part: &str| {
+        let part = part.to_ascii_lowercase();
+        let encoding = ["lat", "cp", "iso", "ir"]
+            .iter()
+            .any(|e| part.starts_with(e));
+        encoding || SAME_KEYS.contains(&part.as_str())
+    };
+    match name {
+        "dvorak-programmer" => return "us:dvp".to_string(),
+        "cz-lat2" | "cz-lat2-prog" => return "cz:qwerty".to_string(),
+        "sk-prog-qwerty" => return "sk:qwerty".to_string(),
+        _ => {}
+    }
+    let mut parts = name.split(['-', '.']);
+    let layout = xkb_layout(parts.next().unwrap_or(""));
+    let variant: Vec<&str> = parts.filter(|part| !same_keys(part)).collect();
+    match variant.join("-").as_str() {
+        "" => layout.to_string(),
+        v if layout.contains(':') => format!("{layout}-{v}"),
+        v => format!("{layout}:{v}"),
+    }
+}
+
+/// The xkb name of the layout a console keymap's name starts with.
+#[cfg(any(target_os = "linux", test))]
+fn xkb_layout(name: &str) -> &str {
+    match name {
         "uk" => "gb",
         "sv" => "se",
         "la" => "latam",
@@ -243,10 +299,13 @@ fn console_keymap(name: &str) -> String {
         "jp106" => "jp",
         "pl1" | "pl2" | "pl3" | "pl4" => "pl",
         "ru1" | "ru2" | "ru3" | "ru4" | "ruwin_alt" | "ruwin_ctrl" => "ru",
+        "bg_bds" => "bg",
+        "bg_pho" => "bg:phonetic",
+        "hu101" => "hu:qwerty",
         "dvorak" => "us:dvorak",
+        "colemak" => "us:colemak",
         other => other,
     }
-    .to_string()
 }
 
 /// KDE's kxkbrc: `Use=true`, `LayoutList=de,us`, `VariantList=nodeadkeys,`.
@@ -323,7 +382,7 @@ fn parse_apple(source: &str) -> Option<LayoutNames> {
         "Slovenian" | "Croatian" => "si",
         "Turkish" => "tr:f",
         "Turkish-QWERTY" => "tr",
-        "Canadian-CSA" => "ca",
+        "Canadian-CSA" => "ca:multix",
         "Russian" | "RussianWin" => "ru",
         "Ukrainian" => "ua",
         "Greek" => "gr",
@@ -343,14 +402,31 @@ fn system_names() -> Option<LayoutNames> {
 }
 
 /// `reg query` output: "    1    REG_SZ    00000407". The last four digits
-/// are the language.
+/// are the language, those before them say which of its layouts it is.
 #[cfg(any(target_os = "windows", test))]
 fn parse_windows(output: &str) -> Option<LayoutNames> {
     let value = output
         .lines()
         .find_map(|l| l.split("REG_SZ").nth(1))?
         .trim();
-    let language = u32::from_str_radix(value, 16).ok()? & 0xFFFF;
+    let number = u32::from_str_radix(value, 16).ok()?;
+    let known = match number {
+        0x0001_0409 => "us:dvorak",
+        0x0002_0409 => "us:intl",
+        0x0001_0405 => "cz:qwerty",
+        0x0001_041B => "sk:qwerty",
+        0x0001_041F => "tr:f",
+        0x0001_0416 => "br",
+        0x0001_080C => "be",
+        0x0002_0422 => "ua",
+        0x0001_1009 => "ca:multix",
+        0x0000_0C0C => "ca:fr-legacy",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return Some(LayoutNames::single(known));
+    }
+    let language = number & 0xFFFF;
     let id = match language {
         0x0409 | 0x0C09 | 0x1409 => "us",
         0x0809 | 0x1809 => "gb",
@@ -376,7 +452,7 @@ fn parse_windows(output: &str) -> Option<LayoutNames> {
         0x0415 => "pl",
         0x0418 => "ro",
         0x041F => "tr",
-        0x0C0C | 0x1009 => "ca",
+        0x1009 => "ca",
         0x0419 => "ru",
         0x0422 => "ua",
         0x0402 => "bg",
@@ -386,7 +462,11 @@ fn parse_windows(output: &str) -> Option<LayoutNames> {
         0x0412 => "kr",
         _ => return None,
     };
-    Some(LayoutNames::single(id))
+    // (An input method, E0.., uses the language's own layout)
+    Some(LayoutNames::single(&match number >> 16 {
+        0 | 0xE000..=0xEFFF => id.to_string(),
+        _ => format!("{id}:{value}"),
+    }))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -521,9 +601,9 @@ mod tests {
         assert_eq!(id(parse_apple("com.apple.keylayout.Tibetan")), None);
         let out = "\r\nHKEY_CURRENT_USER\\Keyboard Layout\\Preload\r\n    1    REG_SZ    00000407\r\n\r\n";
         assert_eq!(id(parse_windows(out)), de);
-        // The variant is in the upper half
+        // Which of the language's layouts it is is in the upper half
         let out = "    1    REG_SZ    00010409\r\n";
-        assert_eq!(id(parse_windows(out)).as_deref(), Some("us"));
+        assert_eq!(id(parse_windows(out)).as_deref(), Some("us:dvorak"));
         assert_eq!(id(parse_windows("")), None);
     }
 
@@ -533,5 +613,81 @@ mod tests {
         assert!(!system.configured);
         assert_eq!(system.layout, L::Ansi);
         assert_eq!(system.legends[0].name, "US");
+    }
+
+    #[test]
+    fn a_variant_without_a_table_is_not_taken_for_its_layout() {
+        let system = |layouts: &str, variants: &str| {
+            let names = LayoutNames::new(layouts, variants, "pc105");
+            let system = SystemKeyboard::from_names(Some(names));
+            let legends: Vec<&str> = system.legends.iter().map(|l| l.id()).collect();
+            (legends, system.no_table)
+        };
+        let none: Vec<String> = Vec::new();
+        assert_eq!(
+            system("us,bg", ",phonetic"),
+            (vec!["us", "bg:phonetic"], none.clone())
+        );
+        // The same keys as the layout itself, or as another one
+        for (layout, variant, legend) in [
+            ("de", "nodeadkeys", "de"),
+            ("de", "mac", "de"),
+            ("us", "intl", "us"),
+            ("ch", "fr_nodeadkeys", "ch:fr"),
+            ("cz", "winkeys-qwerty", "cz:qwerty"),
+            ("ba", "us", "rs:latinyz"),
+            ("de", "us", "us"),
+        ] {
+            assert_eq!(
+                system(layout, variant),
+                (vec![legend], none.clone()),
+                "{layout}:{variant}"
+            );
+        }
+        // Not those of its layout: that is only what is printed on the keys
+        assert_eq!(
+            system("fr", "ergol"),
+            (vec!["fr"], vec!["fr:ergol".to_string()])
+        );
+        assert_eq!(system("nl", ""), (vec!["us"], vec!["nl".to_string()]));
+        // Another script: its letters cannot be placed at all
+        let bekl = vec!["bg:bekl".to_string()];
+        assert_eq!(system("us,bg", ",bekl"), (vec!["us"], bekl));
+        let polytonic = vec!["gr:polytonic".to_string()];
+        assert_eq!(system("gr", "polytonic"), (vec!["us"], polytonic));
+    }
+
+    #[test]
+    fn console_and_windows_variants_are_not_dropped() {
+        for (keymap, layout) in [
+            ("de-latin1-nodeadkeys", "de"),
+            ("us-acentos", "us"),
+            ("ruwin_alt-UTF-8", "ru"),
+            ("fr-latin9", "fr"),
+            ("fr-bepo", "fr:bepo"),
+            ("no-dvorak", "no:dvorak"),
+            ("sk-qwerty", "sk:qwerty"),
+            ("sk-qwertz", "sk"),
+            ("bg_pho-utf8", "bg:phonetic"),
+            ("dvorak", "us:dvorak"),
+            ("dvorak-programmer", "us:dvp"),
+            ("dvorak-l", "us:dvorak-l"),
+        ] {
+            assert_eq!(console_keymap(keymap), layout, "{keymap}");
+        }
+        assert_eq!(Legend::for_xkb("no:dvorak"), None);
+        for (klid, layout) in [
+            ("00000409", "us"),
+            ("00020409", "us:intl"),
+            ("00030409", "us:00030409"),
+            ("0001041F", "tr:f"),
+            ("E0010411", "jp"),
+            ("00010419", "ru:00010419"),
+        ] {
+            let names = parse_windows(&format!("    1    REG_SZ    {klid}\r\n")).unwrap();
+            assert_eq!(names.layouts, [layout], "{klid}");
+        }
+        assert_eq!(Legend::for_xkb("us:00030409"), None);
+        assert!(Legend::other_script("ru:00010419") && !Legend::other_script("us:00030409"));
     }
 }
