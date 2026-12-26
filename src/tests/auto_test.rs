@@ -659,8 +659,14 @@ impl AutoTest {
     /// Whether the keyboard being swept is a laptop's own with a function row
     /// that sends media keys.
     fn laptop_media_row(&self) -> bool {
+        self.built_in && self.media_keys_seen()
+    }
+
+    /// Whether keys arrived that function rows send instead of F1-F12. (One
+    /// alone is a knob's or a button's.)
+    fn media_keys_seen(&self) -> bool {
         let media_keys = self.seen_keys.iter().filter(|k| replaces_function_key(**k));
-        self.built_in && media_keys.count() > 1
+        media_keys.count() > 1
     }
 
     /// Set a plain list of keys to check, all on a keyboard known to have
@@ -789,7 +795,14 @@ impl AutoTest {
                 SectionCoverage {
                     section: plan.section,
                     expected: plan.expected,
-                    doubtful: numpad_alone && plan.section == KeySection::Main,
+                    doubtful: match plan.section {
+                        KeySection::Main => numpad_alone,
+                        KeySection::FunctionRow => {
+                            self.media_keys_seen()
+                                && (checkable.len() - missing.len()) * 3 < checkable.len()
+                        }
+                        _ => false,
+                    },
                     checkable: checkable.len(),
                     verified: checkable.len() - missing.len(),
                     required,
@@ -2735,8 +2748,8 @@ pub struct SectionCoverage {
     /// The keyboard is known to have the section, even without a key of it
     /// having registered
     pub expected: bool,
-    /// It looks as if the keyboard had no such section after all: the main
-    /// block of a numpad
+    /// It looks as if the keyboard did not send such keys after all: the main
+    /// block of a numpad, a function row that sends media keys
     pub doubtful: bool,
     /// Keys of it the input source can report
     pub checkable: usize,

@@ -314,7 +314,8 @@ into ranked findings with advice.
   warning, as is NumLock on a numpad of its own; any other gap is a dead key.
   On a keyboard of another or unknown size a gap in the navigation block is one
   only once Insert and Scroll Lock or Pause have registered and no more than one
-  of the six keys around Home is missing
+  of the six keys around Home is missing; Scroll Lock and Pause may be missing
+  there
 - Without a function row (fewer than a third of the F keys) the grave key may
   be missing, but not on a built-in keyboard that sent two media keys or more
   instead. (Being built in is not enough: for all the system says, so is any
@@ -324,7 +325,7 @@ into ranked findings with advice.
   Ctrl either
 - Silence is not a dead keyboard: a sweep that times out after 20 s without
   any key, with more than 5 keys and more than a tenth of them missing, is a
-  "Connection" warning. Only a key within 20 s after the sweep shows that the
+  "Connection" warning. F keys do not count where media keys arrived instead. Only a key within 20 s after the sweep shows that the
   keyboard was working; one that comes back later keeps the warning. Hotkeys
   from separate devices and a few keys (fewer than 10) tried on another
   keyboard do not break the silence

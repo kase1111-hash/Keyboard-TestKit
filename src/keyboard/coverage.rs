@@ -194,7 +194,12 @@ impl SectionPlan {
             !whole_block
                 || match key.0 {
                     99 => gone(&SYSTEM_KEYS),
-                    70 | 119 => gone(&[70, 119]) || !missing.contains(&PRINT_SCREEN),
+                    // (Smaller keyboards have just one of the two)
+                    70 | 119 => {
+                        gone(&[70, 119])
+                            || !missing.contains(&PRINT_SCREEN)
+                            || self.may_lack.contains(&HOME)
+                    }
                     _ => key == INSERT && edit_keys_gone == 1,
                 }
         };
@@ -527,6 +532,9 @@ mod tests {
         assert_eq!(lacked(FormFactor::Auto, &[110]), [110]);
         assert_eq!(lacked(FormFactor::Auto, &[119]), [119]);
         assert_eq!(lacked(FormFactor::Auto, &[102, 107]), [102, 107]);
+        // Without Scroll Lock, a dead Print Screen does not make that dead
+        assert_eq!(lacked(FormFactor::Compact75, &[99, 70]), [70]);
+        assert_eq!(lacked(FormFactor::Auto, &[99, 70]), [70]);
     }
 
     #[test]

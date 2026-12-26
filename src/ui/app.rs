@@ -3716,6 +3716,27 @@ mod tests {
     }
 
     #[test]
+    fn f_keys_that_send_media_keys_are_no_sign_of_a_lost_connection() {
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, _) = sweeping_app();
+        app.config.keyboard.size = FormFactor::Laptop;
+        app.apply_keyboard_config();
+        app.start_auto_test();
+        let at = Instant::now() + crate::tests::IDLE_DURATION;
+        app.auto_test.tick_at(at);
+        for key in [224, 225, 190] {
+            app.process_hotkey(&event_at(key, KeyEventType::Press, at));
+        }
+        // All but the 0. Then nobody comes back before the sweep ends
+        let mut keys = all_but(&[11]);
+        keys.extend([41, 111, 103, 105, 106, 108]);
+        let at = type_on(&mut app, &laptop, &keys, at);
+        app.auto_test.tick_at(at + Duration::from_secs(300));
+        assert_eq!(dead_keys(&mut app), codes(&[11]), "{:?}", app.findings);
+        assert_eq!(app.issue_count(), 1, "{:?}", app.findings);
+    }
+
+    #[test]
     fn a_laptop_with_a_dead_main_block_is_not_taken_for_a_numpad() {
         let laptop = keyboard("Laptop", Link::Internal);
         let (mut app, at) = sweeping_app();
