@@ -8,21 +8,21 @@ use crate::config::{
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
-    key_name, key_plan, main_keyboard, FormFactor, InputPath, KeyCode, KeyEvent, KeyEventType,
-    KeySource, KeyboardId, KeyboardState, KeyboardUse, Legend, Link, NoRawInput, PressKind,
-    SystemKeyboard, TerminalKeys,
+    key_name, key_plan, FormFactor, InputPath, KeyCode, KeyEvent, KeyEventType, KeySource,
+    KeyboardId, KeyboardState, KeyboardUse, Legend, Link, NoRawInput, PressKind, SystemKeyboard,
+    TerminalKeys,
 };
 use crate::report::{
     AutoTestInfo, DeviceEntry, FindingEntry, KeyCoverage, KeyboardInfo, ReportInput, SessionReport,
 };
 use crate::tests::{
-    issues_status, AnalysisContext, AutoTest, EventTimingTest, Finding, HoldReleaseTest,
-    InputSource, KeyboardTest, OemKeyTest, PollingRateTest, ResultStatus, RolloverTest,
-    ShortcutTest, StepKind, StickinessTest, TestResult, VirtualKeyboardTest,
+    issues_status, AnalysisContext, AutoTest, AutoTestState, EventTimingTest, Finding,
+    HoldReleaseTest, InputSource, KeyboardTest, OemKeyTest, PollingRateTest, ResultStatus,
+    RolloverTest, ShortcutTest, StepKind, StickinessTest, TestResult, VirtualKeyboardTest,
 };
 use crate::ui::theme::ThemeColors;
 use crate::ui::widgets::{Scroll, SettingsItem};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -96,37 +96,210 @@ impl DisconnectLog {
 struct TypedKeys {
     /// When that was: earlier presses, read late, are not part of it
     since: Option<Instant>,
-    /// The keys pressed on each keyboard, and when one was last
-    keyboards: Vec<(KeyboardId, HashSet<KeyCode>, Instant)>,
+    keyboards: Vec<TypedOn>,
+    /// The keyboard each key went down on last, which a reset does not
+    /// forget: the key may still be down
+    down_on: HashMap<KeyCode, KeyboardId>,
 }
 
-impl TypedKeys {
-    /// A key was pressed on `keyboard` at `at`.
-    fn add(&mut self, keyboard: &KeyboardId, key: KeyCode, at: Instant) {
-        match self.keyboards.iter_mut().find(|(id, ..)| id == keyboard) {
-            Some((_, keys, last)) => {
-                keys.insert(key);
-                *last = at.max(*last);
-            }
-            None => self
-                .keyboards
-                .push((keyboard.clone(), HashSet::from([key]), at)),
+/// So many keys pressed on a second keyboard in the sweep make it a part of
+/// the one under test (its other half, a numpad). Fewer may be the user
+/// finding out whether anything still arrives.
+const PART_OF_KEYBOARD: usize = 10;
+
+/// What was typed on one keyboard.
+#[derive(Debug)]
+struct TypedOn {
+    id: KeyboardId,
+    keys: HashSet<KeyCode>,
+    /// The keys that were down from the start, which registered as well
+    down: HashSet<KeyCode>,
+    presses: u64,
+    /// The keys pressed while the auto test ran
+    run_keys: HashSet<KeyCode>,
+    /// The keys pressed in the auto test's sweep, how many presses that were,
+    /// and the latest
+    sweep_keys: HashSet<KeyCode>,
+    sweep_presses: u64,
+    sweep_last: Option<(KeyCode, Instant)>,
+    /// Presses of each key outside the sweep
+    other_presses: HashMap<KeyCode, u32>,
+    /// Presses since the auto test ended
+    after_run: u64,
+    /// When a key was last pressed, or first after the sweep
+    last: Instant,
+}
+
+impl TypedOn {
+    fn new(id: &KeyboardId, at: Instant) -> Self {
+        Self {
+            id: id.clone(),
+            keys: HashSet::new(),
+            down: HashSet::new(),
+            presses: 0,
+            run_keys: HashSet::new(),
+            sweep_keys: HashSet::new(),
+            sweep_presses: 0,
+            sweep_last: None,
+            other_presses: HashMap::new(),
+            after_run: 0,
+            last: at,
         }
     }
 
-    /// The keys pressed on other keyboards but not on `main`.
-    fn elsewhere(&self, main: &KeyboardId) -> Vec<KeyCode> {
-        let (on_main, others): (Vec<_>, Vec<_>) =
-            self.keyboards.iter().partition(|(id, ..)| id == main);
-        let mut keys: Vec<KeyCode> = others
+    /// Whether `key` registered on the keyboard.
+    fn has(&self, key: &KeyCode) -> bool {
+        self.keys.contains(key) || self.down.contains(key)
+    }
+
+    /// Whether the keyboard had a part in the sweep.
+    fn swept(&self) -> bool {
+        Self::tested_with(&self.sweep_keys)
+    }
+
+    /// Whether the keyboard had a part in the run.
+    fn in_run(&self) -> bool {
+        Self::tested_with(&self.run_keys)
+    }
+
+    /// Whether `keys` are more than a command given on the keyboard (Ctrl+N
+    /// where the N or the Ctrl of the one under test is dead): Ctrl and a
+    /// letter, or two.
+    fn tested_with(keys: &HashSet<KeyCode>) -> bool {
+        let ctrl = [KeyCode(29), KeyCode(97)];
+        let commands = ctrl.iter().any(|k| keys.contains(k)) && keys.len() <= 3;
+        !keys.is_empty() && !commands
+    }
+}
+
+impl TypedKeys {
+    /// What was typed on `keyboard`, from `at` on if that is the first.
+    fn on(&mut self, keyboard: &KeyboardId, at: Instant) -> &mut TypedOn {
+        let known = self.keyboards.iter().position(|k| k.id == *keyboard);
+        let index = known.unwrap_or_else(|| {
+            self.keyboards.push(TypedOn::new(keyboard, at));
+            self.keyboards.len() - 1
+        });
+        &mut self.keyboards[index]
+    }
+
+    /// A key was pressed on a keyboard, while `run` was where it is now.
+    fn add(&mut self, source: &KeySource, run: &AutoTest) {
+        let (key, at) = (source.key, source.at);
+        let typed = self.on(&source.keyboard, at);
+        typed.keys.insert(key);
+        typed.presses += 1;
+        if run.is_running() {
+            typed.run_keys.insert(key);
+        }
+        if run.sweeping_at(at) {
+            typed.sweep_keys.insert(key);
+            typed.sweep_presses += 1;
+            typed.sweep_last = Some((key, at));
+        } else if source.kind == PressKind::Pressed {
+            *typed.other_presses.entry(key).or_insert(0) += 1;
+        }
+        if run.finished_at().is_some() {
+            typed.after_run += 1;
+        }
+        if run.sweep_ended().is_none_or(|ended| typed.last <= ended) {
+            typed.last = at.max(typed.last);
+        }
+    }
+
+    /// Forget what was typed at `now`, but for the keys that are still
+    /// `down`: a jammed key registered on its keyboard.
+    fn restart(&mut self, down: &[KeyCode], now: Instant) {
+        self.keyboards.clear();
+        self.since = Some(now);
+        for key in down {
+            if let Some(keyboard) = self.down_on.get(key).cloned() {
+                self.on(&keyboard, now).down.insert(*key);
+            }
+        }
+    }
+
+    /// The auto test's run was cleared, not what was typed.
+    fn forget_run(&mut self) {
+        for typed in &mut self.keyboards {
+            typed.run_keys.clear();
+            typed.sweep_keys.clear();
+            typed.sweep_presses = 0;
+            typed.sweep_last = None;
+            typed.other_presses.clear();
+            typed.after_run = 0;
+        }
+    }
+
+    /// Work out which keyboard is under test and what the others say.
+    ///
+    /// The halves of a keyboard and a separate numpad may be keyboards of
+    /// their own, so every one that had a part in the sweep answers for its
+    /// keys. What is typed later on any other (a laptop's, to give a command
+    /// with a key that is dead on the one under test) changes no verdict.
+    fn describe(&self, run: &AutoTest, path: &mut InputPath) {
+        let swept: Vec<&TypedOn> = self.keyboards.iter().filter(|k| k.swept()).collect();
+        // (The first of several with as many. Without a sweep it is the one
+        // the other steps were done on, if any were.)
+        let all = || self.keyboards.iter().rev();
+        let main = swept.iter().rev().copied().max_by_key(|k| k.sweep_presses);
+        let main = main
+            .or_else(|| {
+                all()
+                    .filter(|k| k.in_run())
+                    .max_by_key(|k| k.presses - k.after_run)
+            })
+            .or_else(|| all().max_by_key(|k| k.presses));
+        path.tested = main.map(|k| k.id.clone());
+
+        path.foreign.clear();
+        path.foreign_presses.clear();
+        path.elsewhere.clear();
+        for typed in &self.keyboards {
+            if !swept.is_empty() && !typed.swept() {
+                let answered = |k: &KeyCode| swept.iter().any(|t| t.has(k));
+                let keys = typed.keys.union(&typed.down);
+                path.foreign.extend(keys.filter(|k| !answered(k)));
+                for (key, presses) in &typed.other_presses {
+                    *path.foreign_presses.entry(*key).or_insert(0) += presses;
+                }
+            }
+            let keys = if typed.swept() || run.state() == AutoTestState::Idle {
+                &typed.keys
+            } else {
+                &typed.sweep_keys
+            };
+            let on_main = |k: &KeyCode| main.is_some_and(|main| main.has(k));
+            path.elsewhere.extend(keys.iter().filter(|k| !on_main(k)));
+        }
+        path.elsewhere.sort_unstable_by_key(|k| k.0);
+        path.elsewhere.dedup();
+
+        // Whether the keyboard under test is still there, with all its parts
+        let parts: Vec<&TypedOn> = self
+            .keyboards
             .iter()
-            .flat_map(|(_, keys, _)| keys)
-            .filter(|key| !on_main.iter().any(|(_, keys, _)| keys.contains(key)))
-            .copied()
+            .filter(|k| {
+                main.is_some_and(|main| main.id == k.id)
+                    || (k.swept() && k.sweep_keys.len() >= PART_OF_KEYBOARD)
+            })
             .collect();
-        keys.sort_unstable_by_key(|k| k.0);
-        keys.dedup();
-        keys
+        path.sweep_last_press = parts
+            .iter()
+            .filter_map(|k| k.sweep_last)
+            .max_by_key(|(_, at)| *at);
+        let heard = || parts.iter().map(|k| k.last);
+        let after_sweep = heard().filter(|at| run.sweep_ended().is_some_and(|end| *at > end));
+        path.last_press = after_sweep.min().or_else(|| heard().max());
+        path.after_run = self
+            .keyboards
+            .iter()
+            .filter(|k| k.after_run > 0)
+            .map(|k| KeyboardUse {
+                id: k.id.clone(),
+                presses: k.after_run,
+            })
+            .collect();
     }
 }
 
@@ -788,10 +961,8 @@ impl App {
     fn clear_recorded_input(&mut self) {
         self.total_events = 0;
         self.keyboards.clear();
-        self.typed_on = TypedKeys {
-            since: Some(Instant::now()),
-            ..TypedKeys::default()
-        };
+        let down = self.keyboard_state.pressed_keys();
+        self.typed_on.restart(down, Instant::now());
     }
 
     /// Note which keyboard the keys about to be processed are on (see
@@ -802,6 +973,12 @@ impl App {
                 self.input_path
                     .held_on
                     .insert(source.key, source.keyboard.name.clone());
+                let keyboard = source.keyboard.clone();
+                self.typed_on.down_on.insert(source.key, keyboard);
+            }
+            if source.kind == PressKind::FoundDown {
+                let typed = self.typed_on.on(&source.keyboard, source.at);
+                typed.down.insert(source.key);
             }
             let counts = source.kind != PressKind::FoundDown
                 && self.state == AppState::Running
@@ -809,7 +986,7 @@ impl App {
             if !counts {
                 continue;
             }
-            self.typed_on.add(&source.keyboard, source.key, source.at);
+            self.typed_on.add(source, &self.auto_test);
             match self.keyboards.iter_mut().find(|k| k.id == source.keyboard) {
                 Some(keyboard) => keyboard.presses += 1,
                 None => self.keyboards.push(KeyboardUse {
@@ -831,7 +1008,7 @@ impl App {
         self.total_events += 1;
         self.oem_test.process_event(event);
         if self.auto_test.current_step() == Some(StepKind::Sweep) {
-            self.auto_test.process_event(event);
+            self.auto_test.process_hotkey(event);
         }
     }
 
@@ -842,7 +1019,7 @@ impl App {
         }
         let attached = &self.input_path.attached;
         let mut rows = Vec::new();
-        match main_keyboard(&self.keyboards) {
+        match self.input_path.main_keyboard(&self.keyboards) {
             Some(main) => {
                 rows.push(TestResult::info(
                     "Keyboard",
@@ -1056,17 +1233,12 @@ impl App {
 
     /// Recompute the diagnostic findings now.
     pub fn refresh_findings(&mut self) {
-        let main = main_keyboard(&self.keyboards).map(|k| &k.id);
-        let typed = &self.typed_on;
-        self.input_path.elsewhere = main.map_or(Vec::new(), |main| typed.elsewhere(main));
-        self.input_path.last_press = typed
-            .keyboards
-            .iter()
-            .find(|(id, ..)| Some(id) == main)
-            .map(|(.., last)| *last);
+        self.typed_on
+            .describe(&self.auto_test, &mut self.input_path);
         // What a report interval means depends on the connection
+        let main = self.input_path.main_keyboard(&self.keyboards);
         self.polling_test
-            .set_link(main.map(|id| id.link).unwrap_or_default());
+            .set_link(main.map(|k| k.id.link).unwrap_or_default());
         self.findings = self.auto_test.analyze(&self.analysis_context());
         self.findings_updated = Some(Instant::now());
     }
@@ -1178,7 +1350,13 @@ impl App {
     /// Stop a running automatic diagnostic, keeping what it observed.
     pub fn abort_auto_test(&mut self) {
         if self.auto_test.is_running() {
-            self.auto_test.abort();
+            // A keyboard going away stops the run at once, so if one did it
+            // was not the user who gave up on the keys that are left
+            if self.disconnects.count > 0 {
+                self.auto_test.abort_without_keyboard();
+            } else {
+                self.auto_test.abort();
+            }
             self.apply_auto_step_transition();
             self.refresh_findings();
             self.set_status(format!("Auto test aborted - {AFTER_RUN_HINT}"));
@@ -1343,6 +1521,7 @@ impl App {
     fn reset_current_on_chord_at(&mut self, chord: &[KeyCode], now: Instant) {
         if self.view == AppView::AutoTest {
             self.auto_test.reset();
+            self.typed_on.forget_run();
             self.change_input_source();
             // Restores the stuck-key threshold if a step had relaxed it
             self.apply_auto_step_transition();
@@ -1603,8 +1782,13 @@ impl App {
 
     /// The keyboard and what is assumed about it, for the report.
     fn keyboard_info(&self) -> KeyboardInfo {
-        let mut devices: Vec<DeviceEntry> = self.keyboards.iter().map(DeviceEntry::from).collect();
-        devices.sort_by_key(|d| std::cmp::Reverse(d.presses));
+        let main = self.input_path.main_keyboard(&self.keyboards);
+        let mut used: Vec<&KeyboardUse> = self.keyboards.iter().collect();
+        used.sort_by_key(|k| {
+            let is_main = main.is_some_and(|main| main.id == k.id);
+            (!is_main, std::cmp::Reverse(k.presses))
+        });
+        let devices = used.into_iter().map(DeviceEntry::from).collect();
         KeyboardInfo {
             input_source: self.input_source.name().to_string(),
             devices,
@@ -1642,6 +1826,7 @@ impl App {
             keys: KeyCoverage::new(
                 &self.auto_test,
                 &self.keyboard_state,
+                &self.input_path,
                 &self.findings,
                 bounces.as_deref(),
             ),
@@ -1979,8 +2164,8 @@ impl Default for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keyboard::{KeyCode, KeyEvent, KeyEventType};
-    use crate::tests::KeyboardTest;
+    use crate::keyboard::{main_keyboard, KeyCode, KeyEvent, KeyEventType};
+    use crate::tests::{KeyboardTest, Severity};
     use std::time::Instant;
 
     fn press(key: u16, delta_us: u64) -> KeyEvent {
@@ -3216,5 +3401,594 @@ mod tests {
         app.start_auto_test();
         assert_eq!(app.input_source, InputSource::Evdev);
         assert_eq!(app.input_path.no_raw_input, None);
+    }
+
+    // ------ Which keyboard's presses count ------
+
+    /// Everything on a 60 % keyboard.
+    const SIXTY: [u16; 61] = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 43, 58, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 28, 42, 44, 45, 46, 47, 48, 49,
+        50, 51, 52, 53, 54, 29, 125, 56, 57, 100, 126, 127, 97,
+    ];
+
+    /// An app at the start of the sweep, on an ANSI keyboard, and when.
+    fn sweeping_app() -> (App, Instant) {
+        let mut config = Config::default();
+        config.keyboard.layout = crate::keyboard::LayoutChoice::Ansi;
+        config.keyboard.legends = "us".into();
+        let mut app = App::new(config);
+        app.set_input_source(InputSource::Evdev);
+        app.start_auto_test();
+        let at = Instant::now() + crate::tests::IDLE_DURATION;
+        app.auto_test.tick_at(at);
+        assert_eq!(app.auto_test.current_step(), Some(StepKind::Sweep));
+        (app, at)
+    }
+
+    /// Hold `key` on `keyboard` for a while.
+    fn hold_on(app: &mut App, keyboard: &KeyboardId, key: u16, at: Instant, ms: u64) {
+        app.note_key_sources(&[source_of(keyboard, key, at, PressKind::Pressed)]);
+        app.process_event(&event_at(key, KeyEventType::Press, at));
+        let up = at + Duration::from_millis(ms);
+        app.process_event(&event_at(key, KeyEventType::Release, up));
+    }
+
+    /// Tap the keys, five a second. Returns when the next one would come.
+    fn type_on(app: &mut App, keyboard: &KeyboardId, keys: &[u16], mut at: Instant) -> Instant {
+        for key in keys {
+            at += Duration::from_millis(200);
+            hold_on(app, keyboard, *key, at, 60);
+        }
+        at
+    }
+
+    /// Let the sweep run out, tap a few keys for the hold step, and skip the
+    /// rest. Returns a time after the run.
+    fn end_run(app: &mut App, keyboard: &KeyboardId, at: Instant) -> Instant {
+        let ended = at + Duration::from_secs(300);
+        app.auto_test.tick_at(ended);
+        assert_eq!(app.auto_test.current_step(), Some(StepKind::Hold));
+        type_on(app, keyboard, &[30, 48], ended);
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        app.refresh_findings();
+        ended + Duration::from_secs(60)
+    }
+
+    fn all_but(dead: &[u16]) -> Vec<u16> {
+        SIXTY.into_iter().filter(|k| !dead.contains(k)).collect()
+    }
+
+    /// The findings of `category`, freshly worked out.
+    fn found(app: &mut App, category: &str) -> Vec<Finding> {
+        app.refresh_findings();
+        let findings = app.findings.iter().filter(|f| f.category == category);
+        findings.cloned().collect()
+    }
+
+    fn dead_keys(app: &mut App) -> Vec<KeyCode> {
+        let dead = found(app, "Dead keys");
+        dead.iter().flat_map(|f| f.keys.clone()).collect()
+    }
+
+    fn codes(keys: &[u16]) -> Vec<KeyCode> {
+        keys.iter().map(|k| KeyCode(*k)).collect()
+    }
+
+    #[test]
+    fn a_dead_key_stays_dead_when_it_is_pressed_on_another_keyboard() {
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("AT Translated Set 2 keyboard", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &all_but(&[28, 18, 37]), at);
+        let after = end_run(&mut app, &usb, at);
+        assert_eq!(dead_keys(&mut app), codes(&[18, 37, 28]));
+        let issues = app.issue_count();
+        let before = app.generate_report();
+
+        // The program asks for Enter and E, which this keyboard cannot send
+        let after = type_on(&mut app, &laptop, &[28, 18], after);
+        assert_eq!(dead_keys(&mut app), codes(&[18, 37, 28]));
+        // Held longer than a key that sticks, too
+        hold_on(&mut app, &laptop, 37, after, 5000);
+        let after = after + Duration::from_secs(10);
+        assert_eq!(dead_keys(&mut app), codes(&[18, 37, 28]));
+        assert_eq!(app.issue_count(), issues, "{:?}", app.findings);
+
+        // Nor does the laptop take over by being used more
+        let many: Vec<u16> = SIXTY
+            .into_iter()
+            .chain([71, 72])
+            .cycle()
+            .take(200)
+            .collect();
+        let after = type_on(&mut app, &laptop, &many, after);
+        assert_eq!(dead_keys(&mut app), codes(&[18, 37, 28]));
+        assert_eq!(app.issue_count(), issues, "{:?}", app.findings);
+        let rows = app.dashboard_results();
+        let row = |label: &str| rows.iter().find(|r| r.label == label).unwrap();
+        assert!(row("Keyboard").value.starts_with("Keychron V3"));
+        assert!(row("Also typed on").value.contains("AT Translated"));
+        let report = app.generate_report();
+        assert_eq!(report.keyboard.devices[0].name, "Keychron V3");
+        let keys = |report: &crate::report::SessionReport| {
+            let mut keys = serde_json::to_value(&report.keys).unwrap();
+            // Bounces, holds and presses count for every keyboard
+            for key in keys["per_key"].as_array_mut().unwrap() {
+                *key = key["code"].take();
+            }
+            keys
+        };
+        assert_eq!(keys(&report), keys(&before));
+        assert!(!report.summary.result.contains("no issue"));
+
+        // Pressed again on the keyboard itself, a key was only passed over
+        type_on(&mut app, &usb, &[37], after);
+        assert_eq!(dead_keys(&mut app), codes(&[18, 28]));
+    }
+
+    #[test]
+    fn every_keyboard_that_was_swept_answers_for_its_keys() {
+        // Halves with a receiver each, and a separate numpad
+        let left = keyboard("Left", Link::Usb);
+        let right = keyboard("Right", Link::Usb);
+        let numpad = keyboard("Numpad", Link::Usb);
+        let on_right = |k: &u16| {
+            let columns = [7..=14, 21..=28, 35..=40, 49..=54, 100..=127];
+            columns.iter().any(|c| c.contains(k)) || *k == 43
+        };
+        let (right_keys, left_keys): (Vec<u16>, Vec<u16>) =
+            all_but(&[37, 31]).iter().partition(|k| on_right(k));
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &left, &left_keys, at);
+        let at = type_on(&mut app, &right, &right_keys, at);
+        let pad = [
+            69, 98, 55, 74, 71, 72, 73, 78, 75, 76, 77, 79, 80, 81, 96, 82,
+        ];
+        let at = type_on(&mut app, &numpad, &pad, at);
+        let after = end_run(&mut app, &left, at);
+        assert_eq!(dead_keys(&mut app), codes(&[31, 37, 83]));
+
+        // K, S and the numpad's point were only passed over
+        let after = type_on(&mut app, &right, &[37], after);
+        assert_eq!(dead_keys(&mut app), codes(&[31, 83]));
+        let after = type_on(&mut app, &numpad, &[83], after);
+        assert_eq!(dead_keys(&mut app), codes(&[31]));
+        type_on(&mut app, &left, &[31], after);
+        assert_eq!(dead_keys(&mut app), []);
+        // The user is told which keyboard those came from, as before
+        let two = found(&mut app, "Two keyboards");
+        assert_eq!(two[0].severity, Severity::Warning);
+        assert!(two[0].detail.contains(" S, "), "{two:?}");
+        assert!(two[0].detail.contains("NumpadDot"), "{two:?}");
+    }
+
+    #[test]
+    fn a_key_registers_where_the_input_does_not_name_the_keyboard() {
+        let (mut app, mut at) = sweeping_app();
+        for key in all_but(&[37]) {
+            at += Duration::from_millis(200);
+            app.process_event(&event_at(key, KeyEventType::Press, at));
+            let up = at + Duration::from_millis(60);
+            app.process_event(&event_at(key, KeyEventType::Release, up));
+        }
+        let ended = at + Duration::from_secs(300);
+        app.auto_test.tick_at(ended);
+        let press = |app: &mut App, key, s| {
+            let at = ended + Duration::from_secs(s);
+            app.process_event(&event_at(key, KeyEventType::Press, at));
+            let up = at + Duration::from_millis(60);
+            app.process_event(&event_at(key, KeyEventType::Release, up));
+        };
+        press(&mut app, 30, 1);
+        assert_eq!(dead_keys(&mut app), codes(&[37]));
+        press(&mut app, 37, 2);
+        assert_eq!(dead_keys(&mut app), []);
+    }
+
+    #[test]
+    fn a_command_given_on_another_keyboard_does_not_make_it_the_one_under_test() {
+        // N is dead, so the sweep is skipped with Ctrl+N on the laptop. With
+        // K gone as well, neither may be cleared by typing there.
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &all_but(&[37, 49]), at);
+        type_on(&mut app, &laptop, &[29, 49], at);
+        app.skip_auto_step();
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        let missing = |app: &mut App| {
+            let found = found(app, "Not registered");
+            let found = found.iter().chain(&app.findings).filter(|f| f.is_issue());
+            let mut keys: Vec<KeyCode> = found
+                .filter(|f| ["Not registered", "Dead keys"].contains(&f.category))
+                .flat_map(|f| f.keys.clone())
+                .collect();
+            keys.dedup();
+            keys
+        };
+        assert!(
+            missing(&mut app).contains(&KeyCode(37)),
+            "{:?}",
+            app.findings
+        );
+        type_on(&mut app, &laptop, &[37], at + Duration::from_secs(30));
+        assert!(
+            missing(&mut app).contains(&KeyCode(37)),
+            "{:?}",
+            app.findings
+        );
+        // That the N came from the laptop is said
+        let two = found(&mut app, "Two keyboards");
+        assert_eq!(two.len(), 1, "{:?}", app.findings);
+        assert!(two[0].is_issue() && two[0].detail.contains("N"), "{two:?}");
+    }
+
+    #[test]
+    fn a_jammed_key_is_not_dead_because_another_keyboard_has_it_too() {
+        // K is held down by a crumb before the program starts: seen only as
+        // held on the USB keyboard, then pressed on the laptop
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        app.note_key_sources(&[source_of(&usb, 37, at, PressKind::FoundDown)]);
+        app.process_event(&event_at(37, KeyEventType::Press, at));
+        let at = type_on(&mut app, &usb, &all_but(&[37]), at);
+        let after = end_run(&mut app, &usb, at);
+        assert_eq!(dead_keys(&mut app), []);
+        let pressed = source_of(&laptop, 37, after, PressKind::AlsoHeldElsewhere);
+        app.note_key_sources(&[pressed]);
+        assert_eq!(dead_keys(&mut app), []);
+    }
+
+    #[test]
+    fn using_another_keyboard_after_a_clean_run_is_no_issue() {
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY, at);
+        let after = end_run(&mut app, &usb, at);
+        assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+        // A few commands need no word
+        let after = type_on(&mut app, &laptop, &[15; 9], after);
+        assert!(found(&mut app, "Two keyboards").is_empty());
+        // The checks that go on hear the laptop too, so it is named
+        type_on(&mut app, &laptop, &[15; 100], after);
+        let two = found(&mut app, "Two keyboards");
+        assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+        assert_eq!(two[0].severity, Severity::Info);
+        assert!(two[0].detail.contains("Laptop (109 presses)"), "{two:?}");
+        assert!(two[0].advice.contains("about Keychron V3"), "{two:?}");
+
+        // Used that much during the run, it is one: what each of the two has
+        // got to do with the result is unknown
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY, at);
+        let at = type_on(&mut app, &laptop, &[15; 12], at);
+        let after = end_run(&mut app, &usb, at);
+        type_on(&mut app, &laptop, &[15; 30], after);
+        let two = found(&mut app, "Two keyboards");
+        assert_eq!(two[0].severity, Severity::Warning);
+        assert!(two[0].detail.contains("Laptop (12 presses)"), "{two:?}");
+    }
+
+    #[test]
+    fn a_keyboard_that_comes_back_does_not_turn_its_silence_into_dead_keys() {
+        // It falls silent after 30 keys, and nothing arrives in the steps
+        // that follow. The user is back much later, or the battery changed.
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY[..30], at);
+        let ended = at + Duration::from_secs(300);
+        app.auto_test.tick_at(ended);
+        let mut now = ended;
+        while app.auto_test_running() {
+            now += Duration::from_secs(30);
+            app.auto_test.tick_at(now);
+        }
+        let silent = |app: &mut App| {
+            let connection = found(app, "Connection");
+            assert!(connection.iter().all(|f| f.severity == Severity::Warning));
+            assert_eq!(app.issue_count(), connection.len());
+            assert!(found(app, "Dead keys").is_empty());
+            assert!(connection.iter().all(|f| f.title.contains("in the sweep")));
+            let detail = connection.first().map_or("", |f| f.detail.as_str());
+            detail.split_terminator(", ").count()
+        };
+        let missing = silent(&mut app);
+        assert!(missing > 25, "{missing}");
+        // Enter, and then the keys that are left, one after the other
+        let mut now = type_on(&mut app, &usb, &[28], now + Duration::from_secs(120));
+        assert_eq!(silent(&mut app), missing - 1);
+        for key in &SIXTY[30..] {
+            now = type_on(&mut app, &usb, &[*key], now);
+            assert!(silent(&mut app) < missing);
+        }
+        assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+
+        // Half of the board is dead: the user goes on with the hold step
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY[..30], at);
+        let after = end_run(&mut app, &usb, at);
+        assert!(dead_keys(&mut app).len() > 20, "{:?}", app.findings);
+        // and with the commands
+        type_on(&mut app, &usb, &[2, 15], after);
+        assert!(dead_keys(&mut app).len() > 20, "{:?}", app.findings);
+        assert!(found(&mut app, "Connection").is_empty());
+
+        // The laptop's own keyboard does not show that this one was there
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY[..30], at);
+        end_run(&mut app, &laptop, at);
+        assert_eq!(dead_keys(&mut app), []);
+        assert_eq!(found(&mut app, "Connection").len(), 1);
+    }
+
+    #[test]
+    fn keys_not_reached_when_the_keyboard_went_away_are_not_dead() {
+        let k2 = keyboard("K2", Link::Bluetooth);
+        let stopped = |disconnected: bool| {
+            let (mut app, at) = sweeping_app();
+            type_on(&mut app, &k2, &SIXTY[..56], at);
+            if disconnected {
+                app.keyboard_disconnected("K2");
+            }
+            app.abort_auto_test();
+            app
+        };
+        let not_tested = |app: &mut App| {
+            let keys: Vec<Finding> = found(app, "Not tested");
+            keys.iter().any(|f| f.detail.contains("Space"))
+        };
+        let mut app = stopped(true);
+        let missing = found(&mut app, "Not registered");
+        assert!(!missing.iter().any(Finding::is_issue), "{missing:?}");
+        assert!(not_tested(&mut app), "{:?}", app.findings);
+        assert_eq!(app.issue_count(), 1);
+        assert!(found(&mut app, "Connection")[0].is_issue());
+
+        // Given up by the user, they do nothing; unplugged later or not
+        let mut app = stopped(false);
+        for _ in 0..2 {
+            assert!(!not_tested(&mut app), "{:?}", app.findings);
+            let missing = found(&mut app, "Not registered");
+            assert!(missing[0].is_issue() && missing[0].detail.contains("Space"));
+            app.keyboard_disconnected("K2");
+        }
+    }
+
+    #[test]
+    fn a_keyboard_unplugged_after_the_sweep_does_not_take_its_verdict_back() {
+        // The sweep was skipped with two keys to go, the run stopped later
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let (mut app, at) = sweeping_app();
+        type_on(&mut app, &usb, &all_but(&[37]), at);
+        app.skip_auto_step();
+        assert_eq!(app.auto_test.current_step(), Some(StepKind::Hold));
+        let before = found(&mut app, "Not registered");
+        assert!(before
+            .iter()
+            .any(|f| f.is_issue() && f.detail.contains('K')));
+        app.keyboard_disconnected("Keychron V3");
+        app.abort_auto_test();
+        assert_eq!(found(&mut app, "Not registered"), before);
+    }
+
+    #[test]
+    fn hotkeys_do_not_break_the_silence_of_the_keyboard_and_are_reported() {
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let hotkey = |app: &mut App, key, at| {
+            app.process_hotkey(&event_at(key, KeyEventType::Press, at));
+            app.process_hotkey(&event_at(key, KeyEventType::Release, at));
+        };
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY[..10], at);
+        hotkey(&mut app, 224, at);
+        let at = type_on(&mut app, &usb, &SIXTY[10..30], at);
+        // Brightness is turned up as the sweep is about to end
+        let sweep = StepKind::Sweep.timeout();
+        hotkey(&mut app, 224, at + sweep - Duration::from_secs(5));
+        app.view = AppView::AutoTest;
+        app.auto_test.tick_at(at + sweep * 3);
+        assert_ne!(app.auto_test.current_step(), Some(StepKind::Sweep));
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        assert_eq!(dead_keys(&mut app), []);
+        let silent = found(&mut app, "Connection");
+        assert!(silent[0].title.contains("after A in"), "{silent:?}");
+
+        // They registered, so the report has them, but no numbers for them
+        assert_eq!(found(&mut app, "Other keys")[0].keys, codes(&[224]));
+        let report = app.generate_report();
+        let other: Vec<u16> = report.keys.other.iter().map(|k| k.code).collect();
+        assert_eq!(other, [224]);
+        assert_eq!(app.keyboard_state.total_events(), 60);
+        assert!(report.to_text().contains("BrightnessDown"));
+    }
+
+    /// The Copilot key, pressed on `keyboard`.
+    fn copilot_on(app: &mut App, keyboard: &KeyboardId, at: Instant) {
+        let ms = |ms| at + Duration::from_millis(ms);
+        for (key, after) in [(125, 0), (42, 2), (193, 4)] {
+            app.note_key_sources(&[source_of(keyboard, key, ms(after), PressKind::Pressed)]);
+            app.process_event(&event_at(key, KeyEventType::Press, ms(after)));
+        }
+        for (key, after) in [(193, 90), (42, 92), (125, 94)] {
+            app.process_event(&event_at(key, KeyEventType::Release, ms(after)));
+        }
+    }
+
+    #[test]
+    fn a_shift_known_from_the_copilot_key_is_not_cleared_on_another_keyboard() {
+        let laptop = keyboard("Laptop", Link::Internal);
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let in_doubt = |app: &mut App| {
+            app.refresh_findings();
+            let mut issues = app.findings.iter().filter(|f| f.is_issue());
+            issues.any(|f| f.keys.contains(&KeyCode(42)))
+        };
+        // Left Shift is dead. The Copilot key is pressed in the sweep, or
+        // only after it.
+        for in_sweep in [true, false] {
+            let (mut app, mut at) = sweeping_app();
+            if in_sweep {
+                copilot_on(&mut app, &laptop, at + Duration::from_millis(100));
+                at += Duration::from_secs(1);
+            }
+            let at = type_on(&mut app, &laptop, &all_but(&[42]), at);
+            let after = end_run(&mut app, &laptop, at);
+            assert!(in_doubt(&mut app), "{:?}", app.findings);
+            copilot_on(&mut app, &laptop, after);
+            let after = after + Duration::from_secs(1);
+            assert!(in_doubt(&mut app), "{:?}", app.findings);
+            let after = type_on(&mut app, &usb, &[42, 42], after);
+            assert!(in_doubt(&mut app), "{:?}", app.findings);
+            // Pressed by itself on the laptop, it works
+            type_on(&mut app, &laptop, &[42], after);
+            assert!(!in_doubt(&mut app), "{:?}", app.findings);
+            assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+        }
+    }
+
+    #[test]
+    fn a_run_that_heard_only_commands_is_about_no_keyboard() {
+        let laptop = keyboard("Laptop", Link::Internal);
+        let k2 = keyboard("K2", Link::Bluetooth);
+        // Stopped with Ctrl+C in the idle check, and with Ctrl+N at each step
+        for skipped in [false, true] {
+            let mut app = evdev_app();
+            app.start_auto_test();
+            let mut at = Instant::now();
+            if skipped {
+                while app.auto_test_running() {
+                    at = type_on(&mut app, &laptop, &[29, 49], at);
+                    app.skip_auto_step();
+                }
+            } else {
+                at = type_on(&mut app, &laptop, &[29, 46], at);
+                app.abort_auto_test();
+            }
+            // Then the other keyboard is tried by hand
+            type_on(&mut app, &k2, &SIXTY, at);
+            assert!(found(&mut app, "Two keyboards").is_empty());
+            assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+            let report = app.generate_report();
+            assert_eq!(report.keyboard.devices[0].name, "K2");
+        }
+        // With the steps after the sweep done on it, it is the one under test
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &k2, &[29, 49], at);
+        app.skip_auto_step();
+        let at = type_on(&mut app, &k2, &[30, 48, 16, 17, 18, 57], at);
+        while app.auto_test_running() {
+            app.skip_auto_step();
+        }
+        type_on(&mut app, &laptop, &all_but(&[29, 49]), at);
+        let two = found(&mut app, "Two keyboards");
+        assert_eq!(app.issue_count(), 0, "{:?}", app.findings);
+        assert!(two[0].advice.contains("is about K2"), "{two:?}");
+    }
+
+    #[test]
+    fn a_few_keys_tried_on_another_keyboard_do_not_break_the_silence() {
+        // The keyboard loses its power after 30 keys. The user tries a few
+        // on the laptop, and does the other steps there.
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &SIXTY[..30], at);
+        let at = at + Duration::from_secs(60);
+        let at = type_on(&mut app, &laptop, &[57, 28, 30], at);
+        end_run(&mut app, &laptop, at);
+        assert_eq!(dead_keys(&mut app), []);
+        let silent = found(&mut app, "Connection");
+        assert!(
+            silent[0].title.contains("from Keychron V3 after A in"),
+            "{silent:?}"
+        );
+        assert_eq!(found(&mut app, "Two keyboards").len(), 1);
+
+        // The other half of a keyboard is no such trial: seven keys that are
+        // missing on it did not fall silent
+        let right = [
+            9, 10, 11, 12, 13, 14, 23, 24, 25, 26, 27, 37, 38, 39, 40, 43, 28, 51, 52, 53, 54, 100,
+            126, 127, 97,
+        ];
+        let dead = [8, 21, 22, 35, 36, 49, 50];
+        let left = all_but(&[&right[..], &dead].concat());
+        let half = keyboard("Right half", Link::Usb);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &usb, &left, at);
+        let at = type_on(&mut app, &half, &right, at);
+        let ended = at + Duration::from_secs(300);
+        app.auto_test.tick_at(ended);
+        type_on(&mut app, &half, &[38], ended);
+        assert_eq!(dead_keys(&mut app).len(), dead.len(), "{:?}", app.findings);
+    }
+
+    #[test]
+    fn a_key_that_came_loose_is_not_dead_because_another_keyboard_has_it_too() {
+        // K is down when the run starts, comes up in it and is not pressed
+        // again: held long, not dead
+        let usb = keyboard("Keychron V3", Link::Usb);
+        let laptop = keyboard("Laptop", Link::Internal);
+        for jammed_on in [&usb, &laptop] {
+            let mut app = evdev_app();
+            let down = Instant::now();
+            app.note_key_sources(&[source_of(jammed_on, 37, down, PressKind::FoundDown)]);
+            app.process_event(&event_at(37, KeyEventType::Press, down));
+            app.start_auto_test();
+            let at = Instant::now() + crate::tests::IDLE_DURATION;
+            app.auto_test.tick_at(at);
+            let at = type_on(&mut app, &usb, &all_but(&[37]), at);
+            app.process_event(&event_at(37, KeyEventType::Release, at));
+            let after = end_run(&mut app, &usb, at);
+            // Held down on the laptop, it says nothing about the other one
+            let dead = if jammed_on == &usb {
+                vec![]
+            } else {
+                codes(&[37])
+            };
+            assert_eq!(dead_keys(&mut app), dead, "{:?}", app.findings);
+            type_on(&mut app, &laptop, &[37], after);
+            assert_eq!(dead_keys(&mut app), dead, "{:?}", app.findings);
+        }
+    }
+
+    #[test]
+    fn a_missing_key_pressed_on_another_keyboard_is_explained() {
+        // K was passed over. The same keyboard has another name on its cable.
+        let radio = keyboard("K3", Link::Bluetooth);
+        let cable = keyboard("Keychron K3", Link::Usb);
+        let (mut app, at) = sweeping_app();
+        let at = type_on(&mut app, &radio, &all_but(&[37]), at);
+        let after = end_run(&mut app, &radio, at);
+        let after = type_on(&mut app, &cable, &[30], after);
+        assert!(found(&mut app, "Two keyboards").is_empty());
+        type_on(&mut app, &cable, &[37], after);
+        assert_eq!(dead_keys(&mut app), codes(&[37]));
+        let two = found(&mut app, "Two keyboards");
+        assert_eq!(two[0].severity, Severity::Info);
+        assert!(two[0].detail.ends_with("only there: K."), "{two:?}");
+        assert!(two[0].advice.contains("connected another way"), "{two:?}");
+    }
+
+    #[test]
+    fn a_disconnect_does_not_say_that_the_missing_keys_were_not_pressed() {
+        let k2 = keyboard("K2", Link::Bluetooth);
+        let (mut app, at) = sweeping_app();
+        type_on(&mut app, &k2, &all_but(&[37]), at);
+        app.keyboard_disconnected("K2");
+        app.abort_auto_test();
+        let missing = found(&mut app, "Not tested");
+        let missing = missing.iter().find(|f| f.keys == codes(&[37])).unwrap();
+        assert!(!missing.title.contains("not pressed"), "{missing:?}");
+        assert!(missing.advice.contains("though you pressed it, is dead"));
     }
 }

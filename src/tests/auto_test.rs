@@ -44,7 +44,7 @@ use crate::keyboard::coverage::{
 };
 use crate::keyboard::layout::KeyboardLayout;
 use crate::keyboard::{
-    is_other_script, key_name, keymap, main_keyboard, InputPath, KeyCode, KeyEvent, KeyEventType,
+    is_other_script, key_name, keymap, InputPath, KeyCode, KeyEvent, KeyEventType, KeyboardId,
     KeyboardState, KeyboardUse, Legend, Link, NoRawInput, TerminalKeys, TerminalKind,
 };
 use crate::tests::virtual_detect::DiagnosticResult;
@@ -437,6 +437,10 @@ pub struct AutoTest {
     /// How often each was pressed, not counting presses that came from
     /// another key sending a shortcut
     sweep_presses: HashMap<KeyCode, u32>,
+    /// The same for presses outside the sweep, after the run too
+    other_presses: HashMap<KeyCode, u32>,
+    /// Keys that another key pressed by sending a shortcut
+    chord_keys: HashSet<KeyCode>,
     /// Finds the keys that send a shortcut, such as the Copilot key
     chords: ChordDetector,
     /// The shortcuts such keys sent during the sweep
@@ -449,8 +453,10 @@ pub struct AutoTest {
     sweep_last_press: Option<(KeyCode, Instant)>,
     /// When the sweep ended
     sweep_ended: Option<Instant>,
-    /// The latest key press of the run
+    /// The latest key press of the run, or the first after the sweep
     last_press: Option<Instant>,
+    /// The run was stopped in the sweep because a keyboard went away
+    keyboard_gone: bool,
     /// Keys down in the sweep, and since when
     sweep_down: HashMap<KeyCode, Instant>,
     /// How long keys were down when tapped in the sweep
@@ -502,6 +508,8 @@ impl AutoTest {
             expected_keys: Vec::new(),
             seen_keys: HashSet::new(),
             sweep_presses: HashMap::new(),
+            other_presses: HashMap::new(),
+            chord_keys: HashSet::new(),
             chords: ChordDetector::new(),
             sweep_chords: Vec::new(),
             releases_seen: false,
@@ -509,6 +517,7 @@ impl AutoTest {
             sweep_last_press: None,
             sweep_ended: None,
             last_press: None,
+            keyboard_gone: false,
             sweep_down: HashMap::new(),
             sweep_taps: HashMap::new(),
             press_times: HashMap::new(),
@@ -750,6 +759,18 @@ impl AutoTest {
         self.finished_at
     }
 
+    /// When the sweep ran its course or was skipped (None before that, and
+    /// when the run was stopped in it).
+    pub fn sweep_ended(&self) -> Option<Instant> {
+        self.sweep_ended
+    }
+
+    /// Whether a key pressed at `at` that arrives now is part of the sweep.
+    pub fn sweeping_at(&self, at: Instant) -> bool {
+        self.current_step() == Some(StepKind::Sweep)
+            && self.step_started.is_some_and(|start| at >= start)
+    }
+
     /// Time spent in the current step.
     pub fn step_elapsed(&self) -> Duration {
         self.step_started.map(|t| t.elapsed()).unwrap_or_default()
@@ -963,6 +984,13 @@ impl AutoTest {
         }
     }
 
+    /// [`AutoTest::abort`] because the keyboard went away: the keys that are
+    /// missing in the sweep were not reached, rather than given up on.
+    pub fn abort_without_keyboard(&mut self) {
+        self.keyboard_gone = self.current_step() == Some(StepKind::Sweep);
+        self.abort();
+    }
+
     /// Skip the current step.
     pub fn skip_step(&mut self) {
         self.skip_step_at(Instant::now());
@@ -997,6 +1025,8 @@ impl AutoTest {
         self.idle_pressed.clear();
         self.seen_keys.clear();
         self.sweep_presses.clear();
+        self.other_presses.clear();
+        self.chord_keys.clear();
         self.chords.reset();
         self.sweep_chords.clear();
         // Which sections the keyboard has is worked out anew
@@ -1006,6 +1036,7 @@ impl AutoTest {
         self.sweep_last_press = None;
         self.sweep_ended = None;
         self.last_press = None;
+        self.keyboard_gone = false;
         self.sweep_down.clear();
         self.sweep_taps.clear();
         self.press_times.clear();
@@ -1141,18 +1172,32 @@ impl AutoTest {
         }
     }
 
-    /// Feed a key event. Only does something while a step is running.
+    /// Feed a hotkey of a device that has nothing else (see
+    /// `App::process_hotkey`): it registered, but that does not show that the
+    /// keyboard under test still sends anything.
+    pub fn process_hotkey(&mut self, event: &KeyEvent) {
+        let heard = (self.sweep_last_press, self.last_press);
+        self.process_event(event);
+        (self.sweep_last_press, self.last_press) = heard;
+    }
+
+    /// Feed a key event. Outside of a running step it only shows that the
+    /// key works.
     pub fn process_event(&mut self, event: &KeyEvent) {
-        let Some(step) = self.current_step() else {
-            return;
-        };
         // Evdev events carry kernel timestamps (CLOCK_MONOTONIC, the clock
         // behind `Instant`). The evdev copy of the keystroke that started the
         // test is read only after the terminal delivered it, so it predates
         // the start and is not part of the run.
-        if self.started_at.is_some_and(|start| event.timestamp < start) {
+        if self.started_at.is_none_or(|start| event.timestamp < start) {
             return;
         }
+        let step = self.current_step();
+        if step != Some(StepKind::Sweep) {
+            self.count_press(event);
+        }
+        let Some(step) = step else {
+            return;
+        };
 
         // (Switch chatter is judged by HoldReleaseTest, which sees the same
         // events and leaves out keys whose releases come from the driver.)
@@ -1171,7 +1216,10 @@ impl AutoTest {
             return;
         }
         if event.event_type == KeyEventType::Press {
-            self.last_press = Some(event.timestamp);
+            let ended = self.sweep_ended;
+            if ended.is_none_or(|ended| self.last_press <= Some(ended)) {
+                self.last_press = Some(event.timestamp);
+            }
             if step == StepKind::Sweep {
                 self.sweep_last_press = Some((event.key, event.timestamp));
             }
@@ -1199,25 +1247,46 @@ impl AutoTest {
                     // The key may show that the keyboard has its section
                     self.filter_expected_keys();
                 }
-                let chord = match event.event_type {
-                    KeyEventType::Press => {
-                        *self.sweep_presses.entry(event.key).or_insert(0) += 1;
-                        self.chords.press(event.key, event.timestamp)
-                    }
-                    KeyEventType::Release if self.input_source.has_precise_timestamps() => {
-                        self.chords.release(event.key, event.timestamp)
-                    }
-                    KeyEventType::Release => None,
-                };
-                if let Some(chord) = chord {
-                    self.discount_chord(chord);
-                }
+                self.count_press(event);
             }
             StepKind::Hold => self.record_hold(event),
             StepKind::Rollover => self.record_rollover(event),
             StepKind::RapidTap => {
                 if event.event_type == KeyEventType::Press {
                     self.record_tap(event.key, event.timestamp);
+                }
+            }
+        }
+    }
+
+    /// Count a press, unless it came from another key sending a shortcut.
+    fn count_press(&mut self, event: &KeyEvent) {
+        let sweeping = self.current_step() == Some(StepKind::Sweep);
+        let chord = match event.event_type {
+            KeyEventType::Press => {
+                let presses = if sweeping {
+                    &mut self.sweep_presses
+                } else {
+                    &mut self.other_presses
+                };
+                *presses.entry(event.key).or_insert(0) += 1;
+                self.chords.press(event.key, event.timestamp)
+            }
+            KeyEventType::Release if self.input_source.has_precise_timestamps() => {
+                self.chords.release(event.key, event.timestamp)
+            }
+            KeyEventType::Release => None,
+        };
+        let Some(chord) = chord else {
+            return;
+        };
+        self.chord_keys.extend(chord.keys());
+        if sweeping {
+            self.discount_chord(chord);
+        } else {
+            for key in chord.keys() {
+                if let Some(presses) = self.other_presses.get_mut(key) {
+                    *presses = presses.saturating_sub(1);
                 }
             }
         }
@@ -1241,24 +1310,57 @@ impl AutoTest {
         }
     }
 
-    /// Keys the sweep expects that arrived only as part of a shortcut that
-    /// another key sent: they may not work themselves.
-    fn keys_only_in_chords(&self) -> Vec<KeyCode> {
+    /// Whether every press of `key` since the run started came as part of a
+    /// shortcut that another key sent, or from a keyboard that is not under
+    /// test.
+    fn only_in_chords(&self, key: KeyCode, input: &InputPath) -> bool {
+        let count = |presses: &HashMap<KeyCode, u32>| presses.get(&key).copied().unwrap_or(0);
+        self.chord_keys.contains(&key)
+            && count(&self.sweep_presses) == 0
+            && count(&self.other_presses) <= count(&input.foreign_presses)
+    }
+
+    /// Keys the sweep expects that arrived in it only as part of a shortcut
+    /// that another key sent, and never by themselves since: they may not
+    /// work.
+    fn keys_only_in_chords(&self, input: &InputPath) -> Vec<KeyCode> {
         self.expected_keys
             .iter()
             .copied()
-            .filter(|k| self.sweep_presses.get(k) == Some(&0))
+            .filter(|k| self.sweep_presses.contains_key(k) && self.only_in_chords(*k, input))
             .collect()
+    }
+
+    /// The keys that were pressed, as far as that shows that they work: not
+    /// those another key sent as part of a shortcut, nor those that were
+    /// only pressed on a keyboard that is not under test.
+    pub fn working_keys(&self, state: &KeyboardState, input: &InputPath) -> HashSet<KeyCode> {
+        state
+            .all_keys()
+            .filter(|(_, state)| state.press_count > 0)
+            .map(|(key, _)| *key)
+            .filter(|key| self.vouched_for(*key, input))
+            .collect()
+    }
+
+    /// Whether the presses of `key` say something about it. (F23 always
+    /// comes in a shortcut, that of the Copilot key.)
+    fn vouched_for(&self, key: KeyCode, input: &InputPath) -> bool {
+        !input.foreign.contains(&key)
+            && (key == keymap::KEY_F23 || !self.only_in_chords(key, input))
     }
 
     /// Keys pressed in the sweep that are none of those it checks: media and
     /// macro keys, or a section the chosen keyboard size does not have.
     fn other_keys(&self) -> Vec<KeyCode> {
-        self.seen_keys
+        let mut keys: Vec<KeyCode> = self
+            .seen_keys
             .iter()
             .copied()
             .filter(|k| !self.plan.iter().any(|s| s.keys.contains(k)))
-            .collect()
+            .collect();
+        keys.sort_by_key(|k| reading_order(*k));
+        keys
     }
 
     /// Note how long a key was down when tapped in the sweep.
@@ -1375,15 +1477,18 @@ impl AutoTest {
         )
     }
 
-    /// The silence the sweep ended in, if it did. `heard` is when a key was
-    /// last pressed on the keyboard under test, if that is known.
-    fn silence_at_sweep_end(&self, heard: Option<Instant>) -> Option<Silence> {
-        let (after, at) = self.sweep_last_press?;
+    /// The silence the sweep ended in, if it did. What was typed on a
+    /// keyboard that had no part in the sweep does not break it, as far as
+    /// `input` tells the keyboards apart.
+    fn silence_at_sweep_end(&self, input: &InputPath) -> Option<Silence> {
+        let last = self.sweep_last_press;
+        let (after, at) = input.sweep_last_press.or(last)?;
         let ended = self.sweep_ended?;
-        let heard = heard.or(self.last_press);
+        let heard = input.last_press.or(self.last_press);
         (ended.saturating_duration_since(at) >= SWEEP_SILENCE).then(|| Silence {
             after,
-            broken: heard.is_some_and(|t| t > ended),
+            broken: heard.is_some_and(|t| t > ended && t <= ended + SWEEP_SILENCE),
+            others_heard: last.is_some_and(|(_, latest)| latest > at),
         })
     }
 
@@ -1399,26 +1504,29 @@ impl AutoTest {
     pub fn analyze(&self, ctx: &AnalysisContext<'_>) -> Vec<Finding> {
         let mut findings = Vec::new();
         let releases = self.input_source.has_release_events();
-        let link = main_keyboard(ctx.keyboards)
-            .map(|k| k.id.link)
-            .unwrap_or_default();
+        let main = ctx.input.main_keyboard(ctx.keyboards);
+        let link = main.map(|k| k.id.link).unwrap_or_default();
 
         // --- Connection ---------------------------------------------------
         findings.extend(disconnect_finding(
             ctx.keyboard_disconnects,
             ctx.disconnected_devices,
         ));
-        let main = main_keyboard(ctx.keyboards);
         findings.extend(input_path_finding(self.input_source, main, ctx.input));
-        if self.state != AutoTestState::Idle {
-            let elsewhere: Vec<KeyCode> = ctx
-                .input
-                .elsewhere
-                .iter()
-                .copied()
-                .filter(|k| self.seen_keys.contains(k))
-                .collect();
-            findings.extend(two_keyboards_finding(ctx.keyboards, &elsewhere));
+        if let Some(main) = main.filter(|_| self.state != AutoTestState::Idle) {
+            // Keys that registered, or that do not count as missing any more
+            let mut elsewhere = ctx.input.elsewhere.clone();
+            elsewhere.retain(|k| self.seen_keys.contains(k) || self.expected_keys.contains(k));
+            // Keys that did not register, and why pressing them did not help
+            let mut foreign: Vec<KeyCode> = ctx.input.foreign.iter().copied().collect();
+            foreign.retain(|k| {
+                self.sweep_ended.is_some()
+                    && self.expected_keys.contains(k)
+                    && !self.seen_keys.contains(k)
+                    && ctx.input.foreign_presses.contains_key(k)
+            });
+            foreign.sort_by_key(|k| reading_order(*k));
+            findings.extend(two_keyboards_finding(main, ctx, &elsewhere, &foreign));
         }
 
         // --- Input source limitations -------------------------------------
@@ -1491,39 +1599,41 @@ impl AutoTest {
             // it is a stuck key or a long hold, not dead. Neither is a key
             // passed over in the sweep that registered in a later step, or
             // when the user tried it again after the run.
-            let mut registered: HashSet<KeyCode> = ctx
+            let held_down: HashSet<KeyCode> = ctx
                 .stickiness
                 .flagged_keys()
                 .into_iter()
                 .map(|(k, _, _)| k)
-                .chain(
-                    ctx.keyboard_state
-                        .all_keys()
-                        .filter(|(_, state)| state.press_count > 0)
-                        .map(|(k, _)| *k),
-                )
+                .filter(|k| self.vouched_for(*k, ctx.input))
                 .collect();
+            let mut registered = self.working_keys(ctx.keyboard_state, ctx.input);
+            registered.extend(&held_down);
             let coverage = self.coverage();
             let other_keys = self.other_keys();
             if !other_keys.is_empty() {
-                findings.push(Finding::new(
-                    Severity::Info,
-                    "Other keys",
-                    format!("{} more key(s) registered in the sweep", other_keys.len()),
-                    format!("Keys: {}", key_list(other_keys.iter().copied())),
-                    "",
-                ));
+                findings.push(
+                    Finding::new(
+                        Severity::Info,
+                        "Other keys",
+                        format!("{} more key(s) registered in the sweep", other_keys.len()),
+                        format!("Keys: {}", key_list(other_keys.iter().copied())),
+                        "",
+                    )
+                    .about(other_keys.iter().copied()),
+                );
             }
-            findings.extend(shortcut_key_finding(&self.sweep_chords));
+            // These did not register themselves, but they are not dead for
+            // certain either
+            let mut borrowed = Vec::new();
             if self.input_source == InputSource::Evdev {
-                // These did not register themselves, but they are not dead
-                // for certain either
-                let borrowed = self.keys_only_in_chords();
+                borrowed = self.keys_only_in_chords(ctx.input);
                 registered.extend(&borrowed);
-                let judged = !matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted)
-                    || coverage.iter().any(|c| c.swept());
-                findings.extend(borrowed_keys_finding(borrowed, &self.sweep_chords, judged));
             }
+            findings.extend(shortcut_key_findings(&self.sweep_chords, &borrowed));
+            let judged = !self.keyboard_gone
+                && (!matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted)
+                    || coverage.iter().any(|c| c.swept()));
+            findings.extend(borrowed_keys_finding(borrowed, &self.sweep_chords, judged));
             // Where all that arrived is characters of an unknown layout, the
             // keys do work, and the finding on that says all there is to say
             let untraced = self.untraced_finding();
@@ -1537,7 +1647,13 @@ impl AutoTest {
                     layout_known: self.terminal_keys.layout_known(),
                     input: ctx.input,
                     main,
-                    silence: self.silence_at_sweep_end(ctx.input.last_press),
+                    // Too many keys missing at once, and nothing since: not
+                    // that many switches. (Keys pressed later do not make it
+                    // a few.)
+                    silence: self
+                        .silence_at_sweep_end(ctx.input)
+                        .filter(|_| !few_missing(&coverage, &held_down)),
+                    keyboard_gone: self.keyboard_gone,
                 }));
             }
             // Pressing the key would have corrected the guess; a dead one
@@ -1584,6 +1700,15 @@ impl AutoTest {
         }
         findings.extend(self.untraced_finding());
 
+        // Keys that came up slowly each time, however slowly: the worse the
+        // spring, the less it is a long hold. (One that is down now is stuck.)
+        let mut slow = match self.outcome_of(StepKind::Sweep) {
+            Some(_) => self.slow_releases(),
+            None => Vec::new(),
+        };
+        let stuck = ctx.stickiness.stuck_keys();
+        slow.retain(|(k, _)| !stuck.iter().any(|(s, _)| s == k));
+
         // --- Stuck keys (continuous) --------------------------------------
         // Only a key that is *still* down past the threshold is stuck; one
         // that was held long and then released is a normal long hold. The
@@ -1593,8 +1718,6 @@ impl AutoTest {
         // sweep key held into the next step, the Ctrl of Ctrl+C.)
         if releases {
             let threshold = ctx.stickiness.threshold();
-            // Longest first
-            let stuck = ctx.stickiness.stuck_keys();
             let holding_on_purpose = matches!(
                 self.current_step(),
                 Some(StepKind::Hold | StepKind::Rollover)
@@ -1629,12 +1752,14 @@ impl AutoTest {
                 );
             }
             // Holds that ended in a release (a key that is down again now is
-            // judged above, not listed twice)
+            // judged above, not listed twice, and one that is slow to come up
+            // below)
             let mut long_holds: Vec<(KeyCode, Duration, u32)> = ctx
                 .stickiness
                 .long_holds()
                 .into_iter()
                 .filter(|(k, _, _)| !stuck.iter().any(|(s, _)| s == k))
+                .filter(|(k, _, _)| !slow.iter().any(|(s, _)| s == k))
                 .collect();
             if !long_holds.is_empty() {
                 long_holds.sort_by_key(|(k, longest, _)| (std::cmp::Reverse(*longest), k.0));
@@ -1668,17 +1793,7 @@ impl AutoTest {
         }
 
         // --- Sweep step: keys slow to come up -------------------------------
-        if self.step_was_run(StepKind::Sweep) {
-            let held_long: Vec<KeyCode> = ctx
-                .stickiness
-                .flagged_keys()
-                .into_iter()
-                .map(|(k, _, _)| k)
-                .collect();
-            let mut slow = self.slow_releases();
-            slow.retain(|(k, _)| !held_long.contains(k));
-            findings.extend(slow_release_finding(&slow));
-        }
+        findings.extend(slow_release_finding(&slow));
 
         // --- Bounce / chatter (continuous) --------------------------------
         // Both need kernel timestamps: a terminal stamps events when the app
@@ -2074,7 +2189,8 @@ impl AutoTest {
         }
         let heard = self
             .step_started
-            .max(self.sweep_last_press.map(|(_, at)| at));
+            .max(self.sweep_last_press.map(|(_, at)| at))
+            .max(self.sweep_progress_at);
         let quiet = heard.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
         if quiet >= QUIET_HINT && !few_missing(&self.coverage(), &HashSet::new()) {
             rows.push(TestResult::warning(
@@ -2083,6 +2199,13 @@ impl AutoTest {
                     "for {}s - if you are pressing keys, check the keyboard's cable or battery",
                     quiet.as_secs()
                 ),
+            ));
+        }
+        let together = self.keys_only_in_chords(&InputPath::default());
+        if !together.is_empty() {
+            rows.push(TestResult::info(
+                "Arrived together",
+                format!("{}: press each by itself", key_list(together.into_iter())),
             ));
         }
         if let Some((key, taps)) = self.slow_releases().first() {
@@ -2383,8 +2506,10 @@ struct Sweep<'a> {
     input: &'a InputPath,
     /// The keyboard under test, if known
     main: Option<&'a KeyboardUse>,
-    /// How the sweep ended
+    /// How the sweep ended, if many keys were missing
     silence: Option<Silence>,
+    /// The sweep was stopped because a keyboard went away
+    keyboard_gone: bool,
 }
 
 /// Findings on the sweep: keys that never registered, and what was checked.
@@ -2406,6 +2531,7 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         input,
         main,
         silence,
+        keyboard_gone,
     } = sweep;
     let mut findings = Vec::new();
     let cut_short = matches!(outcome, StepOutcome::Skipped | StepOutcome::Aborted);
@@ -2468,12 +2594,8 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         });
         return findings;
     }
-    // Too many keys at once, and nothing since: not that many switches
-    let silence = silence.filter(|_| {
-        source == InputSource::Evdev
-            && outcome == StepOutcome::TimedOut
-            && !few_missing(coverage, registered)
-    });
+    let silence =
+        silence.filter(|_| source == InputSource::Evdev && outcome == StepOutcome::TimedOut);
     let link = main.map_or(Link::Unknown, |k| k.id.link);
     if let Some(silence) = silence.filter(|s| !s.broken) {
         let missing: Vec<KeyCode> = coverage
@@ -2481,7 +2603,9 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
             .filter(|c| c.expected || c.verified > 0)
             .flat_map(|c| alive(&c.required))
             .collect();
-        findings.push(went_silent_finding(silence.after, &missing, link));
+        if !missing.is_empty() {
+            findings.push(went_silent_finding(&silence, &missing, main));
+        }
         findings.push(coverage_finding(coverage, verified));
         return findings;
     }
@@ -2495,9 +2619,10 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
         if section.swept() {
             // Stopped with a few keys to go, the user has most likely gone
             // through the section and found that those do nothing. With many
-            // to go they had just not come to them.
+            // to go they had just not come to them, nor when the keyboard
+            // went away.
             let few = required.len() <= (section.checkable / 10).max(2);
-            if cut_short && !few {
+            if cut_short && (!few || keyboard_gone) {
                 not_reached.extend(required);
             } else {
                 dead.extend(required);
@@ -2601,14 +2726,28 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
     }
 
     if !not_reached.is_empty() {
+        let n = not_reached.len();
+        // (Whether the user had come to them nobody knows)
+        let (title, advice) = if keyboard_gone {
+            (
+                format!("{n} key(s) had not registered when the keyboard went away"),
+                "Run the auto test again and press every key once. One that is missing then \
+                 too, though you pressed it, is dead.",
+            )
+        } else {
+            (
+                format!("{n} key(s) were not pressed in the sweep"),
+                "The sweep was stopped before they were checked. Run the auto test again \
+                 and press every key once.",
+            )
+        };
         findings.push(
             Finding::new(
                 Severity::Info,
                 "Not tested",
-                format!("{} key(s) were not pressed in the sweep", not_reached.len()),
+                title,
                 format!("Keys: {}", key_list(not_reached.iter().copied())),
-                "The sweep was stopped before they were checked. Run the auto test again \
-                 and press every key once.",
+                advice,
             )
             .about(not_reached),
         );
@@ -2622,8 +2761,12 @@ fn sweep_findings(sweep: &Sweep) -> Vec<Finding> {
 struct Silence {
     /// The last key that arrived
     after: KeyCode,
-    /// Keys arrived again after the sweep
+    /// Keys arrived again right after the sweep: the user was there, and so
+    /// was the keyboard. Later the user may have come back to it, or it to
+    /// the user.
     broken: bool,
+    /// Keys arrived from another keyboard after that one
+    others_heard: bool,
 }
 
 /// Whether so few keys are missing that the switches are the likely reason.
@@ -2639,8 +2782,16 @@ fn few_missing(coverage: &[SectionCoverage], held_down: &HashSet<KeyCode>) -> bo
 /// The keyboard fell silent in the middle of the sweep: an empty battery, a
 /// lost radio link (a receiver stays connected without its keyboard) or a
 /// cable, as far as anyone can tell from here. Many keys are `missing`.
-fn went_silent_finding(after: KeyCode, missing: &[KeyCode], link: Link) -> Finding {
-    let advice = match link {
+fn went_silent_finding(
+    silence: &Silence,
+    missing: &[KeyCode],
+    main: Option<&KeyboardUse>,
+) -> Finding {
+    let from = match main.filter(|_| silence.others_heard) {
+        Some(main) => format!(" from {}", main.id.name),
+        None => String::new(),
+    };
+    let advice = match main.map_or(Link::Unknown, |k| k.id.link) {
         Link::Bluetooth | Link::Receiver => {
             "charge the keyboard or change its batteries, bring it closer, or connect its \
              cable"
@@ -2655,8 +2806,8 @@ fn went_silent_finding(after: KeyCode, missing: &[KeyCode], link: Link) -> Findi
         Severity::Warning,
         "Connection",
         format!(
-            "No key arrived after {}, with {} still to check",
-            key_name(after),
+            "No key arrived{from} after {} in the sweep, with {} still to check",
+            key_name(silence.after),
             missing.len()
         ),
         format!("Not checked: {}", key_list(missing.iter().copied())),
@@ -2725,24 +2876,43 @@ fn dead_key_finding(outcome: StepOutcome, keys: Vec<KeyCode>, doubt: Option<Doub
     finding.about(keys)
 }
 
-/// The keys that send a shortcut instead of a code of their own.
-fn shortcut_key_finding(chords: &[Chord]) -> Option<Finding> {
-    if chords.is_empty() {
-        return None;
+/// The keys that send a shortcut instead of a code of their own, and the
+/// shortcuts that may have come from such a key (unless the finding on the
+/// `borrowed` keys names them).
+fn shortcut_key_findings(chords: &[Chord], borrowed: &[KeyCode]) -> Vec<Finding> {
+    let (keys, unclear): (Vec<&Chord>, Vec<&Chord>) = chords.iter().partition(|c| c.is_one_key());
+    let mut findings = Vec::new();
+    if !keys.is_empty() {
+        let names: Vec<String> = keys.iter().map(|c| c.name()).collect();
+        findings.push(Finding::new(
+            Severity::Info,
+            "Special keys",
+            format!("{} key(s) that send a shortcut registered", keys.len()),
+            names.join(", "),
+            if chords.iter().any(Chord::is_copilot) {
+                "The Copilot key usually takes the place of the right Ctrl or the Menu key, so \
+                 it is no fault if that one is missing."
+            } else {
+                ""
+            },
+        ));
     }
-    let names: Vec<String> = chords.iter().map(Chord::name).collect();
-    Some(Finding::new(
-        Severity::Info,
-        "Special keys",
-        format!("{} key(s) that send a shortcut registered", chords.len()),
-        names.join(", "),
-        if chords.iter().any(Chord::is_copilot) {
-            "The Copilot key usually takes the place of the right Ctrl or the Menu key, so \
-             it is no fault if that one is missing."
-        } else {
-            ""
-        },
-    ))
+    let unclear: Vec<String> = unclear
+        .into_iter()
+        .filter(|c| !c.keys().iter().any(|k| borrowed.contains(k)))
+        .map(Chord::shortcut)
+        .collect();
+    if !unclear.is_empty() {
+        findings.push(Finding::new(
+            Severity::Info,
+            "Pressed together",
+            format!("{} arrived at once", unclear.join(", ")),
+            "",
+            "No fault: some keys send a shortcut (display, settings or Copilot keys), and two \
+             fingers pressing at the same moment look like that too.",
+        ));
+    }
+    findings
 }
 
 /// Keys that arrived only because another key sent a shortcut with them.
@@ -2753,11 +2923,28 @@ fn borrowed_keys_finding(keys: Vec<KeyCode>, chords: &[Chord], judged: bool) -> 
     if keys.is_empty() {
         return None;
     }
-    let senders: Vec<String> = chords
+    let (senders, unclear): (Vec<&Chord>, Vec<&Chord>) = chords
         .iter()
         .filter(|c| c.keys().iter().any(|k| keys.contains(k)))
-        .map(Chord::name)
-        .collect();
+        .partition(|c| c.is_one_key());
+    let mut advice = "Press each of them by itself: a key that works leaves this list, and one \
+                      that stays has a faulty switch."
+        .to_string();
+    if !senders.is_empty() {
+        let senders: Vec<String> = senders.iter().map(|c| c.name()).collect();
+        advice.push_str(&format!(
+            " The presses came from {}, which does not show that the keys work themselves.",
+            senders.join(" and ")
+        ));
+    }
+    for chord in &unclear {
+        advice.push_str(&format!(
+            " {} arrived at once: from two fingers at the same moment, or from {}, which does not \
+             show that the keys work themselves.",
+            chord.shortcut(),
+            chord.name()
+        ));
+    }
     let finding = Finding::new(
         if judged {
             Severity::Warning
@@ -2766,16 +2953,16 @@ fn borrowed_keys_finding(keys: Vec<KeyCode>, chords: &[Chord], judged: bool) -> 
         },
         "Not registered",
         format!(
-            "{} key(s) registered only as part of a shortcut",
-            keys.len()
+            "{} key(s) registered only {}",
+            keys.len(),
+            if unclear.is_empty() {
+                "as part of a shortcut"
+            } else {
+                "together with others"
+            }
         ),
         format!("Keys: {}", key_list(keys.iter().copied())),
-        format!(
-            "The presses came from {}, which does not show that the keys work themselves. If \
-             you pressed them too, their switches are faulty. If not, run the auto test again \
-             and press them.",
-            senders.join(" and ")
-        ),
+        advice,
     );
     Some(finding.about(keys))
 }
@@ -2977,21 +3164,79 @@ fn input_path_finding(
 const SECOND_KEYBOARD_PRESSES: u64 = 10;
 
 /// A run that mixes two keyboards: a key that is dead on one passes when it
-/// is pressed on the other. `elsewhere` are the keys the sweep only heard
-/// from another keyboard than the main one.
-fn two_keyboards_finding(keyboards: &[KeyboardUse], elsewhere: &[KeyCode]) -> Option<Finding> {
-    let main = main_keyboard(keyboards)?;
-    let mut others: Vec<&KeyboardUse> = keyboards
-        .iter()
-        .filter(|k| k.id != main.id && k.presses > 0)
-        .collect();
-    others.sort_by_key(|k| std::cmp::Reverse(k.presses));
-    let most = others.first()?.presses;
-    if most < SECOND_KEYBOARD_PRESSES && elsewhere.is_empty() {
+/// is pressed on the other. `elsewhere` are the keys that registered only on
+/// another keyboard than `main`, the one under test.
+///
+/// A second keyboard used after the run changes no verdict of the sweep, but
+/// the tests that go on hear it, so it is mentioned. So it is when missing
+/// keys were pressed there, `foreign`: it may be the same keyboard connected
+/// another way, or a part of it that was left out.
+fn two_keyboards_finding(
+    main: &KeyboardUse,
+    ctx: &AnalysisContext,
+    elsewhere: &[KeyCode],
+    foreign: &[KeyCode],
+) -> Option<Finding> {
+    let after_run = |id: &KeyboardId| {
+        let used = ctx.input.after_run.iter().find(|k| k.id == *id);
+        used.map_or(0, |k| k.presses)
+    };
+    let in_run = |k: &KeyboardUse| KeyboardUse {
+        presses: k.presses.saturating_sub(after_run(&k.id)),
+        ..k.clone()
+    };
+    if in_run(main).presses == 0 {
+        // Nothing but commands arrived in the run: there is no result to mix
         return None;
     }
+    let mut others: Vec<KeyboardUse> = ctx.keyboards.iter().map(in_run).collect();
+    others.retain(|k| k.id != main.id && k.presses > 0);
+    others.sort_by_key(|k| std::cmp::Reverse(k.presses));
+    let most = others.first().map_or(0, |k| k.presses);
+    if most < SECOND_KEYBOARD_PRESSES && elsewhere.is_empty() {
+        let mut later = ctx.input.after_run.clone();
+        later.retain(|k| k.id != main.id);
+        let title = if later.is_empty() {
+            later = others;
+            "Another keyboard was used after the key sweep"
+        } else {
+            "Another keyboard was used after the auto test"
+        };
+        let missing = !foreign.is_empty();
+        later.retain(|k| missing || k.presses >= SECOND_KEYBOARD_PRESSES);
+        if later.is_empty() {
+            return None;
+        }
+        let presses: Vec<String> = later
+            .iter()
+            .map(|k| format!("{} ({})", k.id.name, k.count()))
+            .collect();
+        let mut detail = format!("{}.", presses.join(", "));
+        let mut advice = format!(
+            "The auto test is about {}. The bounce, stuck key and timing checks go on after it: \
+             what they say about a key typed on the other keyboard is about that one.",
+            main.id.name
+        );
+        if missing {
+            detail.push_str(&format!(
+                " Keys pressed only there: {}.",
+                key_list(foreign.iter().copied())
+            ));
+            advice.push_str(
+                " If the two are one keyboard (its numpad or other half, or connected another \
+                 way), run the auto test again and press those keys in the sweep.",
+            );
+        }
+        return Some(Finding::new(
+            Severity::Info,
+            "Two keyboards",
+            title,
+            detail,
+            advice,
+        ));
+    }
     let names: Vec<&str> = others.iter().map(|k| k.id.name.as_str()).collect();
-    let presses: Vec<String> = std::iter::once(&main)
+    let presses: Vec<String> = std::iter::once(&in_run(main))
         .chain(&others)
         .map(|k| format!("{} ({})", k.id.name, k.count()))
         .collect();
@@ -3572,7 +3817,6 @@ fn progress_bar(fraction: f64, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keyboard::KeyboardId;
     use crate::tests::test_helpers::{make_event, press, release};
     use crate::tests::KeyboardTest;
 
@@ -6241,5 +6485,281 @@ mod tests {
             ..because(NoRawInput::PermissionDenied { root: false })
         };
         assert_eq!(sudo(remote), 0);
+    }
+
+    // ------ Which presses count, and when ------
+
+    /// The findings as the app has them: every event went to the keyboard
+    /// state and the stuck-key test as well.
+    fn analyze_events(t: &AutoTest, events: &[KeyEvent]) -> Vec<Finding> {
+        let mut parts = ctx_parts();
+        for event in events {
+            parts.2.process_event(event);
+            parts.8.process_event(event);
+        }
+        t.analyze(&ctx!(parts))
+    }
+
+    /// A laptop swept but for `not_pressed`, with `script` played in the
+    /// sweep and `later` after the run. Returns the findings.
+    fn swept_then(not_pressed: &[u16], script: Script, later: Script) -> Vec<Finding> {
+        let (mut t, at) = sweep_with_script(InputSource::Evdev, not_pressed, script);
+        let mut at = at + Duration::from_secs(600);
+        t.tick_at(at);
+        // (The user is there for the next step)
+        t.process_event(&evt(
+            30,
+            KeyEventType::Press,
+            at + Duration::from_secs(1),
+            0,
+        ));
+        while t.is_running() {
+            t.skip_step_at(at + Duration::from_secs(2));
+        }
+        at += Duration::from_secs(60);
+        let mut events = Vec::new();
+        for (ms, key, kind) in later {
+            at += Duration::from_millis(*ms);
+            events.push(evt(*key, *kind, at, 0));
+        }
+        for event in &events {
+            t.process_event(event);
+        }
+        analyze_events(&t, &events)
+    }
+
+    fn of<'a>(findings: &'a [Finding], category: &str) -> Vec<&'a Finding> {
+        let found = findings.iter().filter(|f| f.category == category);
+        found.collect()
+    }
+
+    const SHIFT_TAP: Script = &[
+        (400, 42, KeyEventType::Press),
+        (80, 42, KeyEventType::Release),
+    ];
+
+    /// Win and Z under two fingers, on a keyboard that reports every 8 ms
+    const WIN_AND_Z: Script = &[
+        (500, 44, KeyEventType::Press),
+        (0, 125, KeyEventType::Press),
+        (72, 125, KeyEventType::Release),
+        (8, 44, KeyEventType::Release),
+    ];
+
+    #[test]
+    fn a_shortcut_key_pressed_after_the_run_vouches_for_nothing() {
+        // Left Shift is dead. The Copilot key sends it.
+        for later in [&[][..], COPILOT] {
+            let findings = swept_then(&[42], &[], later);
+            let dead = of(&findings, "Dead keys");
+            assert_eq!(dead.len(), 1, "{findings:?}");
+            assert_eq!(dead[0].keys, [KeyCode(42)]);
+        }
+        // Pressed by itself it was only passed over
+        let findings = swept_then(&[42], &[], SHIFT_TAP);
+        assert!(!findings.iter().any(Finding::is_issue), "{findings:?}");
+    }
+
+    #[test]
+    fn a_key_pressed_by_itself_after_the_run_is_no_longer_in_doubt() {
+        let borrowed = |later| {
+            let findings = swept_then(&[42], COPILOT, later);
+            let issues = findings.iter().filter(|f| f.is_issue());
+            issues.map(|f| f.detail.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(borrowed(&[]), ["Keys: LeftShift"]);
+        assert_eq!(borrowed(COPILOT), ["Keys: LeftShift"]);
+        assert_eq!(borrowed(SHIFT_TAP), [""; 0]);
+    }
+
+    #[test]
+    fn two_fingers_are_not_taken_for_a_key_that_sends_a_shortcut() {
+        // Both keys work and were pressed once, together
+        let (t, at) = sweep_with_script(InputSource::Evdev, &[44, 125], WIN_AND_Z);
+        let rows = t.sweep_rows(at);
+        let row = rows.iter().find(|r| r.label == "Arrived together").unwrap();
+        assert!(row.value.starts_with("Z, LeftMeta"), "{}", row.value);
+        assert!(row.value.contains("press each by itself"), "{}", row.value);
+        let findings = swept_then(&[44, 125], WIN_AND_Z, &[]);
+        assert!(of(&findings, "Special keys").is_empty(), "{findings:?}");
+        assert!(of(&findings, "Dead keys").is_empty(), "{findings:?}");
+        let missing = of(&findings, "Not registered");
+        assert_eq!(missing[0].detail, "Keys: Z, LeftMeta");
+        assert!(missing[0].advice.contains("two fingers"), "{missing:?}");
+        assert!(missing[0].advice.contains("by itself"), "{missing:?}");
+        assert!(!missing[0].advice.contains("The presses came from"));
+
+        // Pressed alone too, in the sweep or after the run, they are fine
+        let tap_both: Script = &[
+            (400, 44, KeyEventType::Press),
+            (80, 44, KeyEventType::Release),
+            (400, 125, KeyEventType::Press),
+            (80, 125, KeyEventType::Release),
+        ];
+        for findings in [
+            swept_then(&[], WIN_AND_Z, &[]),
+            swept_then(&[44, 125], WIN_AND_Z, tap_both),
+        ] {
+            assert!(!findings.iter().any(Finding::is_issue), "{findings:?}");
+            assert!(of(&findings, "Special keys").is_empty(), "{findings:?}");
+            let together = of(&findings, "Pressed together");
+            assert_eq!(together[0].title, "Win+Z arrived at once");
+        }
+
+        // The Office key holds down four modifiers, which nobody does by
+        // chance, and F23 is on no keyboard
+        let office: Script = &[
+            (500, 29, KeyEventType::Press),
+            (0, 42, KeyEventType::Press),
+            (0, 56, KeyEventType::Press),
+            (0, 125, KeyEventType::Press),
+            (80, 29, KeyEventType::Release),
+            (0, 42, KeyEventType::Release),
+            (0, 56, KeyEventType::Release),
+            (0, 125, KeyEventType::Release),
+        ];
+        for (script, name) in [(office, "Win+Ctrl+Alt+Shift"), (COPILOT, "Copilot key")] {
+            let findings = swept_then(&[], script, &[]);
+            let special = of(&findings, "Special keys");
+            assert!(special[0].detail.contains(name), "{special:?}");
+            assert!(of(&findings, "Pressed together").is_empty());
+        }
+    }
+
+    #[test]
+    fn the_slower_a_key_comes_up_the_worse_the_verdict() {
+        // P down for so many ms each time it is tapped in the sweep
+        let run = |key: u16, holds: &[u64]| {
+            let mut script = Vec::new();
+            for ms in holds {
+                script.push((400, key, KeyEventType::Press));
+                script.push((*ms, key, KeyEventType::Release));
+            }
+            let (mut t, at) = sweep_with_script(InputSource::Evdev, &[key], &script);
+            t.tick_at(at + Duration::from_secs(600));
+            // The stuck-key test reads the clock itself
+            let mut parts = ctx_parts();
+            let down = Instant::now() - Duration::from_secs(10);
+            for ms in holds {
+                parts
+                    .2
+                    .process_event(&evt(key, KeyEventType::Press, down, 0));
+                if *ms > 2000 {
+                    parts.2.check_stuck_keys();
+                }
+                let up = down + Duration::from_millis(*ms);
+                parts
+                    .2
+                    .process_event(&evt(key, KeyEventType::Release, up, 0));
+            }
+            let findings = t.analyze(&ctx!(parts));
+            let mut about: Vec<(Severity, String)> = findings
+                .iter()
+                .filter(|f| ["Slow release", "Long hold"].contains(&f.category))
+                .map(|f| (f.severity, f.category.to_string()))
+                .collect();
+            assert!(about.len() <= 1, "listed twice: {about:?}");
+            about.pop()
+        };
+        let slow = |severity| Some((severity, "Slow release".to_string()));
+        for holds in [
+            [900, 900],
+            [1900, 1900],
+            [2300, 900],
+            [2300, 2300],
+            [4000, 4000],
+        ] {
+            assert_eq!(run(25, &holds), slow(Severity::Warning), "{holds:?}");
+        }
+        // Once is no evidence, however long
+        assert_eq!(run(25, &[900]), slow(Severity::Info));
+        assert_eq!(run(25, &[4000]), slow(Severity::Info));
+        // One tap like the others shows that the spring is fine
+        let held = Some((Severity::Info, "Long hold".to_string()));
+        assert_eq!(run(25, &[2300, 70]), held);
+        assert_eq!(run(25, &[900, 70]), None);
+        // Modifiers are held
+        assert_eq!(run(42, &[3000, 3000]), held);
+    }
+
+    #[test]
+    fn a_hotkey_does_not_show_that_the_keyboard_still_works() {
+        let keys = keys_of(KeyboardLayout::Ansi, FormFactor::Compact60);
+        let run = |hotkey_too: bool| {
+            let mut t = AutoTest::new(InputSource::Evdev);
+            let mut at = Instant::now();
+            t.start_at(at);
+            at += IDLE_DURATION;
+            t.tick_at(at);
+            for k in &keys[..30] {
+                at += Duration::from_millis(200);
+                t.process_event(&evt(*k, KeyEventType::Press, at, 0));
+            }
+            let mut seen = 0;
+            while t.current_step() == Some(StepKind::Sweep) {
+                at += Duration::from_secs(5);
+                if hotkey_too {
+                    // Louder, softer, and so on
+                    seen += 1;
+                    t.process_hotkey(&evt(114 + seen % 2, KeyEventType::Press, at, 0));
+                }
+                t.tick_at(at);
+            }
+            analyze_with(&t, &[], &InputPath::default())
+        };
+        for hotkey_too in [false, true] {
+            let findings = run(hotkey_too);
+            assert!(of(&findings, "Dead keys").is_empty(), "{findings:?}");
+            assert_eq!(of(&findings, "Connection").len(), 1, "{findings:?}");
+            assert_eq!(of(&findings, "Other keys").len(), usize::from(hotkey_too));
+        }
+    }
+
+    #[test]
+    fn a_pad_of_hotkeys_is_no_silent_keyboard() {
+        let mut t = AutoTest::new(InputSource::Evdev);
+        let mut at = Instant::now();
+        t.start_at(at);
+        at += IDLE_DURATION;
+        t.tick_at(at);
+        for key in 183..=186 {
+            at += Duration::from_millis(400);
+            t.process_hotkey(&evt(key, KeyEventType::Press, at, 0));
+        }
+        // They are progress: the screen does not say that nothing arrives
+        let rows = t.sweep_rows(at + Duration::from_secs(1));
+        assert!(rows.iter().all(|r| r.label != "No input"));
+        t.tick_at(at + Duration::from_secs(600));
+        let findings = analyze_with(&t, &[], &InputPath::default());
+        assert!(!findings.iter().any(Finding::is_issue), "{findings:?}");
+        assert!(findings.iter().any(|f| f.advice.contains("macro pad")));
+        let other: Vec<u16> = of(&findings, "Other keys")[0]
+            .keys
+            .iter()
+            .map(|k| k.0)
+            .collect();
+        assert_eq!(other, [183, 184, 185, 186]);
+    }
+
+    #[test]
+    fn many_keys_missing_after_a_silence_are_not_few_once_most_were_pressed() {
+        // Pressing all but two of the keys that were missing, later, does not
+        // make those two dead.
+        let keys = keys_of(KeyboardLayout::Ansi, FormFactor::Compact60);
+        let (mut t, _, _) = sweep((KeyboardLayout::Ansi, FormFactor::Auto), &keys[..30]);
+        while t.is_running() {
+            t.skip_step();
+        }
+        let mut at = Instant::now() + Duration::from_secs(3600);
+        let mut events = Vec::new();
+        for key in without(&keys[30..], &[36, 37]) {
+            at += Duration::from_millis(300);
+            events.push(evt(key, KeyEventType::Press, at, 0));
+        }
+        let findings = analyze_events(&t, &events);
+        let issues: Vec<_> = findings.iter().filter(|f| f.is_issue()).collect();
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].category, "Connection");
+        assert_eq!(issues[0].detail, "Not checked: J, K");
     }
 }
