@@ -1,8 +1,8 @@
 //! Stickiness detection test module
 
 use super::{InputSource, KeyboardTest, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
-use std::collections::HashMap;
+use crate::keyboard::{key_name, KeyCode, KeyEvent, KeyEventType};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Record of a key that was held past the threshold
@@ -32,8 +32,8 @@ pub struct StickinessTest {
     flagged_keys: Vec<StickyKeyRecord>,
     /// Keys currently flagged (to avoid duplicate alerts)
     currently_flagged: HashMap<KeyCode, Instant>,
-    /// Total keys tested
-    keys_tested: u32,
+    /// The keys that were pressed
+    keys_tested: HashSet<KeyCode>,
     /// Test start time
     start_time: Option<Instant>,
     /// Whether key releases are real. With press-only terminal input they
@@ -51,7 +51,7 @@ impl StickinessTest {
             held_keys: HashMap::new(),
             flagged_keys: Vec::new(),
             currently_flagged: HashMap::new(),
-            keys_tested: 0,
+            keys_tested: HashSet::new(),
             start_time: None,
             real_releases: true,
         }
@@ -166,9 +166,9 @@ impl StickinessTest {
         if !held.is_empty() {
             results.push(TestResult::info("--- Held Keys ---", ""));
             for (key, duration) in held {
-                let key_info = keymap::get_key_info(key);
+                let key_name = key_name(key);
                 results.push(TestResult::info(
-                    format!("  {}", key_info.name),
+                    format!("  {}", key_name),
                     format!("{:.1}s", duration.as_secs_f64()),
                 ));
             }
@@ -193,7 +193,7 @@ impl KeyboardTest for StickinessTest {
         match event.event_type {
             KeyEventType::Press => {
                 self.held_keys.insert(event.key, event.timestamp);
-                self.keys_tested += 1;
+                self.keys_tested.insert(event.key);
             }
             KeyEventType::Release => {
                 let pressed_at = self.held_keys.remove(&event.key);
@@ -219,58 +219,42 @@ impl KeyboardTest for StickinessTest {
     }
 
     fn get_results(&self) -> Vec<TestResult> {
-        let mut results = Vec::new();
+        let mut results = vec![
+            // Tooltip: Explain what this test measures
+            TestResult::hint("--- What This Measures ---", ""),
+            TestResult::info("Detects keys that stay", "'pressed' after release"),
+            TestResult::info("Causes: debris, worn switch", "or driver/software issue"),
+            TestResult::info("Look for: no stuck keys,", "clean release behavior"),
+            TestResult::info("", ""),
+        ];
 
-        // Tooltip: Explain what this test measures
-        results.push(TestResult::info("--- What This Measures ---", ""));
-        results.push(TestResult::info(
-            "Detects keys that stay",
-            "'pressed' after release",
-        ));
-        results.push(TestResult::info(
-            "Causes: debris, worn switch",
-            "or driver/software issue",
-        ));
-        results.push(TestResult::info(
-            "Look for: no stuck keys,",
-            "clean release behavior",
-        ));
-        results.push(TestResult::info("", ""));
-
-        results.push(TestResult::info(
-            "Keys Tested",
-            format!("{}", self.keys_tested),
-        ));
-
-        results.push(TestResult::info(
-            "Currently Held",
-            format!("{}", self.held_keys.len()),
-        ));
-
-        results.push(TestResult::info(
-            "Threshold",
-            format!("{} ms", self.threshold.as_millis()),
-        ));
+        // Shown below the answer
+        let keys_tested = TestResult::info("Keys Tested", format!("{}", self.keys_tested.len()));
+        let threshold = TestResult::info("Threshold", format!("{} ms", self.threshold.as_millis()));
 
         if !self.real_releases {
             // A terminal that reports presses only never says when a key
             // went up, so a clean result here would be a guess.
             results.push(TestResult::info("Stuck Keys", "n/a (terminal input)"));
-            results.push(TestResult::info(
+            results.push(TestResult::info("Currently Held", "n/a (terminal input)"));
+            results.push(TestResult::hint(
                 "Terminal reports",
                 "presses only; releases guessed",
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "stuck keys need",
                 "releases: evdev or kitty protocol",
             ));
+            results.extend([keys_tested, threshold]);
             self.push_held_keys(&mut results, Duration::MAX);
             return results;
         }
 
         // Keys stuck right now: the actual fault.
         let stuck = self.stuck_keys();
-        if stuck.is_empty() {
+        if self.keys_tested.is_empty() {
+            results.push(TestResult::info("Stuck Keys", "not tested yet"));
+        } else if stuck.is_empty() {
             results.push(TestResult::ok("Stuck Keys", "None detected"));
         } else {
             results.push(TestResult::error(
@@ -278,13 +262,13 @@ impl KeyboardTest for StickinessTest {
                 format!("{} still down", stuck.len()),
             ));
             for (key, held) in &stuck {
-                let key_info = keymap::get_key_info(*key);
+                let key_name = key_name(*key);
                 results.push(TestResult::error(
-                    format!("  {}", key_info.name),
+                    format!("  {}", key_name),
                     format!("down {:.1}s", held.as_secs_f64()),
                 ));
             }
-            results.push(TestResult::info("  Not holding it?", "the switch is stuck"));
+            results.push(TestResult::hint("  Not holding it?", "the switch is stuck"));
         }
 
         // Past long holds that ended in a release. Only a fault if the key
@@ -297,17 +281,20 @@ impl KeyboardTest for StickinessTest {
                 format!("{} key(s), then released", long_holds.len()),
             ));
             for (key, longest, count) in &long_holds {
-                let key_info = keymap::get_key_info(*key);
+                let key_name = key_name(*key);
                 results.push(TestResult::info(
-                    format!("  {}", key_info.name),
+                    format!("  {}", key_name),
                     format!("{}x, longest {:.1}s", count, longest.as_secs_f64()),
                 ));
             }
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "  Not held that long?",
                 "the key is sticking",
             ));
         }
+
+        let held = TestResult::info("Currently Held", format!("{}", self.held_keys.len()));
+        results.extend([keys_tested, held, threshold]);
 
         // Keys that are down but have not reached the threshold yet
         self.push_held_keys(&mut results, self.threshold);
@@ -319,7 +306,7 @@ impl KeyboardTest for StickinessTest {
         self.held_keys.clear();
         self.flagged_keys.clear();
         self.currently_flagged.clear();
-        self.keys_tested = 0;
+        self.keys_tested.clear();
         self.start_time = None;
     }
 }
@@ -517,6 +504,26 @@ mod tests {
     }
 
     #[test]
+    fn keys_tested_counts_keys_and_none_is_not_a_clean_result() {
+        let mut test = StickinessTest::new(2000);
+        let row = |test: &StickinessTest, label: &str| {
+            let rows = test.get_results();
+            rows.into_iter().find(|r| r.label == label).expect("row")
+        };
+        let stuck = row(&test, "Stuck Keys");
+        assert_eq!(stuck.status, ResultStatus::Info);
+        assert_eq!(stuck.value, "not tested yet");
+
+        // Fifty taps of one key test one key
+        for _ in 0..50 {
+            test.process_event(&evt(BACKSPACE, KeyEventType::Press, Instant::now()));
+            test.process_event(&evt(BACKSPACE, KeyEventType::Release, Instant::now()));
+        }
+        assert_eq!(row(&test, "Keys Tested").value, "1");
+        assert_eq!(row(&test, "Stuck Keys").status, ResultStatus::Ok);
+    }
+
+    #[test]
     fn reset_clears_history() {
         let mut test = StickinessTest::new(2000);
         let t0 = Instant::now();
@@ -526,5 +533,30 @@ mod tests {
         assert!(test.flagged_keys().is_empty());
         assert!(test.held_keys().is_empty());
         assert!(test.stuck_keys().is_empty());
+    }
+
+    #[test]
+    fn press_only_input_shows_no_count_of_held_keys() {
+        let mut test = StickinessTest::new(2000);
+        test.process_event(&evt(BACKSPACE, KeyEventType::Press, Instant::now()));
+        for (source, expected) in [
+            (InputSource::Evdev, "1"),
+            (InputSource::TerminalWithRelease, "1"),
+            (InputSource::TerminalPressOnly, "n/a (terminal input)"),
+        ] {
+            test.set_input_source(source);
+            let rows = test.get_results();
+            let held: Vec<&str> = rows
+                .iter()
+                .filter(|r| r.label == "Currently Held")
+                .map(|r| r.value.as_str())
+                .collect();
+            assert_eq!(held, [expected], "{source:?}");
+        }
+        // The reason stands under what it explains
+        let labels: Vec<String> = test.get_results().into_iter().map(|r| r.label).collect();
+        let at = |label: &str| labels.iter().position(|l| l == label).unwrap();
+        assert_eq!(at("Currently Held") + 1, at("Terminal reports"));
+        assert!(at("Stuck Keys") < at("Currently Held"));
     }
 }

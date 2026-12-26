@@ -52,7 +52,7 @@ debug:
 	$(CARGO) build
 	@echo "Done! Binary: target/debug/$(PROJECT)$(EXE)"
 
-# Build with virtual-send feature (requires libxdo on Linux)
+# Build with the virtual-send feature
 release-full:
 	@echo "Building with all features..."
 	$(CARGO) build --release --features virtual-send

@@ -8,7 +8,7 @@
 //! end-to-end input latency requires external hardware measurement.
 
 use super::{KeyboardTest, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, KeyCode, KeyEvent, KeyEventType};
 use crate::utils::MinMaxExt;
 use std::collections::HashMap;
 use std::time::Instant;
@@ -46,8 +46,10 @@ pub struct EventTimingTest {
     key_stats: HashMap<KeyCode, KeyTimingStats>,
     /// Global timing samples
     global_samples: Vec<u64>,
-    /// Last event timestamp (for consecutive key timing)
-    last_event_time: Option<Instant>,
+    /// Whether a key event was seen since the start or a reset: the first one
+    /// has no gap before it, which its `delta_us` of 0 does not tell from two
+    /// keys in one report
+    seen_event: bool,
     /// Total events processed
     total_events: u64,
     /// Test start time
@@ -63,7 +65,7 @@ impl EventTimingTest {
         Self {
             key_stats: HashMap::new(),
             global_samples: Vec::with_capacity(10000),
-            last_event_time: None,
+            seen_event: false,
             total_events: 0,
             start_time: None,
             global_min_us: None,
@@ -149,6 +151,7 @@ impl KeyboardTest for EventTimingTest {
         if self.start_time.is_none() {
             self.start_time = Some(Instant::now());
         }
+        let first = !std::mem::replace(&mut self.seen_event, true);
 
         // Only measure key presses for timing
         if event.event_type != KeyEventType::Press {
@@ -161,7 +164,7 @@ impl KeyboardTest for EventTimingTest {
         let timing_us = event.delta_us;
 
         // Record global sample
-        if timing_us < 1_000_000 {
+        if timing_us < 1_000_000 && !(first && timing_us == 0) {
             // Ignore >1s gaps
             self.global_samples.push(timing_us);
             self.global_min_us.update_min(timing_us);
@@ -173,8 +176,6 @@ impl KeyboardTest for EventTimingTest {
                 .or_default()
                 .add_sample(timing_us);
         }
-
-        self.last_event_time = Some(event.timestamp);
     }
 
     fn is_complete(&self) -> bool {
@@ -184,7 +185,7 @@ impl KeyboardTest for EventTimingTest {
     fn get_results(&self) -> Vec<TestResult> {
         let mut results = Vec::new();
 
-        results.push(TestResult::info("--- What This Measures ---", ""));
+        results.push(TestResult::hint("--- What This Measures ---", ""));
         results.push(TestResult::info(
             "Gap before each press",
             "since the previous key event",
@@ -234,17 +235,17 @@ impl KeyboardTest for EventTimingTest {
 
         // Per-key averages show which keys you reach quickly, not slow keys
         if let Some((key, timing)) = self.fastest_key() {
-            let key_info = keymap::get_key_info(key);
+            let key_name = key_name(key);
             results.push(TestResult::info(
                 "Shortest Avg Gap",
-                format!("{}: {:.2} ms", key_info.name, timing / 1000.0),
+                format!("{}: {:.2} ms", key_name, timing / 1000.0),
             ));
         }
         if let Some((key, timing)) = self.slowest_key() {
-            let key_info = keymap::get_key_info(key);
+            let key_name = key_name(key);
             results.push(TestResult::info(
                 "Longest Avg Gap",
-                format!("{}: {:.2} ms", key_info.name, timing / 1000.0),
+                format!("{}: {:.2} ms", key_name, timing / 1000.0),
             ));
         }
 
@@ -254,7 +255,7 @@ impl KeyboardTest for EventTimingTest {
     fn reset(&mut self) {
         self.key_stats.clear();
         self.global_samples.clear();
-        self.last_event_time = None;
+        self.seen_event = false;
         self.total_events = 0;
         self.start_time = None;
         self.global_min_us = None;
@@ -377,6 +378,25 @@ mod tests {
 
         assert_eq!(test.total_events, 1);
         assert!(test.global_samples.is_empty());
+    }
+
+    #[test]
+    fn the_first_event_has_no_gap_before_it() {
+        let mut test = EventTimingTest::new();
+        for _ in 0..2 {
+            // The listener gives the first event a delta of 0
+            test.process_event(&make_press(KeyCode(30), 0));
+            assert!(test.global_samples.is_empty());
+            // Two keys in one report really are 0 ms apart
+            test.process_event(&make_press(KeyCode(31), 0));
+            assert_eq!(test.global_samples, vec![0]);
+            test.reset();
+        }
+        // A key released first (it was down before the start) counts as an
+        // event: what follows is measured from it
+        test.process_event(&release(KeyCode(30)));
+        test.process_event(&make_press(KeyCode(31), 0));
+        assert_eq!(test.global_samples, vec![0]);
     }
 
     #[test]

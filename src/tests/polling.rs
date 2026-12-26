@@ -1,8 +1,9 @@
 //! Polling rate test module
 
 use super::{InputSource, KeyboardTest, ResultStatus, TestResult};
-use crate::keyboard::{KeyEvent, KeyEventType};
+use crate::keyboard::{KeyEvent, KeyEventType, Link};
 use crate::utils::MinMaxExt;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// Test for measuring keyboard polling rate
@@ -16,14 +17,18 @@ pub struct PollingRateTest {
     /// Recorded intervals between key presses (in microseconds), for the
     /// key-rate statistics
     intervals_us: Vec<u64>,
-    /// Gaps between consecutive key events of any kind (presses and
-    /// releases), for the report-grid estimate (see
+    /// Latest gaps between key events of any kind (presses and releases),
+    /// for the report-interval estimate (see
     /// [`PollingRateTest::estimated_poll_interval_us`])
-    report_gaps_us: Vec<u64>,
+    report_gaps_us: VecDeque<u64>,
+    /// Sum and number of the gaps between key presses under [`PAUSE_US`],
+    /// for the average key rate
+    press_gaps: (u64, u32),
     /// Last press timestamp
     last_event: Option<Instant>,
-    /// Last key event (press or release) timestamp
-    last_any_event: Option<Instant>,
+    /// When the latest report arrived: events that follow it at once belong
+    /// to it (see [`SAME_REPORT_US`])
+    last_report: Option<Instant>,
     /// Number of events recorded
     event_count: u64,
     /// Minimum interval seen
@@ -35,6 +40,9 @@ pub struct PollingRateTest {
     /// Whether the source reports releases; without them fast taps after a
     /// pause can be taken for autorepeat, so counts are approximate
     real_releases: bool,
+    /// How the keyboard is connected, which decides what its report interval
+    /// means
+    link: Link,
 }
 
 impl PollingRateTest {
@@ -44,14 +52,16 @@ impl PollingRateTest {
             sample_window_us: sample_window_ms * 1000,
             start_time: None,
             intervals_us: Vec::with_capacity(10000),
-            report_gaps_us: Vec::new(),
+            report_gaps_us: VecDeque::new(),
+            press_gaps: (0, 0),
             last_event: None,
-            last_any_event: None,
+            last_report: None,
             event_count: 0,
             min_interval_us: None,
             max_interval_us: None,
             precise_timestamps: true,
             real_releases: true,
+            link: Link::Unknown,
         }
     }
 
@@ -60,6 +70,12 @@ impl PollingRateTest {
     pub fn set_input_source(&mut self, source: InputSource) {
         self.precise_timestamps = source.has_precise_timestamps();
         self.real_releases = source.has_release_events();
+    }
+
+    /// Tell the test how the keyboard is connected. Only USB has a polling
+    /// rate; elsewhere the interval between reports means something else.
+    pub fn set_link(&mut self, link: Link) {
+        self.link = link;
     }
 
     /// Change the test duration (used for the progress display).
@@ -164,28 +180,43 @@ impl PollingRateTest {
         self.report_gaps_us.len()
     }
 
-    /// Estimate the keyboard's USB report interval from timestamp quantization.
+    /// Average rate of key presses, pauses left out.
+    pub fn press_rate_hz(&self) -> Option<f64> {
+        let (sum_us, gaps) = self.press_gaps;
+        (sum_us > 0).then(|| f64::from(gaps) * 1_000_000.0 / sum_us as f64)
+    }
+
+    /// Estimate the interval at which the keyboard's events arrive, from
+    /// timestamp quantization.
     ///
-    /// A polled keyboard can only deliver reports on its poll boundary, so the
-    /// gaps between its events, presses and releases alike, are (near)
-    /// multiples of the poll interval. This looks for the largest candidate
-    /// interval that explains almost all of the recorded gaps. Releases count
-    /// too: a key tapped with one finger is pressed only every 120-200 ms, but
-    /// stays down 50-100 ms and up a similar time. It needs precise (kernel)
-    /// timestamps and at least [`MIN_QUANTIZATION_SAMPLES`] gaps; returns
-    /// `None` otherwise (always for terminal input), or when no 125/250/500 Hz
-    /// grid is visible (interrupt-driven or >= 1000 Hz keyboards, Bluetooth).
+    /// A keyboard that reports on a fixed beat (a USB poll, a Bluetooth
+    /// connection event, its own key scan) can only deliver events on that
+    /// beat, so the gaps between them, presses and releases alike, are (near)
+    /// multiples of it. Releases count too: a key tapped with one finger is
+    /// pressed only every 120-200 ms, but stays down 50-100 ms and up a
+    /// similar time. It needs precise (kernel) timestamps and at least
+    /// [`MIN_QUANTIZATION_SAMPLES`] gaps; returns `None` otherwise (always for
+    /// terminal input), or when the events keep to no beat of 1 ms or more.
+    /// See [`Self::report_timing`] for what it means on this connection.
     pub fn estimated_poll_interval_us(&self) -> Option<u64> {
         if !self.precise_timestamps {
             return None;
         }
-        estimate_quantization_us(&self.report_gaps_us)
+        report_interval_us(self.report_gaps_us.iter().copied())
     }
 
-    /// Estimated polling rate in Hz derived from [`Self::estimated_poll_interval_us`].
+    /// Estimated polling rate in Hz, if the keyboard's connection has one.
     pub fn estimated_poll_rate_hz(&self) -> Option<f64> {
         self.estimated_poll_interval_us()
-            .map(|us| 1_000_000.0 / us as f64)
+            .and_then(|us| polling_rate_hz(self.link, us))
+    }
+
+    /// The report interval in words that fit the connection. `None` until
+    /// there are enough gaps, and always for terminal input.
+    pub fn report_timing(&self) -> Option<ReportTiming> {
+        let samples = self.report_gaps_us.len();
+        (self.precise_timestamps && samples >= MIN_QUANTIZATION_SAMPLES)
+            .then(|| describe_timing(self.link, self.estimated_poll_interval_us(), samples))
     }
 
     /// Get test progress (0.0 to 1.0): the configured duration since the
@@ -212,53 +243,224 @@ impl PollingRateTest {
 /// Minimum number of samples before quantization analysis is attempted.
 pub const MIN_QUANTIZATION_SAMPLES: usize = 24;
 
-/// Candidate report intervals (µs) for common polling rates: 125, 250, 500 Hz.
-/// 1000 Hz and above cannot be told apart from interrupt-driven input with the
-/// tolerance used here, so they are reported as "not quantized".
-const QUANTIZATION_CANDIDATES_US: [u64; 3] = [8000, 4000, 2000];
+/// How many of the latest gaps the estimate looks at. Plenty for it, and few
+/// enough that a keyboard plugged in later is soon what is measured.
+const MAX_GAPS: usize = 1000;
 
-/// Fraction of intervals that must sit on the grid for a candidate to be accepted.
-const QUANTIZATION_MATCH_RATIO: f64 = 0.9;
+/// Events this close to a report belong to it: one USB report changing
+/// several keys, or the reports a Bluetooth keyboard hands over at one
+/// connection event.
+const SAME_REPORT_US: u64 = 1500;
 
-/// Tolerance around each grid point (USB scheduling jitter is well under this).
-const QUANTIZATION_TOLERANCE_US: u64 = 400;
+/// Pauses this long are not part of the typing the average key rate describes.
+const PAUSE_US: u64 = 2_000_000;
 
-/// Estimate the timestamp quantization step of a set of intervals (see
-/// [`PollingRateTest::estimated_poll_interval_us`]).
-///
-/// A candidate must explain almost every gap, and the gaps must actually
-/// fill its grid: gaps that are all multiples of a coarser period are not a
-/// report grid but the period itself. A Bluetooth LE keyboard on a 30 ms
-/// connection interval delivers presses 30, 60, 90 ms apart, all multiples
-/// of 2 ms, and would otherwise be called a 500 Hz keyboard.
-pub fn estimate_quantization_us(intervals: &[u64]) -> Option<u64> {
-    if intervals.len() < MIN_QUANTIZATION_SAMPLES {
-        return None;
-    }
-    for &step in &QUANTIZATION_CANDIDATES_US {
-        let multiples: Vec<u64> = intervals
-            .iter()
-            .filter(|&&iv| {
-                let rem = iv % step;
-                rem <= QUANTIZATION_TOLERANCE_US || step - rem <= QUANTIZATION_TOLERANCE_US
-            })
-            .map(|iv| (iv + step / 2) / step)
-            .collect();
-        if (multiples.len() as f64) < intervals.len() as f64 * QUANTIZATION_MATCH_RATIO {
-            continue;
-        }
-        let period = multiples.iter().fold(0, |g, &m| gcd(g, m));
-        return (period == 1).then_some(step);
-    }
-    None
+/// The intervals (µs) the estimate looks for, longest first: whole ms (USB
+/// polls every 1, 2, 4, 8 or 16 ms, and keyboards scan their keys every few
+/// ms) and the multiples of 1.25 ms that Bluetooth LE uses.
+fn candidate_intervals_us() -> Vec<u64> {
+    let mut candidates: Vec<u64> = (1..=50u64)
+        .map(|ms| ms * 1000)
+        .chain((6..=40u64).map(|n| n * 1250))
+        .collect();
+    candidates.sort_unstable_by_key(|us| std::cmp::Reverse(*us));
+    candidates.dedup();
+    candidates
 }
 
-/// Greatest common divisor (`gcd(0, n) == n`).
-fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        a
-    } else {
-        gcd(b, a % b)
+/// How far a gap may be from a multiple of `step` and still count as one:
+/// timestamping jitter, but little enough for short steps that a random gap
+/// mostly misses.
+fn grid_tolerance_us(step_us: u64) -> u64 {
+    (step_us * 3 / 20).min(400)
+}
+
+/// Whether a gap is a multiple of `step`, give or take jitter.
+fn on_grid(gap_us: u64, step_us: u64) -> bool {
+    let tolerance = grid_tolerance_us(step_us);
+    let rem = gap_us % step_us;
+    rem <= tolerance || step_us - rem <= tolerance
+}
+
+/// Whether the gaps that miss a coarser grid keep to one of `step` instead,
+/// and are too many to do that by chance. (A report held up on its way moves
+/// the gaps on both sides of it, so two gaps are one coincidence.)
+fn keep_to_grid(gaps: &[u64], step_us: u64) -> bool {
+    let hits = gaps.iter().filter(|gap| on_grid(**gap, step_us)).count();
+    let chance = 2.0 * grid_tolerance_us(step_us) as f64 / step_us as f64;
+    hits * 10 >= gaps.len() * 9 && chance.powf(gaps.len() as f64 / 2.0) < 1e-4
+}
+
+/// Find the interval that `gaps` (µs) are multiples of (see
+/// [`PollingRateTest::estimated_poll_interval_us`]).
+///
+/// The longest interval that explains the gaps is the one: gaps of 30, 60
+/// and 90 ms come from a Bluetooth keyboard on a 30 ms connection interval,
+/// not from a 500 Hz one, although all of them are multiples of 2 ms too.
+/// Reports held up on their way miss the grid, so a quarter of the gaps may.
+/// Those then lie anywhere; if instead they keep to a finer grid, that one is
+/// the interval, and the user's rhythm just happened to favour the coarser.
+pub fn report_interval_us(gaps: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let gaps: Vec<u64> = gaps.into_iter().collect();
+    if gaps.len() < MIN_QUANTIZATION_SAMPLES {
+        return None;
+    }
+    let n = gaps.len() as f64;
+    // Twice the real interval explains half of the gaps by chance: stay well
+    // clear of that however few gaps there are
+    let needed = (0.75 * n).max(0.5 * n + 1.65 * n.sqrt());
+    candidate_intervals_us().into_iter().find(|&step| {
+        let off: Vec<u64> = gaps
+            .iter()
+            .copied()
+            .filter(|gap| !on_grid(*gap, step))
+            .collect();
+        if ((gaps.len() - off.len()) as f64) < needed {
+            return false;
+        }
+        !(2..=8)
+            .map(|parts| step / parts)
+            .any(|finer| finer >= 1000 && keep_to_grid(&off, finer))
+    })
+}
+
+/// The polling rate a report interval stands for, where there is one.
+/// Bluetooth and built-in keyboards are not polled. On an unknown connection
+/// only the intervals USB uses count: 30 ms would be Bluetooth.
+fn polling_rate_hz(link: Link, interval_us: u64) -> Option<f64> {
+    let polled = match link {
+        Link::Usb | Link::Receiver => true,
+        Link::Unknown => is_usb_interval(interval_us),
+        Link::Bluetooth | Link::Internal | Link::Virtual => false,
+    };
+    polled.then_some(1_000_000.0 / interval_us as f64)
+}
+
+/// USB polls every 1, 2, 4, 8 or 16 ms (Linux rounds other settings down).
+fn is_usb_interval(interval_us: u64) -> bool {
+    matches!(interval_us, 1000 | 2000 | 4000 | 8000 | 16_000)
+}
+
+/// A number without needless decimals: "8", "62.5", "11.25".
+fn plain_number(value: f64) -> String {
+    let text = format!("{value:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A polling rate for display: "125 Hz", "62.5 Hz".
+pub fn rate_label(hz: f64) -> String {
+    format!("{} Hz", plain_number((hz * 10.0).round() / 10.0))
+}
+
+/// What the timing of the reports says, for the Polling view and the
+/// findings, which must not contradict each other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportTiming {
+    /// Short, for the view
+    pub value: String,
+    /// One line, for the finding
+    pub title: String,
+    pub detail: String,
+    /// What it means for the user; may be empty
+    pub advice: &'static str,
+    /// Whether the keyboard is fast for its kind
+    pub fast: bool,
+}
+
+/// Put a report interval (or that none shows) into words for a connection.
+fn describe_timing(link: Link, interval_us: Option<u64>, samples: usize) -> ReportTiming {
+    let detail = format!("Inferred from the timing of {samples} gaps between key events.");
+    let timing = |value: String, title: String, advice: &'static str| ReportTiming {
+        value,
+        title,
+        detail: detail.clone(),
+        advice,
+        fast: false,
+    };
+    let every = interval_us.map(|us| format!("{} ms", plain_number(us as f64 / 1000.0)));
+
+    if let Some((us, hz)) = interval_us.and_then(|us| Some((us, polling_rate_hz(link, us)?))) {
+        let every = every.unwrap_or_default();
+        let rate = rate_label(hz);
+        let who = if link == Link::Receiver {
+            "receiver"
+        } else {
+            "report"
+        };
+        return ReportTiming {
+            fast: hz >= 500.0,
+            ..timing(
+                if link == Link::Receiver {
+                    format!("{rate} ({who} reports every {every})")
+                } else {
+                    format!("{rate} ({who} every {every})")
+                },
+                format!("Keyboard reports every {every} (~{rate})"),
+                if link == Link::Receiver {
+                    "This is how often the computer asks the receiver; the radio link adds a \
+                     little delay of its own."
+                } else if !is_usb_interval(us) {
+                    "USB polls every 1, 2, 4, 8 or 16 ms, so this is how often the keyboard \
+                     itself looks at its keys. Fine for typing."
+                } else if hz < 200.0 {
+                    "125 Hz is the USB default and fine for typing; gaming keyboards usually \
+                     offer 500-1000 Hz in their software. If yours is already set to that, it \
+                     only looks at its keys this often."
+                } else {
+                    ""
+                },
+            )
+        };
+    }
+
+    match (link, every) {
+        (Link::Usb | Link::Receiver, _) => timing(
+            "1000 Hz or faster (or irregular)".to_string(),
+            "Reports at 1000 Hz or faster, or at irregular times".to_string(),
+            "No interval of 1 ms or more shows in the timing. Faster rates cannot be told \
+             apart here.",
+        ),
+        (Link::Bluetooth, Some(every)) => timing(
+            format!("n/a on Bluetooth: events every {every}"),
+            format!("Bluetooth: key events arrive every {every}"),
+            "This is the connection interval, which the computer and the keyboard agree on; \
+             Bluetooth has no polling rate to set. For less delay use the cable or the \
+             keyboard's own USB receiver, if it has one.",
+        ),
+        (Link::Bluetooth, None) => timing(
+            "n/a on Bluetooth: no fixed interval".to_string(),
+            "Bluetooth: no fixed interval between key events".to_string(),
+            "Normal: the radio link sets the timing. Bluetooth has no polling rate.",
+        ),
+        (Link::Internal, Some(every)) => timing(
+            format!("n/a (built-in or PS/2): keys read every {every}"),
+            format!("Keyboard controller reads the keys every {every}"),
+            "Normal for a built-in or PS/2 keyboard, which is not on USB and has no polling \
+             rate to set.",
+        ),
+        (Link::Internal, None) => timing(
+            "n/a (built-in or PS/2)".to_string(),
+            "Not applicable: a built-in or PS/2 keyboard has no polling rate".to_string(),
+            "It sends every key change as it happens instead of waiting to be asked.",
+        ),
+        (Link::Virtual, _) => timing(
+            "n/a (virtual keyboard)".to_string(),
+            "Not measured: the keys come from a virtual keyboard".to_string(),
+            "A remapper or a remote desktop passes the keys on in its own time. Stop it to \
+             measure the keyboard itself.",
+        ),
+        (Link::Unknown, Some(every)) => timing(
+            format!("events arrive every {every}"),
+            format!("Key events arrive every {every}"),
+            "Not a USB polling interval: a Bluetooth connection, or how often the keyboard \
+             itself looks at its keys.",
+        ),
+        (Link::Unknown, None) => timing(
+            "no fixed interval (1000+ Hz, built-in or Bluetooth)".to_string(),
+            "No fixed report interval visible".to_string(),
+            "Normal for a keyboard at 1000 Hz or more, a built-in or PS/2 one, and on \
+             Bluetooth.",
+        ),
     }
 }
 
@@ -272,16 +474,20 @@ impl KeyboardTest for PollingRateTest {
     }
 
     fn process_event(&mut self, event: &KeyEvent) {
-        // Every key event sits on the report grid. Events reported together
-        // (one USB report, the same kernel timestamp) say nothing about its
-        // period, so gaps that are practically zero are left out.
-        if let Some(last) = self.last_any_event {
-            let gap_us = event.timestamp.saturating_duration_since(last).as_micros() as u64;
-            if gap_us > QUANTIZATION_TOLERANCE_US && gap_us < 100_000 {
-                self.report_gaps_us.push(gap_us);
+        // Every report sits on the grid. Events that arrive together say
+        // nothing about its period, so only the first of them counts.
+        let gap_us = self
+            .last_report
+            .map(|last| event.timestamp.saturating_duration_since(last).as_micros() as u64);
+        if gap_us.is_none_or(|gap| gap >= SAME_REPORT_US) {
+            if let Some(gap) = gap_us.filter(|gap| *gap < 100_000) {
+                if self.report_gaps_us.len() == MAX_GAPS {
+                    self.report_gaps_us.pop_front();
+                }
+                self.report_gaps_us.push_back(gap);
             }
+            self.last_report = Some(event.timestamp);
         }
-        self.last_any_event = Some(event.timestamp);
 
         // The key-rate statistics count key presses only
         if event.event_type != KeyEventType::Press {
@@ -297,10 +503,12 @@ impl KeyboardTest for PollingRateTest {
         if let Some(last) = self.last_event {
             let interval_us = event.timestamp.duration_since(last).as_micros() as u64;
 
-            // NOTE: 100ms threshold is arbitrary. Should be configurable or derived
-            // from the keyboard's expected polling rate.
+            if interval_us < PAUSE_US {
+                self.press_gaps.0 += interval_us;
+                self.press_gaps.1 += 1;
+            }
+            // Keys pressed in a burst, for the burst rate
             if interval_us < 100_000 {
-                // Less than 100ms
                 self.intervals_us.push(interval_us);
                 self.min_interval_us.update_min(interval_us);
                 self.max_interval_us.update_max(interval_us);
@@ -329,7 +537,7 @@ impl KeyboardTest for PollingRateTest {
         let mut results = Vec::new();
 
         // Tooltip: Explain what this test measures
-        results.push(TestResult::info("--- What This Measures ---", ""));
+        results.push(TestResult::hint("--- What This Measures ---", ""));
         results.push(TestResult::info(
             "Polling rate = how often",
             "keyboard sends data to PC",
@@ -352,39 +560,20 @@ impl KeyboardTest for PollingRateTest {
         // Poll rate inferred from timestamp quantization (needs kernel timestamps)
         if !self.precise_timestamps {
             results.push(TestResult::info("Est. Poll Rate", "n/a (terminal input)"));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Terminal timestamps",
                 "are read times, too coarse;",
             ));
-            results.push(TestResult::info(
-                "poll rate needs",
-                "evdev (Linux, sudo/input group)",
-            ));
-        } else if self.report_gaps_us.len() >= MIN_QUANTIZATION_SAMPLES {
-            match self.estimated_poll_rate_hz() {
-                Some(hz) => {
-                    // A lower rate is a spec, not a fault: 125 Hz is the USB
-                    // default and fine for typing.
-                    let status = if hz >= 500.0 {
-                        ResultStatus::Ok
-                    } else {
-                        ResultStatus::Info
-                    };
-                    results.push(TestResult::new(
-                        "Est. Poll Rate",
-                        format!("{:.0} Hz (report every {:.0} ms)", hz, 1000.0 / hz),
-                        status,
-                    ));
-                }
-                None => {
-                    // No 2/4/8 ms grid: a 1000+ Hz keyboard, but also Bluetooth
-                    // (connection intervals of their own), so no rate is claimed.
-                    results.push(TestResult::info(
-                        "Est. Poll Rate",
-                        "no 125/250/500 Hz grid (1000+ Hz or Bluetooth)",
-                    ));
-                }
-            }
+            results.push(TestResult::hint("poll rate needs", "evdev (Linux)"));
+        } else if let Some(timing) = self.report_timing() {
+            // A lower rate is a spec, not a fault: 125 Hz is the USB default
+            // and fine for typing.
+            let status = if timing.fast {
+                ResultStatus::Ok
+            } else {
+                ResultStatus::Info
+            };
+            results.push(TestResult::new("Est. Poll Rate", timing.value, status));
         } else {
             results.push(TestResult::info(
                 "Est. Poll Rate",
@@ -405,7 +594,7 @@ impl KeyboardTest for PollingRateTest {
             ));
         }
 
-        if let Some(avg) = self.avg_rate_hz() {
+        if let Some(avg) = self.press_rate_hz() {
             results.push(TestResult::info(
                 "Avg Key Rate",
                 format!("{:.1} keys/s{}", avg, approximate),
@@ -419,21 +608,8 @@ impl KeyboardTest for PollingRateTest {
             ));
         }
 
-        if let Some(max) = self.max_interval_us {
-            results.push(TestResult::info(
-                "Longest Gap",
-                format!("{:.2} ms", max as f64 / 1000.0),
-            ));
-        }
-
-        // Spread of inter-key gaps. This reflects typing rhythm far more than
-        // the keyboard, so it is informational only.
-        if let Some(jitter) = self.jitter_us() {
-            results.push(TestResult::info(
-                "Gap Spread (σ)",
-                format!("{:.1} ms", jitter / 1000.0),
-            ));
-        }
+        // (How the gaps between keys are spread is in the Timing view: only
+        // gaps under 100 ms are kept here)
 
         results.push(TestResult::info(
             "Progress",
@@ -447,8 +623,9 @@ impl KeyboardTest for PollingRateTest {
         self.start_time = None;
         self.intervals_us.clear();
         self.report_gaps_us.clear();
+        self.press_gaps = (0, 0);
         self.last_event = None;
-        self.last_any_event = None;
+        self.last_report = None;
         self.event_count = 0;
         self.min_interval_us = None;
         self.max_interval_us = None;
@@ -729,16 +906,73 @@ mod tests {
         // delivers every report at a connection event: all gaps are
         // multiples of the interval, so also of 2, 4 or 8 ms
         for interval_ms in [10u64, 20, 30, 40] {
-            let gaps: Vec<u64> = (0..40u64)
+            let mut gaps: Vec<u64> = (0..40u64)
                 .map(|i| interval_ms * 1000 * (1 + i % 3))
                 .filter(|us| *us < 100_000)
                 .collect();
             assert!(gaps.len() >= MIN_QUANTIZATION_SAMPLES);
-            assert_eq!(estimate_quantization_us(&gaps), None, "{interval_ms} ms");
+            // A few reports held up on their way change nothing
+            for late in [0, 1700, 3100, 4300] {
+                gaps.push(interval_ms * 2000 + late);
+                let interval = report_interval_us(gaps.iter().copied());
+                assert_eq!(interval, Some(interval_ms * 1000), "{interval_ms} {late}");
+            }
+            // On Bluetooth that is no polling rate, nor is it taken for one
+            // while the connection is not known
+            for link in [Link::Bluetooth, Link::Unknown] {
+                assert_eq!(polling_rate_hz(link, interval_ms * 1000), None);
+            }
         }
         // A real 500 Hz grid filled by human timing is still recognised
-        let gaps: Vec<u64> = (0..40u64).map(|i| 2_000 * (11 + (i * 7) % 23)).collect();
-        assert_eq!(estimate_quantization_us(&gaps), Some(2_000));
+        let gaps = (0..40u64).map(|i| 2_000 * (11 + (i * 7) % 23));
+        assert_eq!(report_interval_us(gaps), Some(2_000));
+    }
+
+    #[test]
+    fn a_rhythm_that_favours_a_coarser_grid_is_not_the_interval() {
+        // A 125 Hz keyboard, 80 gaps of which three quarters are an even
+        // number of reports: the others show the 8 ms grid
+        let gaps = (0..80u64).map(|i| 8_000 * if i % 4 == 0 { 7 } else { 6 + 2 * (i % 3) });
+        assert_eq!(report_interval_us(gaps), Some(8_000));
+    }
+
+    #[test]
+    fn only_a_polled_connection_gets_a_polling_rate() {
+        for (link, interval_us, hz) in [
+            (Link::Usb, 16_000, Some(62.5)),
+            (Link::Usb, 10_000, Some(100.0)),
+            (Link::Receiver, 1_000, Some(1000.0)),
+            (Link::Unknown, 8_000, Some(125.0)),
+            (Link::Unknown, 10_000, None),
+            (Link::Bluetooth, 8_000, None),
+            (Link::Internal, 8_000, None),
+            (Link::Virtual, 1_000, None),
+        ] {
+            assert_eq!(polling_rate_hz(link, interval_us), hz, "{link:?}");
+        }
+        assert_eq!(rate_label(62.5), "62.5 Hz");
+        assert_eq!(rate_label(1_000_000.0 / 11_250.0), "88.9 Hz");
+        assert_eq!(rate_label(125.0), "125 Hz");
+    }
+
+    #[test]
+    fn the_average_key_rate_covers_normal_typing() {
+        // 5 presses per second: every gap is over the 100 ms of a burst
+        let mut test = PollingRateTest::new(10, 100);
+        let t0 = Instant::now();
+        for i in 0..20u64 {
+            test.process_event(&press_at(
+                DEFAULT_KEY,
+                t0 + Duration::from_millis(i * 200),
+                0,
+            ));
+        }
+        // A pause is not typing
+        test.process_event(&press_at(DEFAULT_KEY, t0 + Duration::from_secs(60), 0));
+        assert!((test.press_rate_hz().unwrap() - 5.0).abs() < 0.01);
+        assert!(test.intervals_us().is_empty());
+        test.reset();
+        assert_eq!(test.press_rate_hz(), None);
     }
 
     #[test]

@@ -31,6 +31,7 @@
 //! ```
 
 use crate::keyboard::remap::FnKeyMode;
+use crate::keyboard::{FormFactor, LayoutChoice, Legend};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
@@ -108,7 +109,7 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
 }
 
 /// Get the platform-specific config directory without the `dirs` crate.
-fn platform_config_dir() -> Option<PathBuf> {
+pub(crate) fn platform_config_dir() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         linux_config_dir(
@@ -199,9 +200,9 @@ fn sudo_user() -> Option<SudoUser> {
 }
 
 /// Under sudo, hand a file or directory created in the invoking user's
-/// config directory to that user: owned by root, it could not be saved
-/// again by a run without sudo.
-fn give_to_invoking_user(path: &Path) {
+/// config directory (or a report) to that user: owned by root, it could not
+/// be saved again by a run without sudo.
+pub(crate) fn give_to_invoking_user(path: &Path) {
     #[cfg(target_os = "linux")]
     if let Some(user) = sudo_user() {
         use std::os::unix::ffi::OsStrExt;
@@ -285,6 +286,8 @@ mod saturating {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
+    /// Which keyboard is being tested
+    pub keyboard: KeyboardConfig,
     /// Polling rate test settings
     pub polling: PollingConfig,
     /// Stickiness detection settings
@@ -296,6 +299,23 @@ pub struct Config {
     /// OEM key and remapping settings
     #[serde(default)]
     pub oem_keys: OemKeyConfig,
+}
+
+/// The keyboard being tested: which keys to expect, and what is on them
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyboardConfig {
+    /// Size, which decides which key sections the auto test expects: `auto`
+    /// (the ones a key is pressed of), `full`, `96`, `tkl`, `75`, `65`, `60`,
+    /// `40`, `laptop`, `numpad`, or `pad` (a macro pad, a one-handed keypad,
+    /// half of a split keyboard: only the keys pressed are checked)
+    pub size: FormFactor,
+    /// Physical layout: `auto` (from the system's settings and the keys
+    /// pressed), `ansi`, `iso`, `jis`, `abnt2` or `ks`
+    pub layout: LayoutChoice,
+    /// What is printed on the keys, as an xkb layout (`us`, `gb`, `de`, `fr`,
+    /// ...); empty to go by the system's settings
+    pub legends: String,
 }
 
 /// Polling rate test configuration
@@ -518,6 +538,11 @@ impl Config {
     /// (a file that does not parse, values that were clamped) for the user.
     pub fn load_reporting() -> ConfigLoad {
         match config_path() {
+            // Nothing saved yet
+            Ok(path) if !path.exists() => ConfigLoad {
+                path: Some(path),
+                ..ConfigLoad::default()
+            },
             Ok(path) => Self::load_reporting_from(&path),
             Err(e) => ConfigLoad {
                 error: Some(e.to_string()),
@@ -526,14 +551,15 @@ impl Config {
         }
     }
 
-    /// [`Config::load_reporting`] for a specific file. A missing file gives
-    /// the defaults without a note.
+    /// [`Config::load_reporting`] for the file the user named. If it is
+    /// missing, its name may be mistyped.
     pub fn load_reporting_from(path: &Path) -> ConfigLoad {
         let mut load = ConfigLoad {
             path: Some(path.to_path_buf()),
             ..ConfigLoad::default()
         };
         if !path.exists() {
+            load.error = Some("no such file".to_string());
             return load;
         }
         let parsed = fs::read_to_string(path)
@@ -647,6 +673,17 @@ impl Config {
             WARNING_DURATION_SECS_MIN,
             WARNING_DURATION_SECS_MAX,
         );
+        let legends = &mut self.keyboard.legends;
+        if legends.trim() == "auto" {
+            legends.clear();
+        }
+        if !legends.trim().is_empty() && Legend::for_xkb(legends).is_none() {
+            changes.push(format!(
+                "keyboard.legends = {legends:?} is not a layout known here, using the \
+                 system's (start with --legends and no value for a list)"
+            ));
+            legends.clear();
+        }
         changes
     }
 
@@ -777,6 +814,32 @@ mod tests {
 
         // Cleanup
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn keyboard_settings_survive_saving() {
+        for (size, layout) in FormFactor::ALL
+            .into_iter()
+            .zip(LayoutChoice::ALL.into_iter().cycle())
+        {
+            let mut config = Config::default();
+            config.keyboard.size = size;
+            config.keyboard.layout = layout;
+            config.keyboard.legends = "de".to_string();
+            let text = toml::to_string_pretty(&config).unwrap();
+            assert!(
+                text.contains(&format!("size = \"{}\"", size.id())),
+                "{text}"
+            );
+            let loaded: Config = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.keyboard.size, size);
+            assert_eq!(loaded.keyboard.layout, layout);
+            assert_eq!(loaded.keyboard.legends, "de");
+        }
+        // Files written before the section existed
+        let old: Config = toml::from_str("[ui]\ntheme = \"Light\"\n").unwrap();
+        assert_eq!(old.keyboard.size, FormFactor::Auto);
+        assert_eq!(old.keyboard.layout, LayoutChoice::Auto);
     }
 
     #[test]
@@ -1187,9 +1250,10 @@ show_notifications = true
         assert_eq!(load.adjusted.len(), 1);
         assert!(load.notes()[0].contains("ui.refresh_rate_hz = 0"));
 
-        // A missing file is the defaults, nothing to report
+        // A name that is mistyped is not passed over, and can be saved to
         let load = Config::load_reporting_from(&temp_path("missing"));
-        assert!(load.error.is_none() && load.notes().is_empty());
+        assert!(load.notes()[0].contains("defaults in effect (no such file)"));
+        assert!(!load.unreadable());
     }
 
     #[test]
@@ -1220,5 +1284,34 @@ show_notifications = true
             toml::to_string_pretty(&config).unwrap(),
             toml::to_string_pretty(&original).unwrap()
         );
+    }
+
+    #[test]
+    fn an_unknown_key_label_layout_is_reported_and_not_used() {
+        let load = |legends: &str| {
+            let path = temp_path("legends");
+            fs::write(&path, format!("[keyboard]\nlegends = \"{legends}\"\n")).unwrap();
+            let load = Config::load_reporting_from(&path);
+            let _ = fs::remove_file(&path);
+            assert!(load.error.is_none() && !load.unreadable());
+            (load.config.keyboard.legends.clone(), load.notes())
+        };
+        for unknown in ["german", "klingon", "fr:ergol"] {
+            let (legends, notes) = load(unknown);
+            assert_eq!(legends, "", "{unknown}");
+            assert_eq!(notes.len(), 1);
+            let note = &notes[0];
+            assert!(
+                note.contains(&format!("keyboard.legends = \"{unknown}\"")),
+                "{note}"
+            );
+            assert!(note.contains("not a layout known here"), "{note}");
+            assert!(note.contains("--legends"), "{note}");
+        }
+        for known in ["de", "us:dvorak", "bg:phonetic", "de:nodeadkeys"] {
+            assert_eq!(load(known), (known.to_string(), Vec::new()));
+        }
+        assert_eq!(load(""), (String::new(), Vec::new()));
+        assert_eq!(load("auto"), (String::new(), Vec::new()));
     }
 }

@@ -742,7 +742,7 @@ impl KeyboardTest for VirtualKeyboardTest {
     fn get_results(&self) -> Vec<TestResult> {
         let mut results = vec![
             // Tooltip: Explain what this test measures
-            TestResult::info("--- What This Measures ---", ""),
+            TestResult::hint("--- What This Measures ---", ""),
             TestResult::info("Detects virtual/automated", "input vs physical keys"),
             TestResult::info("'v' injects z, x, c and", "checks they reach the app"),
             TestResult::info(
@@ -773,7 +773,7 @@ impl KeyboardTest for VirtualKeyboardTest {
                 self.diagnostic.description().to_string(),
             ));
             if self.diagnostic == DiagnosticResult::NotTested {
-                results.push(TestResult::info(
+                results.push(TestResult::hint(
                     "Action",
                     "Press 'v' to send virtual test keys".to_string(),
                 ));
@@ -788,7 +788,7 @@ impl KeyboardTest for VirtualKeyboardTest {
                 results.push(TestResult::info("Injected Keys", summary));
             }
         }
-        results.push(TestResult::info(
+        results.push(TestResult::hint(
             "Note",
             "Single keys are verified by the Auto test sweep",
         ));

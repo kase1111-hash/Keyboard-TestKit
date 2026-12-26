@@ -4,7 +4,7 @@
 //! system-registered hotkeys (desktop environment shortcuts on Linux).
 
 use super::{InputSource, KeyboardTest, ResultStatus, TestResult};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
+use crate::keyboard::{key_name, keymap, KeyCode, KeyEvent, KeyEventType};
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
@@ -28,6 +28,8 @@ const COMMON_CONFLICTS: &[(&str, &[&str])] = &[
     ("Ctrl+Shift+Escape", &["Task manager"]),
     // Works without a modifier, so it is recorded even when pressed alone
     ("PrintScreen", &["Screenshot"]),
+    // One key sends all three
+    ("Shift+Super+F23", &["Copilot key"]),
 ];
 
 /// A system-registered shortcut discovered by enumeration
@@ -228,6 +230,9 @@ pub struct ShortcutTest {
     last_shortcut: Option<ShortcutEvent>,
     /// System-registered shortcuts discovered at startup
     system_shortcuts: Vec<SystemShortcut>,
+    /// Whether the auto test is asking for every key (see
+    /// [`ShortcutTest::set_key_sweep`])
+    key_sweep: bool,
     /// Whether the input source reports modifier keys. Legacy terminals and
     /// the Windows console never do, so no combo can be recorded there.
     modifiers_reported: bool,
@@ -245,6 +250,7 @@ impl ShortcutTest {
             start_time: None,
             last_shortcut: None,
             system_shortcuts,
+            key_sweep: false,
             modifiers_reported: true,
         }
     }
@@ -253,6 +259,13 @@ impl ShortcutTest {
     /// which only evdev and the kitty keyboard protocol report.
     pub fn set_input_source(&mut self, source: InputSource) {
         self.modifiers_reported = source.can_report(keymap::KEY_LSHIFT);
+    }
+
+    /// Say whether the auto test is asking the user to press every key once:
+    /// a key by itself is no use of a shortcut then, though the system has one
+    /// on it.
+    pub fn set_key_sweep(&mut self, on: bool) {
+        self.key_sweep = on;
     }
 
     /// Get system-registered shortcuts
@@ -274,8 +287,7 @@ impl ShortcutTest {
 
     /// Get key name for display
     fn get_key_name(key: KeyCode) -> String {
-        let info = keymap::get_key_info(key);
-        info.name.to_string()
+        key_name(key).into_owned()
     }
 
     /// Check if a combo is a known conflict
@@ -297,7 +309,7 @@ impl ShortcutTest {
         let description = Self::check_known_conflict(&combo);
         let is_known = description.is_some();
         // Without a modifier only a known system hotkey (PrintScreen) counts
-        if prefix.is_empty() && !is_known {
+        if prefix.is_empty() && (!is_known || self.key_sweep) {
             return;
         }
 
@@ -388,7 +400,7 @@ impl KeyboardTest for ShortcutTest {
     fn get_results(&self) -> Vec<TestResult> {
         let mut results = vec![
             // Tooltip: Explain what this test measures
-            TestResult::info("--- What This Measures ---", ""),
+            TestResult::hint("--- What This Measures ---", ""),
             TestResult::info("Detects modifier combos", "(Ctrl/Alt/Shift + keys)"),
             TestResult::info("Flags shortcuts that may", "conflict with apps/system"),
             TestResult::info("Look for: working combos,", "no unexpected conflicts"),
@@ -399,11 +411,11 @@ impl KeyboardTest for ShortcutTest {
             // Ctrl+W arrives as a plain W: "0 conflicts" would be a result
             // this input cannot produce
             results.push(TestResult::info("Known Conflicts", "n/a (terminal input)"));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "Modifier keys",
                 "are not reported by this terminal;",
             ));
-            results.push(TestResult::info(
+            results.push(TestResult::hint(
                 "combos need evdev",
                 "(Linux) or the kitty protocol",
             ));
@@ -488,7 +500,7 @@ impl KeyboardTest for ShortcutTest {
         }
 
         // Known conflicts reference
-        results.push(TestResult::info("--- Common Conflicts ---", ""));
+        results.push(TestResult::hint("--- Common Conflicts ---", ""));
         for (combo, _) in COMMON_CONFLICTS.iter().take(5) {
             results.push(TestResult::info("  ", combo.to_string()));
         }
@@ -610,5 +622,21 @@ mod tests {
         assert_eq!(test.total_shortcuts(), 1);
         assert_eq!(test.conflict_count(), 0);
         assert_eq!(test.recent_shortcuts(1)[0].combo, "Ctrl+Shift+A");
+    }
+
+    #[test]
+    fn a_single_key_the_sweep_asks_for_is_no_shortcut() {
+        const PRINT_SCREEN: KeyCode = KeyCode(99);
+        let mut test = ShortcutTest::new();
+        test.set_key_sweep(true);
+        chord(&mut test, &[PRINT_SCREEN]);
+        assert_eq!((test.total_shortcuts(), test.conflict_count()), (0, 0));
+        // Not so with a modifier
+        chord(&mut test, &[KEY_LCTRL, KeyCode(17)]);
+        assert_eq!((test.total_shortcuts(), test.conflict_count()), (1, 1));
+        test.set_key_sweep(false);
+        chord(&mut test, &[PRINT_SCREEN]);
+        assert_eq!(test.recent_shortcuts(1)[0].combo, "PrintScreen");
+        assert_eq!(test.conflict_count(), 2);
     }
 }

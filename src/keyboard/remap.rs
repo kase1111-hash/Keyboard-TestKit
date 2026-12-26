@@ -1,9 +1,8 @@
-//! Key remapping and OEM/FN key restoration module
+//! Key remapping and FN+key combinations
 //!
-//! This module provides functionality for:
-//! - Capturing and identifying OEM-specific key presses
-//! - Remapping keys to different scancodes
-//! - Restoring FN key functionality when OEM software is removed
+//! Works out what a key press stands for under the user's key mappings and
+//! FN combinations. The OEM/FN view shows the result; nothing is sent to
+//! other programs here (`--mapper` carries out the `key_mappings`).
 //!
 //! ## Usage
 //!
@@ -16,8 +15,8 @@
 //! // Add custom key mapping (e.g., map CapsLock to Escape)
 //! remapper.add_mapping(58, 1); // CapsLock (58) -> Escape (1)
 //!
-//! // Enable FN key restoration
-//! remapper.set_fn_mode(FnKeyMode::RestoreWithModifier);
+//! // Have FN+1 to FN+= stand for F1 to F12
+//! remapper.set_fn_mode(FnKeyMode::MapToFKeys);
 //! ```
 
 use super::KeyCode;
@@ -25,21 +24,96 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// Describes how the FN key should be handled
+/// Which FN+key combinations the OEM/FN view takes to stand for another key.
+///
+/// The user's own combinations (`fn_combos` in the config) count in every
+/// mode but [`FnKeyMode::Disabled`]; the mode picks built-in ones to add.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum FnKeyMode {
-    /// Don't modify FN key behavior
+    /// Take no notice of combinations
     Disabled,
-    /// Capture FN key presses but don't remap
+    /// Show the FN key, with no built-in combinations
     #[default]
     CaptureOnly,
-    /// Restore FN key as a modifier (like Ctrl/Alt)
+    /// FN is a full modifier: every built-in combination
     RestoreWithModifier,
-    /// Map FN+key combinations to F-keys
+    /// Combinations for F-keys only
     MapToFKeys,
-    /// Map FN+key combinations to media keys
+    /// Combinations for media keys only
     MapToMedia,
 }
+
+impl FnKeyMode {
+    /// Name shown in the UI.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Disabled => "Disabled",
+            Self::CaptureOnly => "Capture Only",
+            Self::MapToFKeys => "Map to F-Keys",
+            Self::MapToMedia => "Map to Media",
+            Self::RestoreWithModifier => "Restore as Modifier",
+        }
+    }
+
+    /// What the mode does, in a few words.
+    pub fn effect(self) -> &'static str {
+        match self {
+            Self::Disabled => "FN combos are ignored",
+            Self::CaptureOnly => "only fn_combos of your config",
+            Self::MapToFKeys => "FN+1 to FN+= stand for F1-F12",
+            Self::MapToMedia => "FN+arrows/Space: media keys",
+            Self::RestoreWithModifier => "F1-F12, media, Delete, Sleep",
+        }
+    }
+
+    /// The mode after this one, in the order the UI steps through them.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Disabled => Self::CaptureOnly,
+            Self::CaptureOnly => Self::MapToFKeys,
+            Self::MapToFKeys => Self::MapToMedia,
+            Self::MapToMedia => Self::RestoreWithModifier,
+            Self::RestoreWithModifier => Self::Disabled,
+        }
+    }
+
+    /// Whether the mode has a built-in combination that stands for `result`.
+    fn includes(self, result: u16) -> bool {
+        match self {
+            Self::Disabled | Self::CaptureOnly => false,
+            Self::MapToFKeys => matches!(result, 59..=68 | 87 | 88),
+            Self::MapToMedia => matches!(result, 113..=115 | 163..=166),
+            Self::RestoreWithModifier => true,
+        }
+    }
+}
+
+/// Built-in FN+key combinations and what they stand for: the ones usual on
+/// small and laptop keyboards. The [`FnKeyMode`] says which are in effect.
+const BUILT_IN_FN_COMBOS: &[(u16, u16)] = &[
+    // Number row -> F1-F12
+    (2, 59),
+    (3, 60),
+    (4, 61),
+    (5, 62),
+    (6, 63),
+    (7, 64),
+    (8, 65),
+    (9, 66),
+    (10, 67),
+    (11, 68),
+    (12, 87),
+    (13, 88),
+    // Arrow keys and Space -> media keys
+    (105, 165), // Left -> Previous
+    (106, 163), // Right -> Next
+    (103, 115), // Up -> Volume Up
+    (108, 114), // Down -> Volume Down
+    (57, 164),  // Space -> Play/Pause
+    // Others
+    (14, 111), // Backspace -> Delete
+    (1, 142),  // Esc -> Sleep
+];
 
 /// Describes how to handle unmapped/unknown key presses
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,7 +184,7 @@ pub struct KeyRemapper {
     unknown_behavior: UnknownKeyBehavior,
     /// History of captured OEM/unknown keys
     captured_keys: HashMap<u16, CapturedKey>,
-    /// FN+key to result mappings
+    /// The user's own FN+key combinations: key -> what it stands for
     fn_combos: HashMap<u16, u16>,
     /// Whether remapping is enabled
     enabled: bool,
@@ -125,49 +199,16 @@ impl Default for KeyRemapper {
 impl KeyRemapper {
     /// Create a new key remapper with default settings
     pub fn new() -> Self {
-        let mut remapper = Self {
+        Self {
             mappings: HashMap::new(),
             fn_mode: FnKeyMode::CaptureOnly,
             fn_held: false,
-            fn_scancodes: vec![464, 480], // Common FN key scancodes
+            fn_scancodes: vec![super::keymap::KEY_FN.0],
             unknown_behavior: UnknownKeyBehavior::CaptureAndPassThrough,
             captured_keys: HashMap::new(),
             fn_combos: HashMap::new(),
             enabled: true,
-        };
-
-        // Set up default FN+key combos (number row -> F-keys)
-        remapper.setup_default_fn_combos();
-
-        remapper
-    }
-
-    /// Set up default FN+key combinations
-    fn setup_default_fn_combos(&mut self) {
-        // FN + number row -> F1-F10
-        self.fn_combos.insert(2, 59); // 1 -> F1
-        self.fn_combos.insert(3, 60); // 2 -> F2
-        self.fn_combos.insert(4, 61); // 3 -> F3
-        self.fn_combos.insert(5, 62); // 4 -> F4
-        self.fn_combos.insert(6, 63); // 5 -> F5
-        self.fn_combos.insert(7, 64); // 6 -> F6
-        self.fn_combos.insert(8, 65); // 7 -> F7
-        self.fn_combos.insert(9, 66); // 8 -> F8
-        self.fn_combos.insert(10, 67); // 9 -> F9
-        self.fn_combos.insert(11, 68); // 0 -> F10
-        self.fn_combos.insert(12, 87); // - -> F11
-        self.fn_combos.insert(13, 88); // = -> F12
-
-        // FN + arrow keys -> media controls (common laptop layout)
-        self.fn_combos.insert(105, 165); // Left -> Previous
-        self.fn_combos.insert(106, 163); // Right -> Next
-        self.fn_combos.insert(103, 115); // Up -> Volume Up
-        self.fn_combos.insert(108, 114); // Down -> Volume Down
-
-        // FN + other common mappings
-        self.fn_combos.insert(57, 164); // Space -> Play/Pause
-        self.fn_combos.insert(14, 111); // Backspace -> Delete
-        self.fn_combos.insert(1, 142); // Esc -> Sleep
+        }
     }
 
     /// Enable or disable remapping
@@ -200,6 +241,12 @@ impl KeyRemapper {
         if !self.fn_scancodes.contains(&scancode) {
             self.fn_scancodes.push(scancode);
         }
+    }
+
+    /// Stop treating a scancode as an FN key
+    pub fn remove_fn_scancode(&mut self, scancode: u16) {
+        self.fn_scancodes.retain(|c| *c != scancode);
+        self.fn_held = false;
     }
 
     /// Check if a scancode is an FN key
@@ -247,9 +294,22 @@ impl KeyRemapper {
         self.fn_combos.remove(&key)
     }
 
-    /// Get all FN+key combinations
+    /// The user's own FN+key combinations
     pub fn fn_combos(&self) -> &HashMap<u16, u16> {
         &self.fn_combos
+    }
+
+    /// What FN+key stands for in the current mode, if anything
+    pub fn fn_combo(&self, key: u16) -> Option<u16> {
+        if self.fn_mode == FnKeyMode::Disabled {
+            return None;
+        }
+        self.fn_combos.get(&key).copied().or_else(|| {
+            BUILT_IN_FN_COMBOS
+                .iter()
+                .find(|(k, result)| *k == key && self.fn_mode.includes(*result))
+                .map(|(_, result)| *result)
+        })
     }
 
     /// Get captured/unknown keys
@@ -277,8 +337,8 @@ impl KeyRemapper {
         }
 
         // Handle FN+key combinations when FN is held
-        if self.fn_held && pressed && self.fn_mode != FnKeyMode::Disabled {
-            if let Some(&result) = self.fn_combos.get(&scancode) {
+        if self.fn_held && pressed {
+            if let Some(result) = self.fn_combo(scancode) {
                 // Capture the original key
                 self.capture_key(scancode, pressed, None);
 
@@ -476,6 +536,66 @@ mod tests {
             }
             _ => panic!("Expected FnCombo result"),
         }
+    }
+
+    #[test]
+    fn each_fn_mode_does_what_its_name_says() {
+        const F1: u16 = 59;
+        const DELETE: u16 = 111;
+        const PLAY: u16 = 164;
+        // Backspace is the user's own combination here
+        let results = |mode| {
+            let mut remapper = KeyRemapper::new();
+            remapper.set_fn_mode(mode);
+            remapper.add_fn_combo(14, 113);
+            remapper.process_key(KeyCode::new(464), true);
+            // 1, Space, Esc, Backspace, A
+            [2, 57, 1, 14, 30].map(|key| match remapper.process_key(KeyCode::new(key), true) {
+                RemapResult::FnCombo { result, .. } => Some(result.as_u16()),
+                _ => None,
+            })
+        };
+        use FnKeyMode as M;
+        assert_eq!(results(M::Disabled), [None; 5]);
+        assert_eq!(results(M::CaptureOnly), [None, None, None, Some(113), None]);
+        assert_eq!(
+            results(M::MapToFKeys),
+            [Some(F1), None, None, Some(113), None]
+        );
+        assert_eq!(
+            results(M::MapToMedia),
+            [None, Some(PLAY), None, Some(113), None]
+        );
+        assert_eq!(
+            results(M::RestoreWithModifier),
+            [Some(F1), Some(PLAY), Some(142), Some(113), None]
+        );
+        let mut remapper = KeyRemapper::new();
+        remapper.set_fn_mode(M::RestoreWithModifier);
+        assert_eq!(remapper.fn_combo(14), Some(DELETE));
+    }
+
+    #[test]
+    fn every_fn_mode_is_reached_and_described() {
+        let mut mode = FnKeyMode::default();
+        let mut names = std::collections::HashSet::new();
+        while names.insert((mode.name(), mode.effect())) {
+            mode = mode.next();
+        }
+        assert_eq!((names.len(), mode), (5, FnKeyMode::default()));
+    }
+
+    #[test]
+    fn fn_d_is_no_fn_key() {
+        let mut remapper = KeyRemapper::new();
+        remapper.process_key(KeyCode::new(480), true);
+        assert!(!remapper.is_fn_held());
+        // Unless the user says their keyboard sends it for FN
+        remapper.add_fn_scancode(480);
+        remapper.process_key(KeyCode::new(480), true);
+        assert!(remapper.is_fn_held());
+        remapper.remove_fn_scancode(480);
+        assert!(!remapper.is_fn_held() && !remapper.is_fn_key(480));
     }
 
     #[test]

@@ -33,7 +33,10 @@
 //! ```
 
 use crate::config::Config;
-use crate::keyboard::keymap::KeyCode;
+use crate::keyboard::evdev_listener::{
+    eviocgrab, iow_int, InputEvent, EV_KEY, EV_SYN, INPUT_EVENT_SIZE,
+};
+use crate::keyboard::{key_name, KeyCode};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -96,31 +99,14 @@ impl From<io::Error> for MapperError {
     }
 }
 
-/// A raw input event from the kernel (matches struct input_event)
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct InputEvent {
-    tv_sec: i64,
-    tv_usec: i64,
-    event_type: u16,
-    code: u16,
-    value: i32,
-}
-
-const EV_SYN: u16 = 0x00;
-const EV_KEY: u16 = 0x01;
 const EV_MSC: u16 = 0x04;
-const INPUT_EVENT_SIZE: usize = std::mem::size_of::<InputEvent>();
 
 // uinput ioctl constants
 const UINPUT_MAX_NAME_SIZE: usize = 80;
-const UI_SET_EVBIT: libc::c_ulong = 0x40045564;
-const UI_SET_KEYBIT: libc::c_ulong = 0x40045565;
-const UI_DEV_CREATE: libc::c_ulong = 0x5501;
-const UI_DEV_DESTROY: libc::c_ulong = 0x5502;
-
-// EVIOCGRAB ioctl for exclusive device access
-const EVIOCGRAB: libc::c_ulong = 0x40044590;
+const UI_SET_EVBIT: u64 = iow_int(b'U', 100);
+const UI_SET_KEYBIT: u64 = iow_int(b'U', 101);
+const UI_DEV_CREATE: u64 = 0x5501;
+const UI_DEV_DESTROY: u64 = 0x5502;
 
 /// uinput_user_dev structure for device setup
 #[repr(C)]
@@ -170,7 +156,7 @@ impl MapperPreset {
         mappings.insert(248, 248); // Pass through (identity, ensures recognition)
 
         // Screenshot key (if present) → Print Screen
-        mappings.insert(414, 99); // KEY_SELECTIVE_SCREENSHOT → KEY_PRINT
+        mappings.insert(634, 99); // KEY_SELECTIVE_SCREENSHOT → KEY_PRINT
 
         Self {
             name: "ASUS ROG Zephyrus G14".to_string(),
@@ -259,11 +245,11 @@ impl KeyMapper {
         let input_fd = input_device.as_raw_fd();
         // SAFETY: EVIOCGRAB is a safe ioctl that grants exclusive access to an evdev device.
         // The fd is valid because we just opened it successfully.
-        let grab_result = unsafe { libc::ioctl(input_fd, EVIOCGRAB, 1 as libc::c_int) };
+        let grab_result = unsafe { libc::ioctl(input_fd, eviocgrab() as _, 1 as libc::c_int) };
         if grab_result < 0 {
             // Clean up uinput on failure
             unsafe {
-                libc::ioctl(uinput_fd, UI_DEV_DESTROY);
+                libc::ioctl(uinput_fd, UI_DEV_DESTROY as _);
                 libc::close(uinput_fd);
             }
             return Err(MapperError::PermissionDenied(format!(
@@ -314,20 +300,20 @@ impl KeyMapper {
         // virtual device supports before creation.
         unsafe {
             // Enable EV_KEY and EV_SYN event types
-            if libc::ioctl(fd, UI_SET_EVBIT, EV_KEY as libc::c_int) < 0 {
+            if libc::ioctl(fd, UI_SET_EVBIT as _, EV_KEY as libc::c_int) < 0 {
                 libc::close(fd);
                 return Err(MapperError::UinputFailed(
                     "Failed to set EV_KEY".to_string(),
                 ));
             }
-            if libc::ioctl(fd, UI_SET_EVBIT, EV_SYN as libc::c_int) < 0 {
+            if libc::ioctl(fd, UI_SET_EVBIT as _, EV_SYN as libc::c_int) < 0 {
                 libc::close(fd);
                 return Err(MapperError::UinputFailed(
                     "Failed to set EV_SYN".to_string(),
                 ));
             }
             // Also support EV_MSC for scancode passthrough
-            if libc::ioctl(fd, UI_SET_EVBIT, EV_MSC as libc::c_int) < 0 {
+            if libc::ioctl(fd, UI_SET_EVBIT as _, EV_MSC as libc::c_int) < 0 {
                 libc::close(fd);
                 return Err(MapperError::UinputFailed(
                     "Failed to set EV_MSC".to_string(),
@@ -336,7 +322,7 @@ impl KeyMapper {
 
             // Enable all key codes 0-767 (KEY_MAX)
             for key in 0..768 {
-                libc::ioctl(fd, UI_SET_KEYBIT, key as libc::c_int);
+                libc::ioctl(fd, UI_SET_KEYBIT as _, key as libc::c_int);
             }
         }
 
@@ -386,7 +372,7 @@ impl KeyMapper {
         // Create the device
         // SAFETY: UI_DEV_CREATE finalizes the virtual device. The fd is valid
         // and the device info has been written.
-        if unsafe { libc::ioctl(fd, UI_DEV_CREATE) } < 0 {
+        if unsafe { libc::ioctl(fd, UI_DEV_CREATE as _) } < 0 {
             unsafe { libc::close(fd) };
             return Err(MapperError::UinputFailed(
                 "Failed to create uinput device".to_string(),
@@ -490,8 +476,8 @@ impl Drop for KeyMapper {
         // SAFETY: Releasing the grab and destroying the uinput device are
         // cleanup operations on valid file descriptors.
         unsafe {
-            libc::ioctl(input_fd, EVIOCGRAB, 0 as libc::c_int);
-            libc::ioctl(self.uinput_fd, UI_DEV_DESTROY);
+            libc::ioctl(input_fd, eviocgrab() as _, 0 as libc::c_int);
+            libc::ioctl(self.uinput_fd, UI_DEV_DESTROY as _);
             libc::close(self.uinput_fd);
         }
         eprintln!("Key mapper cleaned up for {}", self.input_path.display());
@@ -720,11 +706,12 @@ pub fn run_mapper(
     eprintln!("Using device: {}", target_path.display());
     eprintln!("Active mappings:");
     for (from, to) in &mappings {
-        let from_info = crate::keyboard::keymap::get_key_info(KeyCode::new(*from));
-        let to_info = crate::keyboard::keymap::get_key_info(KeyCode::new(*to));
         eprintln!(
             "  {} (0x{:03X}) → {} (0x{:03X})",
-            from_info.name, from, to_info.name, to
+            key_name(KeyCode(*from)),
+            from,
+            key_name(KeyCode(*to)),
+            to
         );
     }
 
@@ -783,12 +770,20 @@ KERNEL=="uinput", GROUP="input", MODE="0660"
     .to_string()
 }
 
+/// The config file for the service: `named`, or that of the user who runs the
+/// install. systemd starts the service in `/`, so a path relative to the
+/// current folder would lead nowhere.
+fn service_config(named: Option<&Path>) -> io::Result<Option<PathBuf>> {
+    match named {
+        Some(path) => std::path::absolute(path).map(Some),
+        None => Ok(crate::config::config_path().ok()),
+    }
+}
+
 /// Install the mapper as a systemd service. The service reads `config`, or
 /// the config file of the user who ran the install (through sudo).
 pub fn install_service(preset: Option<&str>, config: Option<&Path>) -> Result<(), MapperError> {
-    let config = config
-        .map(Path::to_path_buf)
-        .or_else(|| crate::config::config_path().ok());
+    let config = service_config(config)?;
     let service_content = generate_systemd_service(preset, config.as_deref());
     let service_path = "/etc/systemd/system/keyboard-testkit-mapper.service";
 
@@ -840,8 +835,13 @@ pub fn install_service(preset: Option<&str>, config: Option<&Path>) -> Result<()
     eprintln!("Service installed to {}", service_path);
     if let Some(config) = &config {
         eprintln!(
-            "The service reads its key mappings from {}",
-            config.display()
+            "The service reads its key mappings from {}{}",
+            config.display(),
+            if config.exists() {
+                ""
+            } else {
+                " (no such file yet)"
+            }
         );
     }
     eprintln!("Udev rule installed to {}", udev_path);
@@ -957,6 +957,14 @@ mod tests {
             "ExecStart=/usr/local/bin/keyboard-testkit --mapper --config \
              \"/home/alice/.config/keyboard-testkit/config.toml\""
         ));
+        // It is started in another folder than the install
+        let relative = service_config(Some(Path::new("my-map.toml"))).unwrap();
+        let here = std::env::current_dir().unwrap().join("my-map.toml");
+        assert_eq!(relative, Some(here));
+        assert_eq!(
+            service_config(Some(config)).unwrap().as_deref(),
+            Some(config)
+        );
     }
 
     #[test]
@@ -987,6 +995,19 @@ mod tests {
             Some((PathBuf::from("/dev/input/event3"), 1))
         );
         assert_eq!(pick_device(&[], &[30]), None);
+    }
+
+    #[test]
+    fn uinput_requests_match_kernel_values_on_common_arches() {
+        #[cfg(not(any(
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        )))]
+        assert_eq!((UI_SET_EVBIT, UI_SET_KEYBIT), (0x4004_5564, 0x4004_5565));
     }
 
     #[test]

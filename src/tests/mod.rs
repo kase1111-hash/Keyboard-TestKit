@@ -58,6 +58,8 @@ pub use auto_test::{
     InputSource, Severity, StepKind, StepOutcome, IDLE_DURATION,
 };
 pub use bounce::HoldReleaseTest;
+// The report rates the rollover as the view does
+pub(crate) use auto_test::GOOD_ROLLOVER;
 // The config clamps its bounce window to the range the test accepts
 pub(crate) use bounce::{DEFAULT_BOUNCE_WINDOW_MS, MAX_BOUNCE_WINDOW_MS, MIN_BOUNCE_WINDOW_MS};
 pub use latency::EventTimingTest;
@@ -113,6 +115,9 @@ pub struct TestResult {
     pub value: String,
     /// Status indicator that affects visual styling in the UI
     pub status: ResultStatus,
+    /// A help text for the user in front of the view, or the heading of one:
+    /// not a result, so reports leave it out
+    pub hint: bool,
 }
 
 impl TestResult {
@@ -121,6 +126,7 @@ impl TestResult {
             label: label.into(),
             value: value.into(),
             status,
+            hint: false,
         }
     }
 
@@ -138,6 +144,15 @@ impl TestResult {
 
     pub fn info(label: impl Into<String>, value: impl Into<String>) -> Self {
         Self::new(label, value, ResultStatus::Info)
+    }
+
+    /// A help text, or the heading of a block of them that ends at the next
+    /// blank row or heading.
+    pub fn hint(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            hint: true,
+            ..Self::info(label, value)
+        }
     }
 }
 

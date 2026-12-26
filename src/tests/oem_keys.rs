@@ -1,58 +1,44 @@
-//! OEM key capture and FN key restoration test module
+//! The OEM/FN view: keys beyond the standard ones
 //!
-//! This module provides testing and monitoring for:
-//! - OEM-specific key presses (media keys, brightness, etc.)
-//! - FN key functionality and restoration
-//! - Key remapping validation
-//! - Unknown/unmapped key detection
+//! Shows which media, brightness, macro and vendor keys arrive, with their
+//! names and codes, which key is Fn, and what FN combinations and key
+//! mappings would stand for. It changes no key: that is what the mapper
+//! (`--mapper`) is for.
 
-use super::{KeyboardTest, ResultStatus, TestResult};
-use crate::keyboard::remap::{FnKeyMode, KeyRemapper, RemapResult, RemapStats};
-use crate::keyboard::{keymap, KeyCode, KeyEvent, KeyEventType};
-use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use super::{InputSource, KeyboardTest, TestResult};
+use crate::keyboard::chord::{Chord, ChordDetector};
+use crate::keyboard::keymap::{is_oem_key, KEYMAP, KEY_UNIDENTIFIED, KEY_WAKEUP};
+use crate::keyboard::remap::{FnKeyMode, KeyRemapper, RemapResult};
+use crate::keyboard::{key_name, KeyCode, KeyEvent, KeyEventType};
 
-/// Record of an OEM key event
-#[derive(Debug, Clone)]
-pub struct OemKeyEvent {
-    /// The key code
-    pub key: KeyCode,
-    /// Human-readable name
-    pub name: String,
-    /// Event type (press/release)
-    pub event_type: KeyEventType,
-    /// When it occurred
-    pub timestamp: Instant,
-    /// Whether it was recognized as an OEM key
-    pub is_oem: bool,
-    /// Whether it was remapped
-    pub was_remapped: bool,
-    /// Target key if remapped
-    pub remapped_to: Option<KeyCode>,
+/// Something the view lists: a key, or one that sends a shortcut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Key(KeyCode),
+    Shortcut(Chord),
 }
 
-/// Test for OEM key capture and FN key restoration
+/// Test for OEM keys, the FN key and its combinations
 pub struct OemKeyTest {
     /// Key remapper for handling OEM keys
     remapper: KeyRemapper,
-    /// Remapping statistics
-    stats: RemapStats,
-    /// History of OEM key events
-    oem_events: VecDeque<OemKeyEvent>,
-    /// Detected OEM keys with press counts
-    detected_oem_keys: HashMap<u16, u32>,
-    /// Detected unknown keys (not in keymap)
-    detected_unknown: HashMap<u16, u32>,
+    /// Where key events come from
+    input_source: InputSource,
+    /// Keys beyond the standard ones and how often they were pressed, the
+    /// latest first
+    seen: Vec<(Seen, u32)>,
+    /// The latest key that may be the user's FN key and is not known as one
+    fn_candidate: Option<KeyCode>,
+    /// FN keys the user added in the view
+    added_fn_keys: Vec<KeyCode>,
+    /// Finds the keys that send a shortcut
+    chords: ChordDetector,
     /// FN key press count
     fn_press_count: u32,
     /// FN combo activations
     fn_combo_count: u32,
     /// Keys remapped count
     remapped_count: u32,
-    /// Test start time
-    start_time: Option<Instant>,
-    /// Last detected OEM key
-    last_oem_key: Option<OemKeyEvent>,
     /// Last FN combo result
     last_fn_combo: Option<(KeyCode, KeyCode)>,
 }
@@ -61,15 +47,14 @@ impl OemKeyTest {
     pub fn new() -> Self {
         Self {
             remapper: KeyRemapper::new(),
-            stats: RemapStats::new(),
-            oem_events: VecDeque::new(),
-            detected_oem_keys: HashMap::new(),
-            detected_unknown: HashMap::new(),
+            input_source: InputSource::Evdev,
+            seen: Vec::new(),
+            fn_candidate: None,
+            added_fn_keys: Vec::new(),
+            chords: ChordDetector::new(),
             fn_press_count: 0,
             fn_combo_count: 0,
             remapped_count: 0,
-            start_time: None,
-            last_oem_key: None,
             last_fn_combo: None,
         }
     }
@@ -79,6 +64,12 @@ impl OemKeyTest {
         let mut test = Self::new();
         test.remapper.set_fn_mode(mode);
         test
+    }
+
+    /// Tell the test where events come from: a terminal reports neither the
+    /// FN key nor most of the others, so their absence says nothing.
+    pub fn set_input_source(&mut self, source: InputSource) {
+        self.input_source = source;
     }
 
     /// Get reference to the remapper
@@ -111,17 +102,23 @@ impl OemKeyTest {
         self.remapper.add_fn_scancode(scancode);
     }
 
-    /// Add a direct key mapping (remap one key to another)
-    pub fn add_direct_mapping(&mut self, from_scancode: u16, to_scancode: u16) {
-        self.remapper.add_mapping(from_scancode, to_scancode);
+    /// Take the latest key that may be the user's FN key as one: a key
+    /// without a name, or the wake-up key, which many ThinkPads send for Fn.
+    /// Returns the key, or `None` if none has been pressed.
+    pub fn add_last_unknown_as_fn(&mut self) -> Option<KeyCode> {
+        let key = self.fn_candidate.take()?;
+        self.remapper.add_fn_scancode(key.as_u16());
+        self.added_fn_keys.push(key);
+        Some(key)
     }
 
-    /// Get the last detected unknown scancode (if any)
-    pub fn last_unknown_scancode(&self) -> Option<u16> {
-        self.detected_unknown
-            .iter()
-            .max_by_key(|(_, &count)| count)
-            .map(|(&scancode, _)| scancode)
+    /// Undo [`OemKeyTest::add_last_unknown_as_fn`] for every key added.
+    /// Returns those keys.
+    pub fn forget_added_fn_keys(&mut self) -> Vec<KeyCode> {
+        for key in &self.added_fn_keys {
+            self.remapper.remove_fn_scancode(key.as_u16());
+        }
+        std::mem::take(&mut self.added_fn_keys)
     }
 
     /// Add an FN+key combination mapping
@@ -134,95 +131,108 @@ impl OemKeyTest {
         self.remapper.is_fn_held()
     }
 
-    /// Get recently captured OEM/unknown keys
-    pub fn recent_captured(&self, count: usize) -> Vec<&OemKeyEvent> {
-        self.oem_events.iter().rev().take(count).collect()
+    /// Keys this program has no name for, except FN keys, with how often
+    /// each was pressed, by code
+    pub fn detected_unknown(&self) -> Vec<(KeyCode, u32)> {
+        let mut unknown: Vec<_> = self
+            .seen
+            .iter()
+            .filter_map(|(seen, presses)| match seen {
+                Seen::Key(key) if self.is_unknown(*key) => Some((*key, *presses)),
+                _ => None,
+            })
+            .collect();
+        unknown.sort_by_key(|(key, _)| key.0);
+        unknown
     }
 
-    /// Get all detected OEM keys with counts
-    pub fn detected_oem_keys(&self) -> &HashMap<u16, u32> {
-        &self.detected_oem_keys
+    fn is_unknown(&self, key: KeyCode) -> bool {
+        !KEYMAP.contains_key(&key) && !self.remapper.is_fn_key(key.as_u16())
     }
 
-    /// Get all detected unknown keys with counts
-    pub fn detected_unknown(&self) -> &HashMap<u16, u32> {
-        &self.detected_unknown
-    }
-
-    /// Apply the current remap result and record the event
-    fn record_event(&mut self, key: KeyCode, event_type: KeyEventType, result: &RemapResult) {
-        let scancode = key.as_u16();
-        let is_oem = keymap::is_oem_key(key);
-        let key_info = keymap::get_key_info(key);
-
-        // Track OEM keys
-        if is_oem && event_type == KeyEventType::Press {
-            *self.detected_oem_keys.entry(scancode).or_insert(0) += 1;
-        }
-
-        // Track unknown keys
-        if key_info.name == "Unknown" && event_type == KeyEventType::Press {
-            *self.detected_unknown.entry(scancode).or_insert(0) += 1;
-        }
-
-        // Determine if remapped and to what
-        let (was_remapped, remapped_to) = match result {
-            RemapResult::Remapped { to, .. } => {
-                if event_type == KeyEventType::Press {
-                    self.remapped_count += 1;
-                }
-                (true, Some(*to))
-            }
-            RemapResult::FnCombo { result, original } => {
-                if event_type == KeyEventType::Press {
-                    self.fn_combo_count += 1;
-                    self.last_fn_combo = Some((*original, *result));
-                }
-                (true, Some(*result))
-            }
-            RemapResult::FnModifier { pressed } => {
-                if *pressed {
-                    self.fn_press_count += 1;
-                }
-                (false, None)
-            }
-            _ => (false, None),
+    /// Count a press and move the key to the front of the list
+    fn record(&mut self, seen: Seen) {
+        let presses = match self.seen.iter().position(|(s, _)| *s == seen) {
+            Some(i) => self.seen.remove(i).1,
+            None => 0,
         };
-
-        // Create and store OEM event if relevant
-        if is_oem || was_remapped || key_info.name == "Unknown" {
-            let oem_event = OemKeyEvent {
-                key,
-                name: key_info.name.to_string(),
-                event_type,
-                timestamp: Instant::now(),
-                is_oem,
-                was_remapped,
-                remapped_to,
-            };
-
-            if event_type == KeyEventType::Press {
-                self.last_oem_key = Some(oem_event.clone());
-            }
-
-            self.oem_events.push_back(oem_event);
-
-            // Keep only last 100 events
-            if self.oem_events.len() > 100 {
-                self.oem_events.pop_front();
-            }
-        }
+        self.seen.insert(0, (seen, presses + 1));
     }
 
-    /// Get FN mode as display string
-    fn fn_mode_display(&self) -> &'static str {
-        match self.remapper.fn_mode() {
-            FnKeyMode::Disabled => "Disabled",
-            FnKeyMode::CaptureOnly => "Capture Only",
-            FnKeyMode::RestoreWithModifier => "Restore as Modifier",
-            FnKeyMode::MapToFKeys => "Map to F-Keys",
-            FnKeyMode::MapToMedia => "Map to Media",
+    /// Name of a listed key, and what else there is to say about it
+    fn describe(&self, seen: &Seen) -> String {
+        let key = match seen {
+            Seen::Key(key) => *key,
+            Seen::Shortcut(chord) => return chord.name(),
+        };
+        let note = if self.remapper.is_fn_key(key.as_u16()) {
+            " (counts as FN)"
+        } else if self.fn_candidate == Some(key) {
+            " (your FN key? Then press a)"
+        } else if key == KEY_UNIDENTIFIED {
+            " (the system has no code for it)"
+        } else if self.is_unknown(key) {
+            " (no name known)"
+        } else {
+            ""
+        };
+        format!("{}{}", key_name(key), note)
+    }
+
+    /// What arrived so far, or why nothing can
+    fn summary_rows(&self) -> Vec<TestResult> {
+        let raw = self.input_source == InputSource::Evdev;
+        let unnamed = self.detected_unknown().len();
+        let count = match (self.seen.len(), unnamed) {
+            (0, _) => "none yet: press FN, media and macro keys".to_string(),
+            (n, 0) => format!("{n} different"),
+            (n, unnamed) => format!("{n} different, {unnamed} without a name"),
+        };
+        let mut rows = Vec::new();
+        if let Some((last, _)) = self.seen.first() {
+            let code = match last {
+                Seen::Key(key) => format!("code {}: ", key.0),
+                Seen::Shortcut(_) => String::new(),
+            };
+            let value = format!("{code}{}", self.describe(last));
+            rows.push(TestResult::ok("Last OEM Key", value));
         }
+        if raw {
+            rows.push(TestResult::info("OEM Keys", count));
+            rows.push(if self.is_fn_held() {
+                TestResult::ok("FN Key Held", "Yes")
+            } else {
+                TestResult::info(
+                    "FN Key Held",
+                    match self.fn_press_count {
+                        // Most keyboards act on it themselves
+                        0 => "No (not seen: most keyboards send nothing for it)".to_string(),
+                        n => format!("No (pressed {n}x so far)"),
+                    },
+                )
+            });
+            return rows;
+        }
+        rows.push(TestResult::info(
+            "OEM Keys",
+            if self.seen.is_empty() {
+                "n/a (terminal input)".to_string()
+            } else {
+                format!("{} (others n/a: terminal input)", self.seen.len())
+            },
+        ));
+        rows.push(TestResult::info("FN Key Held", "n/a (terminal input)"));
+        rows.push(TestResult::hint(
+            "Why n/a",
+            "terminals do not pass on FN, brightness or vendor keys",
+        ));
+        if !cfg!(target_os = "linux") {
+            rows.push(TestResult::hint(
+                "To check them",
+                "see whether they work: volume, brightness, ...",
+            ));
+        }
+        rows
     }
 }
 
@@ -238,22 +248,42 @@ impl KeyboardTest for OemKeyTest {
     }
 
     fn description(&self) -> &'static str {
-        "Captures OEM-specific keys and provides FN key restoration"
+        "Shows media, macro and vendor keys, the FN key and its combinations"
     }
 
     fn process_event(&mut self, event: &KeyEvent) {
-        if self.start_time.is_none() {
-            self.start_time = Some(Instant::now());
+        let key = event.key;
+        let pressed = event.event_type == KeyEventType::Press;
+        let chord = if pressed {
+            self.chords.press(key, event.timestamp)
+        } else if self.input_source.has_precise_timestamps() {
+            self.chords.release(key, event.timestamp)
+        } else {
+            None
+        };
+        let result = self.remapper.process_key(key, pressed);
+
+        let fn_key = self.remapper.is_fn_key(key.as_u16());
+        if let Some(chord) = chord {
+            self.record(Seen::Shortcut(chord));
+        } else if pressed && (fn_key || is_oem_key(key) || self.is_unknown(key)) {
+            self.record(Seen::Key(key));
         }
-
-        // Process through remapper
-        let result = self
-            .remapper
-            .process_key(event.key, event.event_type == KeyEventType::Press);
-        self.stats.record(&result);
-
-        // Record the event
-        self.record_event(event.key, event.event_type, &result);
+        if !pressed {
+            return;
+        }
+        if !fn_key && (self.is_unknown(key) || key == KEY_WAKEUP) {
+            self.fn_candidate = Some(key);
+        }
+        match result {
+            RemapResult::Remapped { .. } => self.remapped_count += 1,
+            RemapResult::FnCombo { original, result } => {
+                self.fn_combo_count += 1;
+                self.last_fn_combo = Some((original, result));
+            }
+            RemapResult::FnModifier { .. } => self.fn_press_count += 1,
+            RemapResult::Unchanged(_) | RemapResult::Blocked(_) => {}
+        }
     }
 
     fn is_complete(&self) -> bool {
@@ -261,199 +291,100 @@ impl KeyboardTest for OemKeyTest {
     }
 
     fn get_results(&self) -> Vec<TestResult> {
-        let mut results = vec![
-            // Explanation header
-            TestResult::info("--- What This Measures ---", ""),
-            TestResult::info("Captures OEM/vendor keys", "(media, brightness, etc.)"),
-            TestResult::info("Restores FN key function", "when OEM software removed"),
-            TestResult::info("Maps FN+key combos to", "standard function keys"),
-            TestResult::info("", ""),
-            // FN key status
-            TestResult::info("--- FN Key Status ---", ""),
-        ];
-
-        let fn_status = if self.remapper.is_fn_held() {
-            ResultStatus::Ok
-        } else {
-            ResultStatus::Info
-        };
-        results.push(TestResult::new(
-            "FN Key Held",
-            if self.remapper.is_fn_held() {
-                "Yes"
-            } else {
-                "No"
-            },
-            fn_status,
-        ));
-
-        results.push(TestResult::info("FN Mode", self.fn_mode_display()));
-
+        // What was measured comes first: a small terminal shows a dozen rows
+        let mut results = self.summary_rows();
+        let mode = self.fn_mode();
         results.push(TestResult::info(
-            "FN Presses",
-            format!("{}", self.fn_press_count),
+            "FN Mode",
+            format!("{}: {}", mode.name(), mode.effect()),
         ));
-
-        results.push(TestResult::info(
-            "FN Combos Triggered",
-            format!("{}", self.fn_combo_count),
-        ));
-
-        // Last FN combo
-        if let Some((from, to)) = &self.last_fn_combo {
-            let from_info = keymap::get_key_info(*from);
-            let to_info = keymap::get_key_info(*to);
+        if let Some((from, to)) = self.last_fn_combo {
             results.push(TestResult::ok(
                 "Last FN Combo",
-                format!("FN+{} -> {}", from_info.name, to_info.name),
+                format!(
+                    "FN+{} stands for {} ({} so far)",
+                    key_name(from),
+                    key_name(to),
+                    self.fn_combo_count
+                ),
             ));
         }
 
-        results.push(TestResult::info("", ""));
-
-        // OEM key statistics
-        results.push(TestResult::info("--- OEM Key Statistics ---", ""));
-
-        results.push(TestResult::info(
-            "OEM Keys Detected",
-            format!("{}", self.detected_oem_keys.len()),
-        ));
-
-        results.push(TestResult::info(
-            "Unknown Keys Found",
-            format!("{}", self.detected_unknown.len()),
-        ));
-
-        results.push(TestResult::info(
-            "Keys Remapped",
-            format!("{}", self.remapped_count),
-        ));
-
-        // Last OEM key
-        if let Some(last) = &self.last_oem_key {
-            let status = if last.is_oem {
-                ResultStatus::Ok
-            } else if last.was_remapped {
-                ResultStatus::Warning
-            } else {
-                ResultStatus::Info
-            };
-
-            let mut desc = last.name.clone();
-            if let Some(target) = last.remapped_to {
-                let target_info = keymap::get_key_info(target);
-                desc = format!("{} -> {}", desc, target_info.name);
-            }
-
-            results.push(TestResult::new("Last OEM Key", desc, status));
-        }
-
-        // Recent OEM events
-        let recent = self.recent_captured(5);
-        if !recent.is_empty() {
-            results.push(TestResult::info("", ""));
-            results.push(TestResult::info("--- Recent OEM Events ---", ""));
-
-            for evt in recent {
-                let action = match evt.event_type {
-                    KeyEventType::Press => "pressed",
-                    KeyEventType::Release => "released",
-                };
-
-                let status = if evt.is_oem {
-                    ResultStatus::Ok
-                } else if evt.was_remapped {
-                    ResultStatus::Warning
-                } else {
-                    ResultStatus::Info
-                };
-
-                let mut desc = format!("{} ({})", evt.name, action);
-                if let Some(target) = evt.remapped_to {
-                    let target_info = keymap::get_key_info(target);
-                    desc = format!("{} -> {}", desc, target_info.name);
-                }
-
-                results.push(TestResult::new(
-                    format!("  0x{:03X}", evt.key.as_u16()),
-                    desc,
-                    status,
+        const LISTED: usize = 12;
+        if !self.seen.is_empty() {
+            results.push(TestResult::info("--- Keys Seen (latest first) ---", ""));
+            for (seen, presses) in self.seen.iter().take(LISTED) {
+                results.push(TestResult::info(
+                    match seen {
+                        Seen::Key(key) => format!("  {} (0x{:03X})", key.0, key.0),
+                        Seen::Shortcut(_) => "  shortcut".to_string(),
+                    },
+                    format!("{presses}x {}", self.describe(seen)),
                 ));
             }
+            if self.seen.len() > LISTED {
+                let more = self.seen.len() - LISTED;
+                results.push(TestResult::info("", format!("... and {more} more")));
+            }
         }
 
-        // Unknown keys detected (show scancodes for debugging)
-        if !self.detected_unknown.is_empty() {
+        // Key mappings of the config
+        let mut mappings: Vec<(u16, u16)> = self.remapper.export_mappings();
+        if self.remapper.is_enabled() && !mappings.is_empty() {
+            mappings.sort_unstable();
             results.push(TestResult::info("", ""));
-            results.push(TestResult::warning(
-                "--- Unknown Keys ---",
-                "(add to FN scancodes?)",
+            results.push(TestResult::info("--- Key Mappings ---", ""));
+            results.push(TestResult::info(
+                "Mapped presses",
+                format!("{} (shown here only)", self.remapped_count),
             ));
-
-            let mut unknown: Vec<_> = self.detected_unknown.iter().collect();
-            unknown.sort_by(|a, b| b.1.cmp(a.1)); // Sort by count
-
-            for (scancode, count) in unknown.iter().take(5) {
-                results.push(TestResult::warning(
-                    format!("  Scancode 0x{:03X}", scancode),
-                    format!("pressed {} time(s)", count),
+            for (from, to) in &mappings {
+                results.push(TestResult::info(
+                    format!("  {from} (0x{from:03X})"),
+                    format!(
+                        "{} stands for {}",
+                        key_name(KeyCode(*from)),
+                        key_name(KeyCode(*to))
+                    ),
                 ));
             }
         }
 
-        // Active mappings
-        let mappings = self.remapper.mappings();
-        if !mappings.is_empty() {
-            results.push(TestResult::info("", ""));
-            results.push(TestResult::info("--- Active Mappings ---", ""));
-
-            for (from, to) in mappings.iter().take(5) {
-                let from_info = keymap::get_key_info(KeyCode::new(*from));
-                let to_info = keymap::get_key_info(KeyCode::new(*to));
-                results.push(TestResult::info(
-                    format!("  {}", from_info.name),
-                    format!("-> {}", to_info.name),
-                ));
-            }
-
-            if mappings.len() > 5 {
-                results.push(TestResult::info(
-                    "",
-                    format!("... and {} more", mappings.len() - 5),
-                ));
-            }
+        results.push(TestResult::info("", ""));
+        results.push(TestResult::hint("--- Controls ---", ""));
+        for (key, what) in [
+            ("[a] Add FN key", "count the last key without a name as FN"),
+            ("[f] FN mode", "choose which FN combos are shown"),
+            ("[c] Clear", "forget key mappings and added FN keys"),
+        ] {
+            results.push(TestResult::info(key, what));
         }
-
-        // Help text
         results.push(TestResult::info("", ""));
-        results.push(TestResult::info("--- Controls ---", ""));
-        results.push(TestResult::info("[a] Add last unknown", "as FN scancode"));
-        results.push(TestResult::info("[f] Cycle FN mode", ""));
-        results.push(TestResult::info("[c] Clear mappings", ""));
-        results.push(TestResult::info("", ""));
-        results.push(TestResult::info("--- Tips ---", ""));
+        results.push(TestResult::hint("--- What This Measures ---", ""));
         results.push(TestResult::info(
-            "Press unknown keys to",
-            "capture their scancodes",
+            "What it shows",
+            "keys beyond the standard ones, with their codes",
         ));
         results.push(TestResult::info(
-            "Add custom mappings in",
-            "~/.config/keyboard-testkit/config.toml",
+            "No key changes",
+            "combos and mappings are shown, not sent",
         ));
-
+        if cfg!(target_os = "linux") {
+            results.push(TestResult::info(
+                "To change keys",
+                "set key_mappings in config.toml, run --mapper",
+            ));
+        }
         results
     }
 
     fn reset(&mut self) {
-        self.stats = RemapStats::new();
-        self.oem_events.clear();
-        self.detected_oem_keys.clear();
-        self.detected_unknown.clear();
+        self.seen.clear();
+        self.fn_candidate = None;
+        self.chords.reset();
         self.fn_press_count = 0;
         self.fn_combo_count = 0;
         self.remapped_count = 0;
-        self.start_time = None;
-        self.last_oem_key = None;
         self.last_fn_combo = None;
         self.remapper.reset_state();
     }
@@ -462,6 +393,7 @@ impl KeyboardTest for OemKeyTest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn make_event(key: u16, pressed: bool) -> KeyEvent {
         KeyEvent::new(
@@ -519,28 +451,152 @@ mod tests {
         assert_eq!(to.as_u16(), 59); // F1
     }
 
-    #[test]
-    fn test_oem_key_capture() {
-        let mut test = OemKeyTest::new();
+    /// Press and release keys one after another.
+    fn tap(test: &mut OemKeyTest, keys: &[u16]) {
+        for key in keys {
+            test.process_event(&make_event(*key, true));
+            test.process_event(&make_event(*key, false));
+        }
+    }
 
-        // Press a media key (mute = 113)
-        let event = make_event(113, true);
-        test.process_event(&event);
-
-        assert_eq!(test.detected_oem_keys.len(), 1);
-        assert_eq!(*test.detected_oem_keys.get(&113).unwrap(), 1);
+    fn value(test: &OemKeyTest, label: &str) -> String {
+        let rows = test.get_results();
+        match rows.iter().find(|r| r.label.trim() == label) {
+            Some(row) => row.value.clone(),
+            None => panic!("no {label} in {rows:?}"),
+        }
     }
 
     #[test]
-    fn test_unknown_key_capture() {
+    fn keys_are_listed_with_name_code_and_count() {
         let mut test = OemKeyTest::new();
+        assert!(value(&test, "OEM Keys").starts_with("none yet"));
+        // Mute, a macro key, a key without a name; A is a standard key
+        tap(&mut test, &[113, 656, 599, 30, 113]);
+        assert_eq!(value(&test, "OEM Keys"), "3 different, 1 without a name");
+        assert_eq!(value(&test, "Last OEM Key"), "code 113: Mute");
+        assert_eq!(value(&test, "113 (0x071)"), "2x Mute");
+        assert_eq!(value(&test, "656 (0x290)"), "1x Macro1");
+        assert_eq!(
+            value(&test, "599 (0x257)"),
+            "1x Key 0x257 (your FN key? Then press a)"
+        );
+        assert_eq!(test.detected_unknown(), [(KeyCode(599), 1)]);
+    }
 
-        // Press an unknown key (high scancode)
-        let event = make_event(999, true);
-        test.process_event(&event);
+    #[test]
+    fn results_come_first_and_fit_a_small_terminal() {
+        let mut test = OemKeyTest::with_fn_mode(FnKeyMode::RestoreWithModifier);
+        test.process_event(&make_event(464, true));
+        tap(&mut test, &[57]);
+        test.process_event(&make_event(464, false));
+        tap(&mut test, &[228, 599, 143, 240]);
+        tap(&mut test, &[125, 42]);
+        let rows = test.get_results();
+        // An 80x24 terminal shows 12 rows, with 57 columns for the value
+        let shown: Vec<_> = rows.iter().take(12).collect();
+        for name in ["Key 0x257", "KbdBacklightToggle", "PlayPause", "Fn"] {
+            assert!(
+                shown.iter().any(|r| r.value.contains(name)),
+                "{name}: {rows:?}"
+            );
+        }
+        for source in [
+            InputSource::Evdev,
+            InputSource::TerminalWithRelease,
+            InputSource::TerminalPressOnly,
+        ] {
+            test.set_input_source(source);
+            for mode in 0..5 {
+                for row in test.get_results() {
+                    let header = row.label.starts_with("---");
+                    assert!(header || row.label.len() <= 17, "{row:?}");
+                    assert!(row.value.chars().count() <= 57, "{mode}: {row:?}");
+                }
+                test.set_fn_mode(test.fn_mode().next());
+            }
+        }
+    }
 
-        assert_eq!(test.detected_unknown.len(), 1);
-        assert_eq!(*test.detected_unknown.get(&999).unwrap(), 1);
+    #[test]
+    fn the_last_key_without_a_name_becomes_the_fn_key() {
+        let mut test = OemKeyTest::new();
+        assert_eq!(test.add_last_unknown_as_fn(), None);
+        // The macro key was tried more often, the Fn key last; Mute and the
+        // letter after it have names
+        tap(&mut test, &[598, 598, 598, 599, 113, 30]);
+        assert_eq!(test.add_last_unknown_as_fn(), Some(KeyCode(599)));
+        assert!(test.remapper().is_fn_key(599) && !test.remapper().is_fn_key(598));
+        assert_eq!(value(&test, "599 (0x257)"), "1x Key 0x257 (counts as FN)");
+        assert_eq!(test.detected_unknown(), [(KeyCode(598), 3)]);
+        // Pressing it again does not offer it anew
+        tap(&mut test, &[599]);
+        assert_eq!(value(&test, "FN Key Held"), "No (pressed 1x so far)");
+        assert_eq!(test.add_last_unknown_as_fn(), None);
+        // And it can be undone
+        assert_eq!(test.forget_added_fn_keys(), [KeyCode(599)]);
+        assert!(!test.remapper().is_fn_key(599) && test.remapper().is_fn_key(464));
+    }
+
+    #[test]
+    fn ordinary_keys_are_never_offered_as_fn() {
+        let mut test = OemKeyTest::new();
+        // Letters, numpad, regional, media, F13 and unidentified keys
+        let named = [30, 76, 85, 89, 95, 121, 122, 123, 124, 113, 183, 240];
+        tap(&mut test, &named);
+        assert_eq!(test.add_last_unknown_as_fn(), None);
+        assert!(test.detected_unknown().is_empty());
+        // What many ThinkPads send for Fn has a name, but may be it
+        tap(&mut test, &[143]);
+        assert_eq!(test.add_last_unknown_as_fn(), Some(KeyCode(143)));
+    }
+
+    #[test]
+    fn a_terminal_says_what_it_cannot_show() {
+        for source in [
+            InputSource::TerminalWithRelease,
+            InputSource::TerminalPressOnly,
+        ] {
+            let mut test = OemKeyTest::new();
+            test.set_input_source(source);
+            assert_eq!(value(&test, "OEM Keys"), "n/a (terminal input)");
+            assert_eq!(value(&test, "FN Key Held"), "n/a (terminal input)");
+            // Some get through: F13 with the kitty protocol
+            tap(&mut test, &[183]);
+            assert_eq!(value(&test, "Last OEM Key"), "code 183: F13");
+            assert_eq!(value(&test, "OEM Keys"), "1 (others n/a: terminal input)");
+        }
+    }
+
+    #[test]
+    fn keys_that_send_a_shortcut_are_named() {
+        use KeyEventType::{Press, Release};
+        let t0 = Instant::now();
+        let mut test = OemKeyTest::new();
+        let mut send = |at: u64, keys: &[u16]| {
+            for (kind, at) in [(Press, at), (Release, at + 80)] {
+                for (ms, key) in (at..).zip(keys) {
+                    let at = t0 + std::time::Duration::from_millis(ms);
+                    test.process_event(&KeyEvent::new(KeyCode(*key), kind, at, 0));
+                }
+            }
+        };
+        send(0, &[125, 42, 193]); // Copilot
+        send(300, &[125, 25]); // Win+P
+        send(600, &[125, 42, 193]);
+        assert_eq!(test.seen.len(), 2, "{:?}", test.seen);
+        assert_eq!(
+            value(&test, "Last OEM Key"),
+            "Copilot key (sends Win+Shift+F23)"
+        );
+        assert_eq!(
+            value(&test, "shortcut"),
+            "2x Copilot key (sends Win+Shift+F23)"
+        );
+        assert!(test
+            .get_results()
+            .iter()
+            .any(|r| r.value == "1x a key that sends Win+P"));
     }
 
     #[test]
@@ -563,13 +619,13 @@ mod tests {
 
         assert!(test.is_fn_held());
         assert_eq!(test.fn_press_count, 1);
-        assert!(!test.detected_oem_keys.is_empty());
+        assert_eq!(test.seen.len(), 2);
 
         test.reset();
 
         assert!(!test.is_fn_held());
         assert_eq!(test.fn_press_count, 0);
-        assert!(test.detected_oem_keys.is_empty());
+        assert!(test.seen.is_empty());
     }
 
     #[test]

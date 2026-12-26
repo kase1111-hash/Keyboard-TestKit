@@ -26,21 +26,15 @@ macro_rules! error   { ($($arg:tt)*) => { eprintln!("[ERROR] {}", format_args!($
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode as CtKeyCode,
-        KeyEvent as CtKeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, KeyCode as CtKeyCode, KeyEvent as CtKeyEvent,
+        KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseEventKind,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use ratatui::{
-    backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
-    style::Style,
-    symbols::border,
-    widgets::{Block, Borders},
-    Terminal,
-};
+use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::stdout;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -48,17 +42,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keyboard_testkit::{
-    config::Config,
-    keyboard::{crossterm_to_keycode, keymap, KeyCode, KeyEvent, KeyboardListener},
-    tests::{Finding, InputSource},
-    ui::{
-        App, AppState, AppView, HelpPanel, KeyboardVisual, ResultsPanel, SettingsPanel,
-        ShortcutOverlay, StatusBar, TabBar,
+    config::{Config, KeyboardConfig},
+    keyboard::{
+        keymap, FormFactor, InputPath, KeyCode, KeyEvent, KeyboardListener, LayoutChoice, Legend,
+        SystemKeyboard, TerminalKeys, TerminalKind,
     },
+    report::{new_file_name, SessionReport},
+    tests::InputSource,
+    ui::{draw, App, AppState, AppView},
 };
 
 #[cfg(target_os = "linux")]
-use keyboard_testkit::keyboard::{evdev_status, EvdevDeviceChange, EvdevListener};
+use keyboard_testkit::keyboard::{
+    evdev_listener::{list_devices, EvdevError},
+    EvdevDeviceChange, EvdevListener, NoRawInput, PressKind, SourceWatch,
+};
 
 #[cfg(target_os = "linux")]
 use keyboard_testkit::mapper;
@@ -72,46 +70,94 @@ fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
-/// Leave the TUI screen: pop the keyboard flags (if `enhanced`) while still
-/// on the alternate screen, whose flag stack they were pushed on, then
-/// switch back to the shell's screen and show the cursor ratatui hid.
+/// Enter the TUI screen, where pasted text arrives as such and not as
+/// keystrokes nobody made: keys that never come up, and commands.
+fn enter_tui(out: &mut impl std::io::Write) -> std::io::Result<()> {
+    execute!(out, EnterAlternateScreen, EnableMouseCapture)?;
+    // (Old Windows consoles do not have it)
+    let _ = execute!(out, EnableBracketedPaste);
+    Ok(())
+}
+
+/// Leave the TUI screen: undo [`push_keyboard_flags`] (if `enhanced`) while
+/// still on the alternate screen, whose flag stack they were pushed on, then
+/// switch back to the shell's screen and show the cursor ratatui hid. A mode
+/// that cannot be undone does not keep the others from it.
 fn leave_tui(out: &mut impl std::io::Write, enhanced: bool) -> std::io::Result<()> {
     if enhanced {
-        execute!(out, PopKeyboardEnhancementFlags)?;
+        // (Windows has no such flags)
+        let _ = pop_keyboard_flags(out);
     }
+    let _ = execute!(out, DisableBracketedPaste);
     execute!(out, LeaveAlternateScreen, DisableMouseCapture, cursor::Show)
 }
 
 /// Whether kitty keyboard-protocol enhancement flags were pushed (must be popped on exit).
 static KEYBOARD_ENHANCED: AtomicBool = AtomicBool::new(false);
 
-/// Try to enable key-release reporting (kitty keyboard protocol).
+/// What the terminal can tell about keys, once it was asked.
+#[derive(Default)]
+struct TerminalSupport {
+    /// Whether it speaks the kitty keyboard protocol
+    kitty: Option<bool>,
+}
+
+impl TerminalSupport {
+    /// The input source the terminal is: with key releases where it supports
+    /// them (kitty, foot, Ghostty, Alacritty 0.13+, WezTerm with
+    /// enable_kitty_keyboard = true); Windows consoles report them natively.
+    fn source(&mut self) -> InputSource {
+        let releases = cfg!(windows)
+            || *self.kitty.get_or_insert_with(|| {
+                matches!(
+                    crossterm::terminal::supports_keyboard_enhancement(),
+                    Ok(true)
+                )
+            });
+        if releases {
+            InputSource::TerminalWithRelease
+        } else {
+            InputSource::TerminalPressOnly
+        }
+    }
+}
+
+/// Have the terminal report key releases (kitty keyboard protocol) while it
+/// is the test input, and only then: evdev has real releases already, and
+/// leaves the terminal in its normal mode.
 ///
 /// Call it on the alternate screen: terminals keep separate flag stacks for
 /// the main and alternate screens, so flags pushed before entering it would
 /// not apply to the TUI (presses only, no releases) and would be left
 /// active on the shell's screen after exit.
-///
-/// Returns true when the terminal supports it and the flags were pushed.
-fn enable_keyboard_enhancement(out: &mut impl std::io::Write) -> bool {
-    match crossterm::terminal::supports_keyboard_enhancement() {
-        Ok(true) => {
-            if push_keyboard_flags(out).is_ok() {
-                KEYBOARD_ENHANCED.store(true, Ordering::SeqCst);
-                return true;
-            }
-            false
-        }
-        _ => false,
+fn report_key_releases(out: &mut impl std::io::Write, source: InputSource) {
+    let wanted = source == InputSource::TerminalWithRelease && !cfg!(windows);
+    if KEYBOARD_ENHANCED.load(Ordering::SeqCst) == wanted {
+        return;
+    }
+    let done = if wanted {
+        push_keyboard_flags(out)
+    } else {
+        pop_keyboard_flags(out)
+    };
+    if done.is_ok() {
+        KEYBOARD_ENHANCED.store(wanted, Ordering::SeqCst);
     }
 }
 
-/// Ask for press/repeat/release events for every key, modifiers included.
+/// Ask for press/repeat/release events for every key, modifiers included, and
+/// to be told when the window loses the keyboard focus: keys let go after that
+/// are not reported.
 fn push_keyboard_flags(out: &mut impl std::io::Write) -> std::io::Result<()> {
     let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
         | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-    execute!(out, PushKeyboardEnhancementFlags(flags))
+    execute!(out, PushKeyboardEnhancementFlags(flags), EnableFocusChange)
+}
+
+/// Undo [`push_keyboard_flags`].
+fn pop_keyboard_flags(out: &mut impl std::io::Write) -> std::io::Result<()> {
+    execute!(out, PopKeyboardEnhancementFlags, DisableFocusChange)
 }
 
 /// Global flag for signal handler to indicate shutdown.
@@ -144,9 +190,102 @@ fn install_signal_handler(running: Arc<AtomicBool>) {
     }
 }
 
-/// Parse CLI arguments and return the mode to run
-fn parse_args() -> CliMode {
-    let args: Vec<String> = std::env::args().collect();
+/// The options that take a value.
+const VALUE_OPTIONS: [&str; 6] = [
+    "--config",
+    "--preset",
+    "--device",
+    "--size",
+    "--layout",
+    "--legends",
+];
+
+/// The options without a value.
+const FLAGS: [&str; 11] = [
+    "--auto",
+    "--auto-test",
+    "--mapper",
+    "--mapper-install",
+    "--mapper-uninstall",
+    "--list-presets",
+    "--list-devices",
+    "--help",
+    "-h",
+    "--version",
+    "-V",
+];
+
+/// Check the command line (without the program's name) and split every
+/// `--option=value` in two, so that the rest only knows one form.
+///
+/// What the program does not know or cannot follow is an error: ignored, it
+/// would have the user test something else than they asked for.
+fn check_args(args: impl IntoIterator<Item = String>) -> std::result::Result<Vec<String>, String> {
+    let mut args = args.into_iter();
+    let mut checked: Vec<String> = Vec::new();
+    while let Some(arg) = args.next() {
+        let (name, joined) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        if VALUE_OPTIONS.contains(&name) {
+            let value = joined
+                .or_else(|| args.next())
+                .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                .ok_or_else(|| value_missing(name))?;
+            if checked.iter().any(|a| a == name) {
+                return Err(format!("{name} can only be given once"));
+            }
+            checked.extend([name.to_string(), value]);
+        } else if !FLAGS.contains(&name) {
+            return Err(if name.starts_with('-') {
+                format!("Unknown option {name} (--help lists the options)")
+            } else {
+                format!("'{arg}' belongs to no option (see --help)")
+            });
+        } else if joined.is_some() {
+            return Err(format!("{name} takes no value"));
+        } else {
+            checked.push(arg);
+        }
+    }
+    let has = |option: &str| checked.iter().any(|a| a == option);
+    if has("--mapper-install") && has("--device") {
+        return Err(
+            "--device does not work with --mapper-install: the service looks for the \
+             keyboard at every start, when its path may be another one"
+                .to_string(),
+        );
+    }
+    if has("--preset") && !checked.iter().any(|a| a.starts_with("--mapper")) {
+        return Err("--preset: only works with --mapper or --mapper-install".to_string());
+    }
+    Ok(checked)
+}
+
+/// What to say about an option that lacks its value.
+fn value_missing(name: &str) -> String {
+    match name {
+        "--config" => format!("{name}: give the path of a config file"),
+        "--preset" => format!("{name}: give the name of a preset (see --list-presets)"),
+        "--device" => format!("{name}: give the path of a keyboard (see --list-devices)"),
+        // These list the values there are
+        _ => keyboard_args(&mut KeyboardConfig::default(), &[name.to_string()])
+            .err()
+            .unwrap_or_default(),
+    }
+}
+
+/// Parse CLI arguments (see [`check_args`]) and return the mode to run
+fn parse_args(args: &[String]) -> CliMode {
+    // First of all: asked for help, no other option may do its work
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return CliMode::Help;
+    }
+
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        return CliMode::Version;
+    }
 
     // Check for mapper-related flags
     if args.iter().any(|a| a == "--mapper") {
@@ -183,28 +322,73 @@ fn parse_args() -> CliMode {
         return CliMode::ListDevices;
     }
 
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        return CliMode::Help;
-    }
-
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        return CliMode::Version;
-    }
-
     CliMode::Tui {
         auto_start: args.iter().any(|a| a == "--auto" || a == "--auto-test"),
     }
 }
 
 /// The `--config <path>` option: a config file other than the default one.
-fn config_arg() -> Option<std::path::PathBuf> {
-    let args: Vec<String> = std::env::args().collect();
+fn config_arg(args: &[String]) -> Option<std::path::PathBuf> {
     args.windows(2)
         .find(|w| w[0] == "--config")
         .map(|w| std::path::PathBuf::from(&w[1]))
 }
 
+/// The `--device <path>` option of the TUI: the one keyboard to test.
+fn device_arg(args: &[String]) -> std::result::Result<Option<std::path::PathBuf>, String> {
+    let Some(at) = args.iter().position(|a| a == "--device") else {
+        return Ok(None);
+    };
+    match args.get(at + 1).filter(|v| !v.starts_with("--")) {
+        Some(path) if cfg!(target_os = "linux") => Ok(Some(path.into())),
+        Some(_) => Err("--device: only works on Linux".to_string()),
+        None => Err("--device: give the path of a keyboard (see --list-devices)".to_string()),
+    }
+}
+
+/// Override the keyboard settings with `--size`, `--layout` and `--legends`.
+fn keyboard_args(config: &mut KeyboardConfig, args: &[String]) -> std::result::Result<(), String> {
+    let option = |name: &str| {
+        args.iter().position(|a| a == name).map(|i| {
+            args.get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .cloned()
+                .unwrap_or_default()
+        })
+    };
+    let unknown = |name: &str, value: &str, known: String| {
+        Err(format!("{name}: '{value}' is not one of: {known}"))
+    };
+    if let Some(size) = option("--size") {
+        let ids = FormFactor::ALL.map(|f| f.id()).join(", ");
+        match FormFactor::from_id(&size) {
+            Some(f) => config.size = f,
+            None => return unknown("--size", &size, ids),
+        }
+    }
+    if let Some(layout) = option("--layout") {
+        let ids = LayoutChoice::ALL.map(|l| l.id()).join(", ");
+        match LayoutChoice::from_id(&layout) {
+            Some(l) => config.layout = l,
+            None => return unknown("--layout", &layout, ids),
+        }
+    }
+    if let Some(id) = option("--legends") {
+        if id == "auto" {
+            config.legends.clear();
+        } else if let Some(legend) = Legend::for_xkb(&id) {
+            config.legends = legend.id().to_string();
+        } else {
+            let ids: Vec<&str> = Legend::known().map(|l| l.id()).collect();
+            return unknown("--legends", &id, format!("auto, {}", ids.join(", ")));
+        }
+    }
+    Ok(())
+}
+
 /// CLI operating mode
+// (Elsewhere the mapper only says that it needs Linux)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum CliMode {
     /// Normal TUI mode; `auto_start` launches straight into the auto test
     Tui { auto_start: bool },
@@ -228,7 +412,11 @@ enum CliMode {
 }
 
 fn main() -> Result<()> {
-    let mode = parse_args();
+    let args = check_args(std::env::args().skip(1)).unwrap_or_else(|message| {
+        eprintln!("{message}");
+        std::process::exit(2);
+    });
+    let mode = parse_args(&args);
 
     let auto_start = match mode {
         CliMode::Help => {
@@ -253,17 +441,16 @@ fn main() -> Result<()> {
 
         #[cfg(target_os = "linux")]
         CliMode::ListDevices => {
-            println!("Detected input devices:\n");
-            match mapper::find_mapper_devices(None) {
+            match list_devices() {
                 Ok(devices) => {
-                    for (path, name) in &devices {
-                        println!("  {} - {}", path.display(), name);
-                    }
-                    println!("\nUsage: keyboard-testkit --mapper --device <path>");
+                    println!("{devices}");
+                    println!();
+                    println!("Test one keyboard only:  keyboard-testkit --device <path>");
+                    println!("Remap keys of a device:  keyboard-testkit --mapper --device <path>");
                 }
                 Err(e) => {
-                    println!("Error: {}", e);
-                    println!("Try running with sudo for device access.");
+                    eprintln!("{}", no_devices_message(&e));
+                    std::process::exit(1);
                 }
             }
             return Ok(());
@@ -279,7 +466,7 @@ fn main() -> Result<()> {
             let running = Arc::new(AtomicBool::new(true));
             install_signal_handler(running.clone());
 
-            let config = config_arg();
+            let config = config_arg(&args);
             if let Err(e) =
                 mapper::run_mapper(preset.as_deref(), device, config.as_deref(), &[], running)
             {
@@ -296,7 +483,8 @@ fn main() -> Result<()> {
         #[cfg(target_os = "linux")]
         CliMode::MapperInstall { preset } => {
             info!("Installing key mapper service...");
-            if let Err(e) = mapper::install_service(preset.as_deref(), config_arg().as_deref()) {
+            if let Err(e) = mapper::install_service(preset.as_deref(), config_arg(&args).as_deref())
+            {
                 error!("Install error: {}", e);
                 return Err(e.into());
             }
@@ -326,6 +514,28 @@ fn main() -> Result<()> {
         CliMode::Tui { auto_start } => auto_start,
     };
 
+    // A mistyped value is told before the screen is taken over
+    if let Err(message) = keyboard_args(&mut KeyboardConfig::default(), &args) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let device = match device_arg(&args) {
+        Ok(device) => device,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(path) = &device {
+        if let Err(e) = EvdevListener::open(mpsc::channel().0, Some(path)) {
+            eprintln!("--device {}: {}", path.display(), no_devices_message(&e));
+            std::process::exit(2);
+        }
+    }
+
     // Normal TUI mode
     info!("Keyboard TestKit v{}", env!("CARGO_PKG_VERSION"));
 
@@ -339,7 +549,7 @@ fn main() -> Result<()> {
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    enter_tui(&mut stdout)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -349,7 +559,7 @@ fn main() -> Result<()> {
     install_signal_handler(running.clone());
 
     // Run the application; cleanup runs regardless of success or failure
-    let result = run_app(&mut terminal, running, auto_start);
+    let result = run_app(&mut terminal, running, auto_start, &args);
 
     // Cleanup terminal — always runs, even after signal or error
     let left = leave_tui(
@@ -359,24 +569,8 @@ fn main() -> Result<()> {
     disable_raw_mode()?;
     left?;
 
-    if let Ok(Some(summary)) = &result {
-        println!("\nKeyboard TestKit session complete.");
-        println!("Input source: {}", summary.input_source);
-        println!("Total events processed: {}", summary.total_events);
-        println!("Session duration: {}", summary.elapsed);
-        // Same findings as the Dashboard and the exported report (keyboard
-        // disconnects included)
-        let issues: Vec<&Finding> = summary.findings.iter().filter(|f| f.is_issue()).collect();
-        println!("Issues found: {}", issues.len());
-        for f in issues {
-            println!("  [{}] {}: {}", f.severity.label(), f.category, f.title);
-            if !f.detail.is_empty() {
-                println!("      {}", f.detail);
-            }
-        }
-        for note in &summary.config_notes {
-            println!("Config: {}", note);
-        }
+    if let Ok(Some(outcome)) = &result {
+        print!("\n{}", outcome.summary());
     }
 
     result.map(|_| ())
@@ -384,12 +578,37 @@ fn main() -> Result<()> {
 
 /// What the TUI session reports on exit.
 struct SessionOutcome {
+    /// What was tested and found, as the export would have it now
+    report: SessionReport,
+    elapsed: String,
     /// Problems with the config file (it could not be used, values clamped)
     config_notes: Vec<String>,
-    input_source: &'static str,
-    total_events: u64,
-    elapsed: String,
-    findings: Vec<Finding>,
+    /// Reports the user saved (the text versions)
+    saved_reports: Vec<std::path::PathBuf>,
+}
+
+impl SessionOutcome {
+    /// The text left on the shell's screen. The TUI cuts long lines and is
+    /// gone now, so this is where everything can be read in full.
+    fn summary(&self) -> String {
+        let mut text = format!(
+            "Keyboard TestKit session complete ({}).\n{}",
+            self.elapsed,
+            self.report.outcome_text()
+        );
+        for note in &self.config_notes {
+            text.push_str(&format!("\nConfig: {note}"));
+        }
+        for path in &self.saved_reports {
+            text.push_str(&format!("\nReport saved: {} (and .json)", path.display()));
+        }
+        if self.saved_reports.is_empty() && self.report.summary.total_events > 0 {
+            text.push_str(
+                "\nNo report was saved. To keep or send the details, press Ctrl+E before you quit.",
+            );
+        }
+        text.trim_end().to_string() + "\n"
+    }
 }
 
 fn print_help() {
@@ -405,6 +624,19 @@ fn print_help() {
     println!("  -V, --version                 Show the version");
     println!("  --auto                        Start the guided auto test immediately");
     println!("  --config <path>               Use this config file (TUI and mapper)");
+    println!(
+        "  --size <size>                 Keyboard size: full, 96, tkl, 75, 65, 60, 40, laptop,"
+    );
+    println!(
+        "                                numpad, pad (macro pad, one-handed keypad, half of a"
+    );
+    println!("                                split keyboard) or auto (from the keys you press)");
+    println!("  --layout <layout>             Physical layout: ansi, iso, jis, abnt2, ks or auto");
+    println!("  --legends <language>          What is printed on the keys, for key names and to");
+    println!("                                trace what you type to its key: us, gb, de, fr, es,");
+    println!("                                jp, br, ru, ... or auto (system setting)");
+    println!("  --device <path>               Test only this keyboard, ignore all others (Linux)");
+    println!("  --list-devices                List the keyboards and their paths (Linux)");
     println!();
     println!("MAPPER OPTIONS (Linux only):");
     println!("  --mapper                      Run as a key mapping daemon");
@@ -413,7 +645,6 @@ fn print_help() {
     println!("  --mapper-install              Install as a systemd service (runs on boot)");
     println!("  --mapper-uninstall            Remove the systemd service");
     println!("  --list-presets                List available vendor presets");
-    println!("  --list-devices                List detected input devices");
     println!();
     println!("EXAMPLES:");
     println!("  # Map ASUS G14 special keys");
@@ -421,6 +652,9 @@ fn print_help() {
     println!();
     println!("  # Install as startup service with ASUS G14 preset");
     println!("  sudo keyboard-testkit --mapper-install --preset asus-g14");
+    println!();
+    println!("  # Test the USB keyboard, not the laptop's own");
+    println!("  sudo keyboard-testkit --device /dev/input/event7");
     println!();
     println!("  # Use a specific device");
     println!("  sudo keyboard-testkit --mapper --device /dev/input/event5");
@@ -434,81 +668,82 @@ fn print_help() {
     println!("TUI CONTROLS:");
     println!("  Tab/Shift+Tab    Navigate views");
     println!("  Esc/Ctrl+C       Quit");
-    println!("  Ctrl+P/R/E       Pause, reset current test, export report (any view");
+    println!("  Ctrl+P/R/E       Pause, reset current test, save a report (any view");
     println!("                   but Shortcuts, where Ctrl combos are test input)");
     println!("  In the test views (Polling ... OEM/FN) every other key is test input.");
     println!("  On the Dashboard, Auto and Help screens these single keys also work:");
     println!("  A                Run the automatic diagnostic (Ctrl+N skip step, Ctrl+C abort)");
     println!("  1-9,0            Jump to view (when shortcuts enabled)");
     println!("  Space            Pause/Resume");
-    println!("  r/R  e  q        Reset current/all, export, quit");
+    println!("  r/R  e  q        Reset current/all, save a report, quit");
+    println!("  PgUp/PgDn        Scroll; Ctrl+U/Ctrl+D and the mouse wheel scroll in any view");
     println!("  S  t  m  ?       Settings, theme, number-key shortcuts, help");
+    println!();
+    println!("REPORT:");
+    println!("  Ctrl+E (or e) saves keyboard_report_<date>.txt, to read or to send to");
+    println!("  somebody, and the same as .json for programs, in the folder you started in:");
+    println!("  which keyboard and keys were tested, what was found and what to do about");
+    println!("  it. A summary is also printed when you quit.");
     println!();
     println!("INPUT:");
     println!("  On Linux, raw evdev access (sudo, or membership of the 'input' group) gives");
     println!("  precise timestamps and real key releases. Otherwise the terminal is used;");
-    println!("  terminals with the kitty keyboard protocol still report key releases.");
+    println!("  terminals with the kitty keyboard protocol still report key releases (tmux and");
+    println!("  screen hide them). Over SSH the keys you type are read from the terminal: to");
+    println!("  test a keyboard fully, run this on the computer it is plugged into.");
+}
+
+/// Why no input device can be read, and what to do about it.
+#[cfg(target_os = "linux")]
+fn no_devices_message(error: &EvdevError) -> String {
+    match error {
+        EvdevError::NotAKeyboard(_) | EvdevError::Io(_) => {
+            format!("{error}. --list-devices shows the keyboards.")
+        }
+        _ => {
+            let path = InputPath {
+                no_raw_input: Some(error.no_raw_input()),
+                ..InputPath::detect()
+            };
+            format!("{error}\n{}", path.raw_input_advice())
+        }
+    }
 }
 
 fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     running: Arc<AtomicBool>,
     auto_start: bool,
+    args: &[String],
 ) -> Result<Option<SessionOutcome>> {
-    let config_load = match config_arg() {
+    let config_load = match config_arg(args) {
         Some(path) => Config::load_reporting_from(&path),
         None => Config::load_reporting(),
     };
-    let mut app = App::new(config_load.config.clone());
+    let mut config = config_load.config.clone();
+    // Checked before the screen was taken over
+    let _ = keyboard_args(&mut config.keyboard, args);
+    let mut app = App::on_system(config, SystemKeyboard::detect());
+    app.input_path = InputPath::detect();
 
-    // Create keyboard event channel
+    // Keys read from the terminal
     let (event_tx, event_rx) = mpsc::channel::<KeyEvent>();
+    let mut listener = KeyboardListener::new(event_tx);
+    let mut terminal_support = TerminalSupport::default();
 
-    // Create keyboard listener (crossterm-based fallback for non-Linux)
-    let mut listener = KeyboardListener::new(event_tx.clone());
-
-    // On Linux, try to use evdev for better OEM key detection
+    // On Linux, read the keyboards directly if possible
     #[cfg(target_os = "linux")]
-    let mut evdev_listener = {
-        match EvdevListener::try_new(event_tx) {
-            Some(evdev) => {
-                let status = evdev_status();
-                app.set_status(format!("Evdev: {}", status));
-                Some(evdev)
-            }
-            None => {
-                app.set_status(
-                    "Evdev unavailable - using terminal input (run with sudo for raw access)"
-                        .to_string(),
-                );
-                None
-            }
-        }
-    };
-
+    let mut devices = Devices::open(&mut app, device_arg(args).unwrap_or_default());
     #[cfg(target_os = "linux")]
-    let use_evdev = evdev_listener.is_some();
-
+    let use_devices = devices.listener.is_some();
     #[cfg(not(target_os = "linux"))]
-    let use_evdev = false;
+    let use_devices = false;
 
-    // When the terminal is the test input, ask it for key-release events
-    // where it supports them (kitty, foot, Ghostty, Alacritty 0.13+, WezTerm
-    // with enable_kitty_keyboard = true); Windows consoles report releases
-    // natively. Evdev already has real releases, so the terminal is left in
-    // its normal mode.
-    let release_reporting =
-        !use_evdev && (cfg!(windows) || enable_keyboard_enhancement(terminal.backend_mut()));
-    listener.set_release_reporting(release_reporting);
-
-    let input_source = if use_evdev {
+    app.set_input_source(if use_devices {
         InputSource::Evdev
-    } else if release_reporting {
-        InputSource::TerminalWithRelease
     } else {
-        InputSource::TerminalPressOnly
-    };
-    app.set_input_source(input_source);
+        terminal_support.source()
+    });
     // After the evdev status: a config file that could not be used must be seen
     app.set_config_load(&config_load);
 
@@ -524,125 +759,62 @@ fn run_app(
             break;
         }
 
-        // Poll keyboard state - use evdev on Linux if available, otherwise
-        // let the terminal listener synthesize any overdue key releases.
+        // Read the keyboards (Linux), which may also show that the terminal
+        // is, or is no longer, the place where the user types
         #[cfg(target_os = "linux")]
-        {
-            if let Some(ref mut evdev) = evdev_listener {
-                evdev.poll();
-                app.note_wireless_keys(&evdev.take_wireless_keys());
-                app.note_radio_free_keys(&evdev.take_radio_free_keys());
-                report_device_changes(&mut app, evdev);
-            } else {
-                listener.poll();
-            }
+        devices.poll(&mut app, Instant::now(), || terminal_support.source());
+
+        let source = app.input_source;
+        report_key_releases(terminal.backend_mut(), source);
+        listener.set_release_reporting(source == InputSource::TerminalWithRelease);
+        if source == InputSource::Evdev {
+            // Keys the terminal had down are not its business any more
+            listener.reset();
+        } else {
+            // Synthesize overdue key releases
+            listener.poll();
         }
-
-        #[cfg(not(target_os = "linux"))]
-        listener.poll();
-
-        // Process keyboard events
         while let Ok(key_event) = event_rx.try_recv() {
             app.process_event(&key_event);
         }
 
+        share_layout(&mut app, &mut listener);
+
         // Timers: auto-test steps, stuck keys, live findings
         app.tick();
 
-        // Get current theme
-        let colors = app.theme_colors;
-
         // Draw UI
-        terminal.draw(|frame| {
-            let size = frame.area();
-
-            // Create layout
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(1), // Tab bar
-                    Constraint::Length(7), // Keyboard visual
-                    Constraint::Min(10),   // Main content
-                    Constraint::Length(1), // Status bar
-                ])
-                .split(size);
-
-            // Tab bar
-            let tab_names: Vec<&str> = AppView::all().iter().map(|v| v.name()).collect();
-            let tab_bar = TabBar::new(&tab_names, app.view.index()).theme(colors);
-            frame.render_widget(tab_bar, chunks[0]);
-
-            // Keyboard visual
-            let kb_block = Block::default()
-                .title(" ⌨ Keyboard ")
-                .borders(Borders::ALL)
-                .border_set(border::ROUNDED)
-                .border_style(Style::default().fg(colors.dim));
-            let kb_inner = kb_block.inner(chunks[1]);
-            frame.render_widget(kb_block, chunks[1]);
-            let mut kb_visual = KeyboardVisual::new(&app.keyboard_state)
-                .theme(colors)
-                .layout(app.keyboard_layout);
-            if app.auto_test.is_running() || app.auto_test.is_complete() {
-                kb_visual = kb_visual.verified(app.auto_test.verified_keys());
-            }
-            frame.render_widget(kb_visual, kb_inner);
-
-            // Main content area
-            match app.view {
-                AppView::Help => {
-                    frame.render_widget(HelpPanel::new().theme(colors), chunks[2]);
-                }
-                AppView::Settings => {
-                    let items = app.settings_items();
-                    let panel = SettingsPanel::new(&items, app.settings_selected).theme(colors);
-                    frame.render_widget(panel, chunks[2]);
-                }
-                _ => {
-                    let results = app.current_results();
-                    let panel = ResultsPanel::new(&results, app.view.name()).theme(colors);
-                    frame.render_widget(panel, chunks[2]);
-                }
-            }
-
-            // Shortcut overlay (shown in any view)
-            if let Some((combo, desc)) = app.shortcut_overlay() {
-                let overlay = ShortcutOverlay::new(combo).description(desc).theme(colors);
-                frame.render_widget(overlay, chunks[2]);
-            }
-
-            // Status bar
-            let state_str = match app.state {
-                AppState::Running => {
-                    if app.auto_test.is_running() {
-                        "AUTO TEST"
-                    } else {
-                        "RUNNING"
-                    }
-                }
-                AppState::Paused => "PAUSED",
-                AppState::Quitting => "QUITTING",
-            };
-            let elapsed = app.elapsed_formatted();
-            let status = StatusBar::new(state_str, app.view.name(), &elapsed, app.total_events)
-                .message(app.get_status())
-                .theme(colors);
-            frame.render_widget(status, chunks[3]);
-        })?;
+        terminal.draw(|frame| draw(frame, &mut app))?;
 
         // Handle terminal events (for navigation/control). Drain everything
         // that is queued so a burst of keys is not spread over several frames.
         // The refresh rate is read every frame so Settings changes apply.
         if event::poll(frame_interval(app.config.ui.refresh_rate_hz))? {
             loop {
-                if let Event::Key(key) = event::read()? {
-                    handle_terminal_key(&mut app, &mut listener, &mut held, use_evdev, key);
-                    // The tests see each keystroke before the next key's
-                    // command is decided: an Enter read in the same burst
-                    // as other keys is typing, not a pause (AutoKeys::Ended)
-                    while let Ok(key_event) = event_rx.try_recv() {
-                        app.process_event(&key_event);
+                let use_evdev = app.input_source == InputSource::Evdev;
+                match event::read()? {
+                    Event::FocusLost => {
+                        held = HeldKeyFilter::default();
+                        if !use_evdev {
+                            listener.focus_lost();
+                            app.set_status(FOCUS_LOST_STATUS.to_string());
+                        }
                     }
+                    Event::Key(key) => {
+                        #[cfg(target_os = "linux")]
+                        if use_evdev && is_test_input(&key, &app) {
+                            devices.watch.terminal_press(key.code, Instant::now());
+                        }
+                        handle_terminal_key(&mut app, &mut listener, &mut held, use_evdev, key);
+                        // The tests see each keystroke before the next key's
+                        // command is decided: an Enter read in the same burst
+                        // as other keys is typing, not a pause (AutoKeys::Ended)
+                        while let Ok(key_event) = event_rx.try_recv() {
+                            app.process_event(&key_event);
+                        }
+                    }
+                    Event::Mouse(mouse) => scroll_with_wheel(&mut app, mouse.kind),
+                    _ => {}
                 }
                 if app.state == AppState::Quitting || !event::poll(Duration::ZERO)? {
                     break;
@@ -668,11 +840,10 @@ fn run_app(
 
     app.refresh_findings();
     Ok(Some(SessionOutcome {
-        config_notes: app.config_notes().to_vec(),
-        input_source: app.input_source.name(),
-        total_events: app.total_events,
+        report: app.generate_report(),
         elapsed: app.elapsed_formatted(),
-        findings: app.findings.clone(),
+        config_notes: app.config_notes().to_vec(),
+        saved_reports: app.saved_reports().to_vec(),
     }))
 }
 
@@ -681,17 +852,207 @@ fn run_app(
 const NO_KEYBOARD_STATUS: &str =
     "No keyboard connected - plug it in or reconnect it, it is picked up automatically";
 
+/// The same with `--device`. The keyboard is known by its place: that tells
+/// two of the same model apart, but it is not found anywhere else.
+#[cfg(target_os = "linux")]
+const CHOSEN_KEYBOARD_GONE_STATUS: &str =
+    "The keyboard given with --device is gone - connect it the same way again, on USB to the \
+     same port, or start again with its new path (see --list-devices)";
+
+/// How often opening the keyboards is tried again while there is none.
+#[cfg(target_os = "linux")]
+const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The keyboards that are read directly, and whether the user types on them.
+#[cfg(target_os = "linux")]
+struct Devices {
+    /// `None` until there is a keyboard to read
+    listener: Option<EvdevListener>,
+    event_tx: mpsc::Sender<KeyEvent>,
+    events: mpsc::Receiver<KeyEvent>,
+    /// The one keyboard to read, if not all of them (`--device`)
+    only: Option<std::path::PathBuf>,
+    /// When opening them was last tried
+    tried: Instant,
+    watch: SourceWatch,
+    /// Whether the tests got the keys of the last poll
+    in_use: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Devices {
+    fn open(app: &mut App, only: Option<std::path::PathBuf>) -> Self {
+        let (event_tx, events) = mpsc::channel();
+        let mut devices = Self {
+            listener: None,
+            event_tx,
+            events,
+            only,
+            tried: Instant::now(),
+            watch: SourceWatch::default(),
+            in_use: false,
+        };
+        devices.try_open(app);
+        let path = &app.input_path;
+        let names: Vec<&str> = path.attached.iter().map(|k| k.name.as_str()).collect();
+        let status = match (path.reason(), &names[..]) {
+            (Some(reason), _) => format!("Keys are read from the terminal: {reason}"),
+            (None, _) if path.remote => {
+                "Reading this computer's keyboards - over SSH, type a few keys to use yours"
+                    .to_string()
+            }
+            (None, [name]) => format!("Reading {name}"),
+            (None, names) => format!("Reading {} keyboards: {}", names.len(), names.join(", ")),
+        };
+        app.set_status(status);
+        devices
+    }
+
+    fn try_open(&mut self, app: &mut App) {
+        match EvdevListener::open(self.event_tx.clone(), self.only.as_deref()) {
+            Ok(mut listener) => {
+                app.input_path.no_raw_input = None;
+                listener.update_input_path(&mut app.input_path);
+                self.listener = Some(listener);
+            }
+            Err(e) => app.input_path.no_raw_input = Some(e.no_raw_input()),
+        }
+    }
+
+    /// Read the keyboards and feed the tests, if they are the input source.
+    /// `terminal` tells what kind of source the terminal is.
+    fn poll(&mut self, app: &mut App, now: Instant, terminal: impl FnOnce() -> InputSource) {
+        if self.listener.is_none() {
+            if now.saturating_duration_since(self.tried) < REOPEN_INTERVAL {
+                return;
+            }
+            self.tried = now;
+            self.try_open(app);
+            if let Some(keyboard) = app.input_path.attached.first() {
+                let status = connected_status(&keyboard.name, false);
+                // So far the keys come from the terminal
+                app.input_path.no_raw_input = Some(NoRawInput::OnlyTerminal);
+                app.set_status(status);
+            }
+        }
+        let Some(listener) = &mut self.listener else {
+            return;
+        };
+        listener.poll();
+        listener.update_input_path(&mut app.input_path);
+        let events: Vec<KeyEvent> = self.events.try_iter().collect();
+        let sources = listener.take_key_sources();
+        let hotkeys = listener.take_hotkeys();
+        let wireless = listener.take_wireless_keys();
+        let radio_free = listener.take_radio_free_keys();
+        let changes = listener.take_device_changes();
+
+        for source in sources.iter().filter(|s| s.kind == PressKind::Pressed) {
+            self.watch.device_press(source.key, now);
+        }
+        if app.input_path.no_raw_input.is_some() && self.watch.on_devices() {
+            app.typing_on_devices();
+            self.watch.chose(false);
+        }
+
+        if app.input_source != InputSource::Evdev {
+            self.in_use = false;
+            for change in changes {
+                if let EvdevDeviceChange::Connected { name, .. } = change {
+                    app.set_status(connected_status(&name, false));
+                }
+            }
+            return;
+        }
+        app.note_wireless_keys(&wireless);
+        app.note_radio_free_keys(&radio_free);
+        app.note_key_sources(&sources);
+        for event in &events {
+            app.process_event(event);
+        }
+        if !self.in_use {
+            // Keys that went down before the tests listened: jammed ones
+            for press in listener.held_key_presses() {
+                if !app.keyboard_state.pressed_keys().contains(&press.key) {
+                    app.process_event(&press);
+                }
+            }
+            self.in_use = true;
+        }
+        for event in &hotkeys {
+            app.process_hotkey(event);
+        }
+        let keyboards = listener.keyboard_count();
+        report_device_changes(app, changes, keyboards, self.only.is_some());
+
+        if self.watch.terminal_only(now) {
+            if self.only.is_some() {
+                self.watch.chose(false);
+                app.set_status(
+                    match keyboards {
+                        // It may be the same keyboard at another port
+                        0 => CHOSEN_KEYBOARD_GONE_STATUS,
+                        _ => "You are typing on another keyboard than the one given with --device",
+                    }
+                    .to_string(),
+                );
+            } else {
+                self.watch.chose(true);
+                app.typing_only_in_terminal(terminal());
+            }
+        }
+    }
+}
+
+/// The status when a keyboard appears; `in_use` is whether keys are read from
+/// keyboards directly.
+#[cfg(target_os = "linux")]
+fn connected_status(name: &str, in_use: bool) -> String {
+    if in_use {
+        format!("Keyboard connected: {name}")
+    } else {
+        format!("Keyboard connected: {name} - type on it to have it read directly")
+    }
+}
+
+/// Whether a terminal keystroke is input for the tests only, not a command:
+/// commands may come over SSH while the keyboard under test is on the desk.
+#[cfg(target_os = "linux")]
+fn is_test_input(key: &CtKeyEvent, app: &App) -> bool {
+    let auto = AutoKeys::of(app, Instant::now());
+    key.kind == KeyEventKind::Press
+        && command_for_key(key, app.view, auto, app.shortcuts_enabled) == Command::None
+}
+
 /// Make keyboards that disappear or come back visible in the status line,
 /// and record disconnects as a finding (Dashboard, report, exit summary).
+/// `keyboards_left` are still connected; `chosen` is whether only the one
+/// given with `--device` is read.
 #[cfg(target_os = "linux")]
-fn report_device_changes(app: &mut App, evdev: &mut EvdevListener) {
+fn report_device_changes(
+    app: &mut App,
+    changes: Vec<EvdevDeviceChange>,
+    keyboards_left: usize,
+    chosen: bool,
+) {
     let mut batch = DeviceBatch::default();
-    for change in evdev.take_device_changes() {
-        apply_device_change(app, change, evdev.device_count(), &mut batch);
+    for mut change in changes {
+        if let EvdevDeviceChange::Disconnected { typed, .. } = &mut change {
+            // The user named it: it is the one to test before they type on it
+            *typed |= chosen && keyboards_left == 0;
+        }
+        apply_device_change(app, change, keyboards_left, &mut batch);
     }
     // Keep saying so while nothing is connected (other messages expire)
-    if evdev.device_count() == 0 && app.get_status().is_none() {
-        app.set_status(NO_KEYBOARD_STATUS.to_string());
+    if keyboards_left == 0 && app.get_status().is_none() {
+        app.set_status(
+            if chosen {
+                CHOSEN_KEYBOARD_GONE_STATUS
+            } else {
+                NO_KEYBOARD_STATUS
+            }
+            .to_string(),
+        );
     }
 }
 
@@ -706,7 +1067,8 @@ struct DeviceBatch {
     stopped: bool,
 }
 
-/// Handle one device appearing or disappearing; `devices_left` are still open.
+/// Handle one device appearing or disappearing; `keyboards_left` are still
+/// connected.
 ///
 /// A keyboard that was typed on going away is a disconnect: a finding, and
 /// it stops a running auto test, whose steps would otherwise time out and
@@ -717,7 +1079,7 @@ struct DeviceBatch {
 fn apply_device_change(
     app: &mut App,
     change: EvdevDeviceChange,
-    devices_left: usize,
+    keyboards_left: usize,
     batch: &mut DeviceBatch,
 ) {
     match change {
@@ -730,9 +1092,9 @@ fn apply_device_change(
                 app.abort_auto_test();
                 batch.stopped = true;
             }
-            let left = match devices_left {
+            let left = match keyboards_left {
                 0 => "no keyboard left".to_string(),
-                n => format!("{} device(s) left", n),
+                n => format!("{} other keyboard(s) connected", n),
             };
             app.set_status(format!(
                 "Keyboard disconnected: {} ({}){}",
@@ -747,18 +1109,27 @@ fn apply_device_change(
         }
         EvdevDeviceChange::Disconnected { name, .. } => {
             if !batch.keyboard_lost {
-                app.set_status(format!(
-                    "Input device removed: {} (nothing was typed on it)",
-                    name
-                ));
+                let which = match keyboards_left {
+                    0 => "no keyboard left",
+                    _ => "not the keyboard you type on",
+                };
+                app.set_status(format!("Input device removed: {name} ({which})"));
             }
         }
         EvdevDeviceChange::Connected { name, .. } => {
             app.keyboard_connected();
-            app.set_status(format!("Keyboard connected: {}", name));
+            app.set_status(connected_status(&name, true));
         }
     }
 }
+
+/// Status shown when the terminal is the test input and loses the focus.
+const FOCUS_LOST_STATUS: &str =
+    "This window lost the keyboard focus: keys are not seen until you click it";
+
+/// Status shown when the auto test's result is dismissed with Caps Lock on.
+const CAPS_LOCK_STATUS: &str =
+    "Caps Lock is on: press it to turn it off - A runs again, e exports, q quits";
 
 /// Status hint shown when a key-test view is opened.
 const TEST_VIEW_HINT: &str =
@@ -778,6 +1149,10 @@ enum Command {
     NextView,
     PrevView,
     ShowView(AppView),
+    ScrollUp,
+    ScrollDown,
+    PageUp,
+    PageDown,
     StartAutoTest,
     DismissAutoResult,
     TogglePause,
@@ -800,9 +1175,9 @@ enum Command {
 
 impl Command {
     /// Whether the command may fire again while its key is held: moving
-    /// between views or settings values, which is what holding Tab or an
-    /// arrow key is for, and dismissing a run's result, which does nothing
-    /// once done (Enter pressed again and again on a terminal without
+    /// between views or settings values and scrolling, which is what holding
+    /// Tab or an arrow key is for, and dismissing a run's result, which does
+    /// nothing once done (Enter pressed again and again on a terminal without
     /// releases looks held). Everything else changes state once per
     /// keystroke.
     fn repeats_safely(self) -> bool {
@@ -813,6 +1188,10 @@ impl Command {
                 | Command::NextView
                 | Command::PrevView
                 | Command::ShowView(_)
+                | Command::ScrollUp
+                | Command::ScrollDown
+                | Command::PageUp
+                | Command::PageDown
                 | Command::SettingsUp
                 | Command::SettingsDown
                 | Command::SettingsIncrease
@@ -930,6 +1309,12 @@ fn is_key_test_view(view: AppView) -> bool {
     )
 }
 
+/// Whether Page Up and Page Down scroll `view`: where they are not test
+/// input, and in the Shortcuts view, which only tests combos.
+fn scrolls_with_page_keys(key: &CtKeyEvent, view: AppView) -> bool {
+    !is_key_test_view(view) || (view == AppView::Shortcuts && key.modifiers.is_empty())
+}
+
 /// The character a key stands for as a command key.
 ///
 /// Terminals using the kitty keyboard protocol report Shift+a as 'a' with
@@ -956,11 +1341,14 @@ fn command_char(key: &CtKeyEvent) -> Option<char> {
 /// - while the auto test runs, every key is test input except Ctrl+N (skip
 ///   step) and Ctrl+C (abort), and after it ends plain keys stay test input
 ///   until the user pauses and presses Enter (see [`AutoKeys::Ended`]);
+/// - Ctrl+U / Ctrl+D scroll the panel, at any time and in any view but
+///   Shortcuts, which scrolls with Page Up / Page Down;
 /// - everywhere else Tab / Shift+Tab switch views, Esc and Ctrl+C quit, and
 ///   Ctrl+P / Ctrl+R / Ctrl+E pause, reset the current test and export,
 ///   except in the Shortcuts view, where Ctrl combos are the test input;
 /// - single-key commands (q, Space, r, R, e, A, S, t, m, ?, 1-9/0) only work
-///   on the Dashboard, Auto and Help screens; in the key-test views every
+///   on the Dashboard, Auto and Help screens, as do Page Up / Page Down and
+///   the arrows, which scroll; in the key-test views every
 ///   other key is test input, apart from the view's own action keys (v on
 ///   Virtual; a, f, c on OEM/FN).
 fn command_for_key(
@@ -989,6 +1377,18 @@ fn command_for_key(
         } else {
             Command::Quit
         };
+    }
+
+    // Ctrl+U / Ctrl+D scroll in every view, a running auto test's included
+    // (its list of missing keys can be long): that changes nothing, so the
+    // keys may count as test input as well. Only the Shortcuts view, where
+    // Ctrl combos are what is tested, scrolls with Page Up / Page Down.
+    if view != AppView::Shortcuts && !key.modifiers.contains(KeyModifiers::ALT) {
+        match ctrl_char {
+            Some('u') => return Command::PageUp,
+            Some('d') => return Command::PageDown,
+            _ => {}
+        }
     }
 
     // While the auto test runs, every key is test input: only the two
@@ -1034,12 +1434,12 @@ fn command_for_key(
     // Settings view has its own key handling
     if view == AppView::Settings {
         return match key.code {
-            CtKeyCode::Char('q') | CtKeyCode::Esc => Command::SettingsBack,
+            CtKeyCode::Char('q' | 'Q') | CtKeyCode::Esc => Command::SettingsBack,
             CtKeyCode::Up => Command::SettingsUp,
             CtKeyCode::Down => Command::SettingsDown,
             CtKeyCode::Right => Command::SettingsIncrease,
             CtKeyCode::Left => Command::SettingsDecrease,
-            CtKeyCode::Char('s') => Command::SettingsSave,
+            CtKeyCode::Char('s' | 'S') => Command::SettingsSave,
             CtKeyCode::Tab => Command::NextView,
             CtKeyCode::BackTab => Command::PrevView,
             _ => Command::None,
@@ -1051,6 +1451,10 @@ fn command_for_key(
         CtKeyCode::BackTab => return Command::PrevView,
         CtKeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => return Command::PrevView,
         CtKeyCode::Tab => return Command::NextView,
+        CtKeyCode::PageUp if scrolls_with_page_keys(key, view) => return Command::PageUp,
+        CtKeyCode::PageDown if scrolls_with_page_keys(key, view) => return Command::PageDown,
+        CtKeyCode::Up if !is_key_test_view(view) => return Command::ScrollUp,
+        CtKeyCode::Down if !is_key_test_view(view) => return Command::ScrollDown,
         _ => {}
     }
 
@@ -1068,19 +1472,22 @@ fn command_for_key(
         };
     }
 
-    // Dashboard, Auto and Help: single-key commands
+    // Dashboard, Auto and Help: single-key commands. They work with and
+    // without Shift ("press A" is the A key to most people, and the sweep
+    // leaves Caps Lock on), but for the two on one letter (see
+    // `command_for_event`)
     match c {
-        'q' => Command::Quit,
+        'q' | 'Q' => Command::Quit,
         ' ' => Command::TogglePause,
         'r' => Command::ResetCurrent,
         'R' => Command::ResetAll,
-        'e' => Command::Export,
-        'A' => Command::StartAutoTest,
-        'S' => Command::ShowView(AppView::Settings),
+        'e' | 'E' => Command::Export,
+        'a' | 'A' => Command::StartAutoTest,
+        's' | 'S' => Command::ShowView(AppView::Settings),
         '?' => Command::ShowView(AppView::Help),
-        'm' => Command::ToggleShortcuts,
-        't' => Command::ToggleTheme,
-        '1'..='9' | '0' if shortcuts_enabled => {
+        'm' | 'M' => Command::ToggleShortcuts,
+        't' | 'T' => Command::ToggleTheme,
+        '0'..='9' if shortcuts_enabled => {
             // 1-9 are the first nine tabs, 0 the tenth (Auto)
             let index = c.to_digit(10).map_or(0, |d| (d as usize + 9) % 10);
             Command::ShowView(AppView::from_index(index))
@@ -1096,11 +1503,61 @@ fn command_for_event(
     held: &mut HeldKeyFilter,
     now: Instant,
 ) -> Command {
-    let command = command_for_key(key, app.view, AutoKeys::of(app, now), app.shortcuts_enabled);
+    let command_for = |key: &CtKeyEvent| {
+        command_for_key(key, app.view, AutoKeys::of(app, now), app.shortcuts_enabled)
+    };
+    let keys = app.auto_test.terminal_keys();
+    let typed = keys.command_key(key);
+    let mut command = command_for(&typed);
+    // With Caps Lock on, a letter arrives in the other case where the terminal
+    // does not report Shift. An `R` is most likely `r` then, and of the two
+    // that is also the one that clears less.
+    if keys.kind() == TerminalKind::PressOnly && keys.caps_lock() {
+        command = match command {
+            Command::None => command_for(&in_other_case(&typed)),
+            Command::ResetAll => Command::ResetCurrent,
+            command => command,
+        };
+    }
     if held.is_held(key, now) && !command.repeats_safely() {
         Command::None
     } else {
         command
+    }
+}
+
+/// A letter key as it arrives with Caps Lock the other way round.
+fn in_other_case(key: &CtKeyEvent) -> CtKeyEvent {
+    let CtKeyCode::Char(c) = key.code else {
+        return *key;
+    };
+    let mut other = *key;
+    if c.is_ascii_uppercase() {
+        other.code = CtKeyCode::Char(c.to_ascii_lowercase());
+        other.modifiers.remove(KeyModifiers::SHIFT);
+    } else {
+        other.code = CtKeyCode::Char(c.to_ascii_uppercase());
+    }
+    other
+}
+
+/// Let the listener know which layouts the user may be typing on (Settings can
+/// change that), and the app what the characters typed say about it.
+fn share_layout(app: &mut App, listener: &mut KeyboardListener) {
+    listener.set_layouts(&app.typed_legends(), app.layout_trust());
+    app.set_terminal_keys(listener.terminal_keys());
+}
+
+/// Lines a notch of the mouse wheel scrolls.
+const WHEEL_LINES: usize = 3;
+
+/// The mouse wheel scrolls the panel whatever the keyboard is being used
+/// for.
+fn scroll_with_wheel(app: &mut App, kind: MouseEventKind) {
+    match kind {
+        MouseEventKind::ScrollUp => app.scroll.up(WHEEL_LINES),
+        MouseEventKind::ScrollDown => app.scroll.down(WHEEL_LINES),
+        _ => {}
     }
 }
 
@@ -1112,6 +1569,8 @@ fn handle_terminal_key(
     use_evdev: bool,
     key: CtKeyEvent,
 ) {
+    listener.note_caps_lock(&key);
+    share_layout(app, listener);
     let command = command_for_event(&key, app, held, Instant::now());
 
     // When evdev is not in use, the terminal is the test input. Presses,
@@ -1121,26 +1580,30 @@ fn handle_terminal_key(
     // and neither may its autorepeat and release when the key is held a
     // little long. (With evdev its kernel copy predates the run.)
     if !use_evdev {
-        match key.kind {
-            KeyEventKind::Press if command == Command::StartAutoTest => {
-                listener.swallow_press(key.code);
-            }
-            KeyEventKind::Press => {
-                listener.send_press_with(key.code, key.modifiers);
-            }
-            KeyEventKind::Repeat => listener.send_repeat(key.code),
-            KeyEventKind::Release => {
-                listener.send_release_with(key.code, key.modifiers);
-            }
+        if matches!(command, Command::StartAutoTest | Command::ResetAll) {
+            listener.start_over();
+        }
+        if command == Command::StartAutoTest {
+            listener.swallow_press(&key);
+        } else {
+            listener.send_event(&key);
         }
     }
 
     // A reset clears the tests under the keystroke that asked for it: its
     // keys (Ctrl and R) are not rollover or stuck-key input for them
+    let keys = keystroke_keys(&key, listener.terminal_keys());
     match command {
-        Command::ResetCurrent => app.reset_current_on_chord(&keystroke_keys(&key)),
-        Command::ResetAll => app.reset_all_on_chord(&keystroke_keys(&key)),
+        Command::ResetCurrent => app.reset_current_on_chord(&keys),
+        Command::ResetAll => app.reset_all_on_chord(&keys),
         _ => apply_command(app, command),
+    }
+    if command == Command::DismissAutoResult && listener.terminal_keys().caps_lock() {
+        app.set_status(CAPS_LOCK_STATUS.to_string());
+    }
+    if use_evdev && command == Command::StartAutoTest && app.input_source != InputSource::Evdev {
+        // The run reads the terminal now, which still reports this key
+        listener.swallow_press(&key);
     }
 }
 
@@ -1148,12 +1611,11 @@ fn handle_terminal_key(
 /// modifier it was typed with (the terminal does not say which one was
 /// held). Legacy terminals send Shift+r as 'R'.
 ///
-/// The key is mapped from the character it typed by its US position, as
-/// evdev names it on QWERTY, QWERTZ and AZERTY. On Colemak or Dvorak evdev
-/// reports another key for the R, which the cleared tests then count: the
-/// app does not know the layout.
-fn keystroke_keys(key: &CtKeyEvent) -> Vec<KeyCode> {
-    let mut keys = vec![crossterm_to_keycode(key.code)];
+/// The key is traced from the character it typed on the layouts set. Where
+/// the system does not say that it is set to Colemak or Dvorak, evdev reports
+/// another key for the R, which the cleared tests then count.
+fn keystroke_keys(key: &CtKeyEvent, terminal: &TerminalKeys) -> Vec<KeyCode> {
+    let mut keys: Vec<KeyCode> = terminal.command_keycode(key).into_iter().collect();
     let shift = key.modifiers.contains(KeyModifiers::SHIFT)
         || matches!(key.code, CtKeyCode::Char(c) if c.is_uppercase());
     for (held, pair) in [
@@ -1175,7 +1637,6 @@ fn keystroke_keys(key: &CtKeyEvent) -> Vec<KeyCode> {
             keys.extend(pair);
         }
     }
-    keys.retain(|k| k.0 != 0);
     keys
 }
 
@@ -1190,23 +1651,19 @@ fn apply_command(app: &mut App, command: Command) {
         Command::NextView => app.next_view(),
         Command::PrevView => app.prev_view(),
         Command::ShowView(view) => app.view = view,
+        Command::ScrollUp => app.scroll.up(1),
+        Command::ScrollDown => app.scroll.down(1),
+        Command::PageUp => app.scroll.up(app.scroll.page()),
+        Command::PageDown => app.scroll.down(app.scroll.page()),
         Command::StartAutoTest => app.start_auto_test(),
         Command::DismissAutoResult => app.dismiss_auto_result(),
         Command::TogglePause => app.toggle_pause(),
         Command::ResetCurrent => app.reset_current(),
         Command::ResetAll => app.reset_all(),
         Command::Export => {
-            let filename = {
-                use std::time::SystemTime;
-                let secs = SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                format!("keyboard_report_{}.json", secs)
-            };
             // The outcome goes to the status line (export_report sets it on
             // success), never to stderr while the TUI is drawn
-            if let Err(e) = app.export_report(&filename) {
+            if let Err(e) = app.export_report(&new_file_name()) {
                 app.set_status(format!("Export failed: {}", e));
             }
         }
@@ -1254,6 +1711,39 @@ fn frame_interval(refresh_rate_hz: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keyboard_testkit::tests::Finding;
+
+    #[test]
+    fn keyboard_options_set_what_they_name() {
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let mut config = KeyboardConfig {
+                legends: "de".to_string(),
+                ..KeyboardConfig::default()
+            };
+            keyboard_args(&mut config, &args).map(|()| config)
+        };
+        let set = parse(&["--size", "tkl", "--layout", "iso", "--legends", "fi"]).unwrap();
+        assert_eq!(set.size, FormFactor::Tkl);
+        assert_eq!(set.layout, LayoutChoice::Iso);
+        assert_eq!(set.legends, "se");
+        // The config file applies where no option is given
+        assert_eq!(parse(&["--size", "60"]).unwrap().legends, "de");
+        assert_eq!(parse(&["--legends", "auto"]).unwrap().legends, "");
+        assert_eq!(parse(&["--size", "40"]).unwrap().size.id(), "40");
+        assert_eq!(parse(&["--size", "pad"]).unwrap().size, FormFactor::Pad);
+        // A wrong or missing value names the ones there are
+        for (args, known) in [
+            (&["--size", "huge"][..], "tkl"),
+            (&["--size", "30"], "40, laptop, pad"),
+            (&["--size"], "numpad"),
+            (&["--layout", "--legends", "de"], "abnt2"),
+            (&["--legends", "klingon"], "de"),
+        ] {
+            let message = parse(args).unwrap_err();
+            assert!(message.contains(known), "{message}");
+        }
+    }
 
     fn press(code: CtKeyCode, modifiers: KeyModifiers) -> CtKeyEvent {
         CtKeyEvent::new_with_kind(code, modifiers, KeyEventKind::Press)
@@ -1361,6 +1851,72 @@ mod tests {
     }
 
     #[test]
+    fn every_view_can_be_scrolled() {
+        let page_up = press(CtKeyCode::PageUp, KeyModifiers::NONE);
+        let page_down = press(CtKeyCode::PageDown, KeyModifiers::NONE);
+        let views =
+            TEST_VIEWS
+                .into_iter()
+                .chain([AppView::Dashboard, AppView::AutoTest, AppView::Help]);
+        for view in views {
+            let page_keys = view == AppView::Shortcuts || !is_key_test_view(view);
+            let ctrl_keys = view != AppView::Shortcuts;
+            for (key, works, command) in [
+                (page_up, page_keys, Command::PageUp),
+                (page_down, page_keys, Command::PageDown),
+                (ctrl('u'), ctrl_keys, Command::PageUp),
+                (ctrl('d'), ctrl_keys, Command::PageDown),
+            ] {
+                let expected = if works { command } else { Command::None };
+                assert_eq!(cmd(key, view), expected, "{key:?} in {view:?}");
+            }
+        }
+        // A combo with Page Down is what the Shortcuts view tests
+        assert_eq!(
+            cmd(
+                press(CtKeyCode::PageDown, KeyModifiers::ALT),
+                AppView::Shortcuts
+            ),
+            Command::None
+        );
+        // While the auto test runs, and before its result is dismissed
+        for auto in [AutoKeys::Running, AutoKeys::Ended { quiet: false }] {
+            let run = |key| command_for_key(&key, AppView::AutoTest, auto, true);
+            assert_eq!(run(ctrl('d')), Command::PageDown);
+            assert_eq!(run(ctrl('u')), Command::PageUp);
+            assert_eq!(run(page_down), Command::None);
+        }
+    }
+
+    #[test]
+    fn the_wheel_and_the_keys_move_the_panel() {
+        let drawn = |app: &mut App| {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let screen = terminal.backend().to_string();
+            // (Without the status bar, where the clock goes on)
+            screen.trim_end().rsplit_once('\n').unwrap().0.to_string()
+        };
+        let mut app = App::default();
+        app.view = AppView::Help;
+        let top = drawn(&mut app);
+        for (down, up) in [
+            (Command::PageDown, Command::PageUp),
+            (Command::ScrollDown, Command::ScrollUp),
+        ] {
+            apply_command(&mut app, down);
+            assert_ne!(drawn(&mut app), top, "{down:?}");
+            apply_command(&mut app, up);
+            assert_eq!(drawn(&mut app), top, "{up:?}");
+        }
+        scroll_with_wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_ne!(drawn(&mut app), top);
+        scroll_with_wheel(&mut app, MouseEventKind::ScrollUp);
+        scroll_with_wheel(&mut app, MouseEventKind::Moved);
+        assert_eq!(drawn(&mut app), top);
+    }
+
+    #[test]
     fn ctrl_combos_are_test_input_in_the_shortcuts_view() {
         // Testing Ctrl+R / Ctrl+P / Ctrl+E there must not reset the recorded
         // shortcuts, pause the capture or write a report.
@@ -1385,9 +1941,12 @@ mod tests {
             assert_eq!(cmd(plain('5'), view), Command::ShowView(AppView::Rollover));
             assert_eq!(cmd(plain('1'), view), Command::ShowView(AppView::Dashboard));
             assert_eq!(cmd(plain('0'), view), Command::ShowView(AppView::AutoTest));
+            // "Press A for the full auto test": the A key, without Shift
+            assert_eq!(cmd(plain('a'), view), Command::StartAutoTest);
+            assert_eq!(cmd(plain('s'), view), Command::ShowView(AppView::Settings));
             // View actions belong to their views only
             assert_eq!(cmd(plain('v'), view), Command::None);
-            assert_eq!(cmd(plain('a'), view), Command::None);
+            assert_eq!(cmd(plain('f'), view), Command::None);
         }
         // Number keys freed with 'm'
         assert_eq!(
@@ -1510,7 +2069,7 @@ mod tests {
             apply_command(&mut app, command);
             // The evdev copy of the key, read in the same frame
             app.process_event(&KeyEvent::new(
-                crossterm_to_keycode(key.code),
+                keyboard_testkit::keyboard::crossterm_to_keycode(key.code),
                 keyboard_testkit::keyboard::KeyEventType::Press,
                 at(ms),
                 0,
@@ -1872,6 +2431,67 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn the_device_option_names_one_keyboard() {
+        let args = |list: &[&str]| -> Vec<String> { list.iter().map(|a| a.to_string()).collect() };
+        assert_eq!(device_arg(&args(&["kt", "--auto"])), Ok(None));
+        assert_eq!(
+            device_arg(&args(&["kt", "--device", "/dev/input/event7", "--auto"])),
+            Ok(Some("/dev/input/event7".into()))
+        );
+        assert!(device_arg(&args(&["kt", "--device"])).is_err());
+        assert!(device_arg(&args(&["kt", "--device", "--auto"])).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commands_do_not_show_where_the_user_types() {
+        let key = |c| CtKeyEvent::new(CtKeyCode::Char(c), KeyModifiers::NONE);
+        let mut app = App::default();
+        // Views and commands may be chosen over SSH while the keyboard under
+        // test is on the desk
+        assert!(!is_test_input(&key('3'), &app));
+        assert!(!is_test_input(&key('q'), &app));
+        assert!(is_test_input(&key('h'), &app));
+        app.view = AppView::Rollover;
+        assert!(is_test_input(&key('3'), &app));
+        app.start_auto_test();
+        assert!(is_test_input(&key('q'), &app));
+        let ctrl_n = CtKeyEvent::new(CtKeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert!(!is_test_input(&ctrl_n, &app));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_key_that_starts_a_run_on_the_terminal_is_not_phantom_input() {
+        // The run was stopped because the keys only reach the terminal; A
+        // starts one that reads them there, and is held a little too long
+        let (tx, rx) = mpsc::channel();
+        let mut listener = KeyboardListener::new(tx);
+        listener.set_release_reporting(true);
+        let mut held = HeldKeyFilter::default();
+        let mut app = App::default();
+        app.set_input_source(InputSource::Evdev);
+        app.start_auto_test();
+        app.typing_only_in_terminal(InputSource::TerminalWithRelease);
+        app.dismiss_auto_result();
+        let a = |kind| CtKeyEvent::new_with_kind(CtKeyCode::Char('A'), KeyModifiers::SHIFT, kind);
+        handle_terminal_key(
+            &mut app,
+            &mut listener,
+            &mut held,
+            true,
+            a(KeyEventKind::Press),
+        );
+        assert!(app.auto_test_running());
+        assert_eq!(app.input_source, InputSource::TerminalWithRelease);
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            handle_terminal_key(&mut app, &mut listener, &mut held, false, a(kind));
+        }
+        assert!(rx.try_iter().next().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn only_a_keyboard_that_was_typed_on_counts_as_disconnected() {
         let gone = |name: &str, typed| EvdevDeviceChange::Disconnected {
             path: std::path::PathBuf::from("/dev/input/event9"),
@@ -2060,13 +2680,13 @@ mod tests {
                 .map(|(k, _)| k.0)
                 .collect()
         };
+        let ago = |ms| Instant::now() - Duration::from_millis(ms);
         // A jammed J, then Ctrl+R in the Sticky view to re-check it
         let mut app = App::default();
         app.set_input_source(InputSource::Evdev);
         app.view = AppView::Stickiness;
-        let now = Instant::now();
-        app.process_event(&evdev(J, Press, now - Duration::from_secs(5)));
-        app.process_event(&evdev(CTRL, Press, now - Duration::from_millis(300)));
+        app.process_event(&evdev(J, Press, ago(5000)));
+        app.process_event(&evdev(CTRL, Press, ago(300)));
         reset(&mut app);
         assert_eq!(stuck(&app), vec![J]);
 
@@ -2075,7 +2695,7 @@ mod tests {
         let mut app = App::default();
         app.set_input_source(InputSource::Evdev);
         app.view = AppView::Stickiness;
-        app.process_event(&evdev(CTRL, Press, now - Duration::from_secs(5)));
+        app.process_event(&evdev(CTRL, Press, ago(5000)));
         reset(&mut app);
         assert_eq!(stuck(&app), vec![CTRL]);
 
@@ -2083,10 +2703,316 @@ mod tests {
         let mut app = App::default();
         app.set_input_source(InputSource::Evdev);
         app.view = AppView::Rollover;
-        app.process_event(&evdev(30, Press, now - Duration::from_millis(800)));
-        app.process_event(&evdev(CTRL, Press, now - Duration::from_millis(300)));
+        app.process_event(&evdev(30, Press, ago(800)));
+        app.process_event(&evdev(CTRL, Press, ago(300)));
         reset(&mut app);
         assert_eq!(app.rollover_test.peak_summary(), "1");
+    }
+
+    /// An app and listener fed through the terminal path (no evdev).
+    struct TypedKeys {
+        app: App,
+        listener: KeyboardListener,
+        events: mpsc::Receiver<KeyEvent>,
+        held: HeldKeyFilter,
+        /// Keys that went down
+        pressed: Vec<u16>,
+    }
+
+    impl TypedKeys {
+        fn new(source: InputSource, legends: &str) -> Self {
+            let (tx, events) = mpsc::channel();
+            let mut listener = KeyboardListener::new(tx);
+            listener.set_release_reporting(source.has_release_events());
+            let mut config = Config::default();
+            config.keyboard.legends = legends.to_string();
+            let mut app = App::new(config);
+            app.set_input_source(source);
+            Self {
+                app,
+                listener,
+                events,
+                held: HeldKeyFilter::default(),
+                pressed: Vec::new(),
+            }
+        }
+
+        fn feed(&mut self, key: CtKeyEvent) {
+            handle_terminal_key(
+                &mut self.app,
+                &mut self.listener,
+                &mut self.held,
+                false,
+                key,
+            );
+            while let Ok(event) = self.events.try_recv() {
+                if event.event_type == keyboard_testkit::keyboard::KeyEventType::Press {
+                    self.pressed.push(event.key.0);
+                }
+                self.app.process_event(&event);
+            }
+        }
+
+        fn tap(&mut self, key: CtKeyEvent) {
+            self.feed(key);
+            if self.listener.release_reporting() {
+                self.feed(CtKeyEvent {
+                    kind: KeyEventKind::Release,
+                    ..key
+                });
+            }
+        }
+
+        /// The rows of the Auto view, as one text
+        fn auto_view(&mut self) -> String {
+            self.app.view = AppView::AutoTest;
+            let rows = self.app.current_results();
+            let rows: Vec<String> = rows
+                .iter()
+                .map(|r| format!("{}: {}", r.label, r.value))
+                .collect();
+            rows.join("\n")
+        }
+    }
+
+    // (Windows names keys in its own way: see keyboard::terminal)
+    #[cfg(not(windows))]
+    #[test]
+    fn numpad_keys_are_numpad_keys_where_the_terminal_says_so() {
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
+        t.tap(CtKeyEvent {
+            state: crossterm::event::KeyEventState::KEYPAD,
+            ..plain('5')
+        });
+        t.tap(plain('5'));
+        assert_eq!(t.pressed, [76, 6]);
+        // F13 and media keys only come from such terminals
+        t.tap(press(CtKeyCode::F(13), KeyModifiers::NONE));
+        assert_eq!(t.pressed[2..], [183]);
+    }
+
+    #[test]
+    fn a_sweep_that_cannot_tell_the_numpad_does_not_ask_for_it() {
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
+        t.app.start_auto_test();
+        t.app
+            .auto_test
+            .tick_at(Instant::now() + keyboard_testkit::tests::IDLE_DURATION);
+        let view = t.auto_view();
+        assert!(!view.contains("arrows, numpad"), "{view}");
+        assert!(view.contains("main block's digits and Enter"), "{view}");
+    }
+
+    #[test]
+    fn backspace_that_sends_ctrl_h_is_backspace() {
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
+        t.tap(ctrl('h'));
+        assert_eq!(t.pressed, [14]);
+    }
+
+    #[test]
+    fn typed_characters_are_traced_on_the_users_layout() {
+        for source in [
+            InputSource::TerminalPressOnly,
+            InputSource::TerminalWithRelease,
+        ] {
+            let mut t = TypedKeys::new(source, "de");
+            for c in "zy-ß<".chars() {
+                t.tap(plain(c));
+            }
+            assert_eq!(t.pressed, [21, 44, 53, 12, 86], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_chords_work_on_a_cyrillic_layout() {
+        for (key, expected) in [('с', AppState::Quitting), ('з', AppState::Paused)] {
+            let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
+            t.tap(ctrl(key));
+            assert_eq!(t.app.state, expected, "{key}");
+        }
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
+        t.app.start_auto_test();
+        t.tap(ctrl('с'));
+        assert!(!t.app.auto_test_running());
+    }
+
+    #[test]
+    fn letters_no_key_types_are_shown_with_the_reason() {
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "us");
+        t.app.start_auto_test();
+        t.app
+            .auto_test
+            .tick_at(Instant::now() + keyboard_testkit::tests::IDLE_DURATION);
+        for c in "фыва".chars() {
+            t.tap(plain(c));
+        }
+        assert_eq!(t.app.total_events, 0);
+        let view = t.auto_view();
+        assert!(view.contains("ф ы в а"), "{view}");
+        t.app.auto_test.skip_step();
+        t.app.refresh_findings();
+        let findings = &t.app.findings;
+        assert!(!findings.iter().any(|f| f.is_issue()), "{findings:?}");
+        assert!(
+            findings.iter().any(|f| f.title.contains("ф ы в а")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn a_full_reset_forgets_characters_that_could_not_be_traced() {
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "de");
+        t.tap(plain('@'));
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(t.app.auto_test.untraced_row().is_some());
+        t.tap(legacy_shift('R'));
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(t.app.auto_test.untraced_row().is_none());
+    }
+
+    #[test]
+    fn caps_lock_left_on_by_the_sweep_does_not_change_what_keys_do() {
+        // A legacy terminal sends capitals, as it does for Shift
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
+        t.tap(legacy_shift('Q'));
+        assert_eq!(t.app.state, AppState::Quitting);
+
+        // `R` alone is Shift+R, but not after a row of capitals: resetting
+        // every test takes a Shift+R that is known to be one
+        let command = |t: &TypedKeys, view: AppView, key: CtKeyEvent| {
+            let mut app = App::new(t.app.config.clone());
+            app.set_terminal_keys(t.app.auto_test.terminal_keys());
+            app.view = view;
+            command_for_event(&key, &app, &mut HeldKeyFilter::default(), Instant::now())
+        };
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "us");
+        t.app.view = AppView::Rollover;
+        let (dashboard, oem) = (AppView::Dashboard, AppView::OemKeys);
+        assert_eq!(command(&t, dashboard, legacy_shift('R')), Command::ResetAll);
+        assert_eq!(command(&t, oem, legacy_shift('C')), Command::None);
+        for c in "ASDF".chars() {
+            t.tap(legacy_shift(c));
+        }
+        share_layout(&mut t.app, &mut t.listener);
+        assert_eq!(
+            command(&t, dashboard, legacy_shift('R')),
+            Command::ResetCurrent
+        );
+        assert_eq!(command(&t, dashboard, plain('r')), Command::ResetCurrent);
+        assert_eq!(
+            command(&t, dashboard, legacy_shift('A')),
+            Command::StartAutoTest
+        );
+        assert_eq!(command(&t, dashboard, plain('a')), Command::StartAutoTest);
+        assert_eq!(
+            command(&t, oem, legacy_shift('C')),
+            Command::ClearOemMappings
+        );
+        // Switched off again
+        t.tap(plain('g'));
+        share_layout(&mut t.app, &mut t.listener);
+        assert_eq!(command(&t, dashboard, legacy_shift('R')), Command::ResetAll);
+    }
+
+    // (The kitty protocol: Windows types the digit itself)
+    #[cfg(not(windows))]
+    #[test]
+    fn digits_typed_with_shift_on_azerty_switch_views() {
+        let mut t = TypedKeys::new(InputSource::TerminalWithRelease, "fr");
+        for (c, view) in [('é', 1), ('"', 2), ('à', 9)] {
+            t.tap(kitty_shift(c));
+            assert_eq!(t.app.view.index(), view, "Shift+{c}");
+            t.app.view = AppView::Dashboard;
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_changes_are_reported_while_keys_are_held() {
+        let mut out = Vec::new();
+        push_keyboard_flags(&mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\x1b[?1004h"));
+        let mut out = Vec::new();
+        leave_tui(&mut out, true).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\x1b[?1004l"));
+    }
+
+    /// What is printed when the session ends now.
+    fn exit_text(app: &mut App) -> String {
+        app.refresh_findings();
+        SessionOutcome {
+            report: app.generate_report(),
+            elapsed: "01:34".to_string(),
+            config_notes: app.config_notes().to_vec(),
+            saved_reports: app.saved_reports().to_vec(),
+        }
+        .summary()
+    }
+
+    #[test]
+    fn the_exit_summary_says_what_no_issues_covers() {
+        // Opened and closed again
+        let mut app = App::default();
+        app.set_input_source(InputSource::Evdev);
+        let text = exit_text(&mut app);
+        assert!(text.contains("Nothing was tested"), "{text}");
+        assert!(!text.contains("No issues"), "{text}");
+        assert!(!text.contains("report was saved"), "{text}");
+
+        // A few keys typed: the others are not passed along with them
+        let now = Instant::now();
+        app.process_event(&KeyEvent::new(
+            KeyCode(30),
+            keyboard_testkit::keyboard::KeyEventType::Press,
+            now,
+            0,
+        ));
+        let text = exit_text(&mut app);
+        assert!(
+            text.contains("No issues found in the 1 key pressed, but the auto test was not run"),
+            "{text}"
+        );
+        assert!(text.contains("Numpad: not tested"), "{text}");
+        assert!(text.contains("No report was saved"), "{text}");
+
+        // Steps skipped, and a run stopped half-way
+        app.start_auto_test();
+        app.skip_auto_step();
+        app.skip_auto_step();
+        app.abort_auto_test();
+        let text = exit_text(&mut app);
+        for expected in [
+            "before the auto test was stopped",
+            "Key sweep skipped",
+            "Rapid tap not reached",
+        ] {
+            assert!(text.contains(expected), "no '{expected}' in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn the_exit_summary_gives_the_advice_and_the_way_to_the_report() {
+        let mut app = App::default();
+        app.set_input_source(InputSource::TerminalPressOnly);
+        app.keyboard_disconnected("USB Keyboard");
+        let name = format!("keyboard-testkit-exit-{}.json", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        app.export_report(&path.to_string_lossy()).unwrap();
+        for file in [path.with_extension("txt"), path.clone()] {
+            std::fs::remove_file(file).unwrap();
+        }
+        let text = exit_text(&mut app);
+        assert!(text.contains("[warning] Connection:"), "{text}");
+        assert!(
+            text.contains("What to do: If you did not unplug it"),
+            "{text}"
+        );
+        // Checks the input has no way of making are missing for a reason
+        assert!(text.contains("[info] Limited capture:"), "{text}");
+        assert!(text.contains("Keyboard: not identified"), "{text}");
+        let saved = path.with_extension("txt").display().to_string();
+        assert!(text.contains(&format!("Report saved: {saved}")), "{text}");
     }
 
     #[test]
@@ -2096,5 +3022,271 @@ mod tests {
         // refresh_rate_hz = 0 in a hand-edited config used to divide by zero
         assert_eq!(frame_interval(0), Duration::from_secs(1));
         assert_eq!(frame_interval(u32::MAX), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn pasted_text_is_told_from_keystrokes() {
+        // Asked for on every terminal, and undone however the program ends
+        let mut out = Vec::new();
+        enter_tui(&mut out).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("\x1b[?2004h"));
+        for enhanced in [false, true] {
+            let mut out = Vec::new();
+            leave_tui(&mut out, enhanced).unwrap();
+            assert!(String::from_utf8(out).unwrap().contains("\x1b[?2004l"));
+        }
+    }
+
+    #[test]
+    fn a_layout_there_is_no_table_for_cannot_be_chosen() {
+        let mut config = Config::default().keyboard;
+        let args = |id: &str| ["--legends", id].map(String::from).to_vec();
+        for (id, legend) in [("bg:phonetic", "bg:phonetic"), ("de:nodeadkeys", "de")] {
+            keyboard_args(&mut config, &args(id)).unwrap();
+            assert_eq!(config.legends, legend);
+        }
+        let error = keyboard_args(&mut config, &args("fr:ergol")).unwrap_err();
+        assert!(error.contains("'fr:ergol' is not one of"), "{error}");
+        assert!(error.contains("fr:bepo"), "{error}");
+    }
+
+    #[test]
+    fn a_layout_typed_on_over_ssh_is_shared_as_a_guess() {
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "");
+        t.app.input_path.remote = true;
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(t.listener.terminal_keys().trust().guessed);
+        let mut t = TypedKeys::new(InputSource::TerminalPressOnly, "de");
+        t.app.input_path.remote = true;
+        share_layout(&mut t.app, &mut t.listener);
+        assert!(!t.listener.terminal_keys().trust().guessed);
+        Legend::us().activate();
+    }
+
+    /// The options of a command line, checked, without the program's name.
+    fn options(line: &str) -> std::result::Result<Vec<String>, String> {
+        check_args(line.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn options_may_be_joined_to_their_values() {
+        let args = options("--size=tkl --layout=iso --legends=de --auto").unwrap();
+        assert_eq!(
+            args,
+            options("--size tkl --layout iso --legends de --auto").unwrap()
+        );
+        let mut config = KeyboardConfig::default();
+        keyboard_args(&mut config, &args).unwrap();
+        assert_eq!(config.size, FormFactor::Tkl);
+        assert_eq!(config.layout, LayoutChoice::Iso);
+        assert_eq!(config.legends, "de");
+        assert!(matches!(
+            parse_args(&args),
+            CliMode::Tui { auto_start: true }
+        ));
+        // Only the first '=' separates: paths may contain more
+        let args = options("--config=/tmp/a=b/c.toml").unwrap();
+        assert_eq!(config_arg(&args), Some("/tmp/a=b/c.toml".into()));
+        let args = options("--config /tmp/a=b/c.toml").unwrap();
+        assert_eq!(config_arg(&args), Some("/tmp/a=b/c.toml".into()));
+        #[cfg(target_os = "linux")]
+        {
+            let args = options("--device=/dev/input/event9").unwrap();
+            assert_eq!(device_arg(&args), Ok(Some("/dev/input/event9".into())));
+        }
+        let args = options("--mapper --preset=asus-g14 --device=/dev/input/event5").unwrap();
+        let CliMode::Mapper { preset, device } = parse_args(&args) else {
+            panic!("not the mapper");
+        };
+        assert_eq!(preset.as_deref(), Some("asus-g14"));
+        assert_eq!(device, Some("/dev/input/event5".into()));
+    }
+
+    #[test]
+    fn options_that_would_be_ignored_are_refused() {
+        for (line, named) in [
+            ("--lengends de", "--lengends"),
+            ("--lengends=de", "--lengends"),
+            ("--auto -v", "-v"),
+            ("--mapper --presets asus-g14", "--presets"),
+            // A value nobody asked for, and one left out
+            ("--size tkl iso", "iso"),
+            ("/dev/input/event7", "/dev/input/event7"),
+            ("--auto=yes", "--auto"),
+            ("--config", "--config"),
+            ("--config=", "--config"),
+            ("--device --auto", "--device"),
+            ("--mapper --preset", "--preset"),
+            ("--preset=--mapper", "--preset"),
+            // The keyboard would be tested without the mapping
+            ("--preset asus-g14", "--mapper"),
+        ] {
+            let message = options(line).expect_err(line);
+            assert!(message.contains(named), "{line}: {message}");
+        }
+        assert!(options("--lengends de").unwrap_err().contains("--help"));
+        assert_eq!(options(""), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn every_option_the_help_lists_is_accepted() {
+        let source = include_str!("main.rs");
+        // (A checkout on Windows may have other line ends)
+        let help = source.lines().skip_while(|l| *l != "fn print_help() {");
+        let help: String = help.take_while(|l| *l != "}").collect();
+        let mut found = 0;
+        for word in help.split(|c: char| c.is_whitespace() || "\",()/".contains(c)) {
+            let is_option = word.strip_prefix('-').is_some_and(|w| {
+                w.trim_start_matches('-')
+                    .starts_with(|c: char| c.is_ascii_alphabetic())
+            });
+            if !is_option {
+                continue;
+            }
+            found += 1;
+            let alone = options(word);
+            let with_value = options(&format!("{word} x"));
+            let for_mapper = options(&format!("--mapper {word} x"));
+            let accepted = alone.is_ok() || with_value.is_ok() || for_mapper.is_ok();
+            assert!(accepted, "{word}: {alone:?}");
+        }
+        assert!(found > 20, "{found}");
+        assert!(options("--auto-test").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_installed_service_runs_with_these_options() {
+        let config = std::path::Path::new("/home/a b/.config/x=y/config.toml");
+        for (preset, config) in [
+            (Some("asus-g14"), Some(config)),
+            (None, Some(config)),
+            (None, None),
+        ] {
+            let unit = mapper::generate_systemd_service(preset, config);
+            let line = unit.lines().find_map(|l| l.strip_prefix("ExecStart="));
+            // The path is the only part in quotes
+            let args: Vec<String> = line
+                .unwrap()
+                .split('"')
+                .enumerate()
+                .flat_map(|(i, part)| match i % 2 {
+                    0 => part.split_whitespace().map(String::from).collect(),
+                    _ => vec![part.to_string()],
+                })
+                .collect();
+            let args = check_args(args.into_iter().skip(1)).unwrap();
+            assert_eq!(config_arg(&args).as_deref(), config);
+            match parse_args(&args) {
+                CliMode::Mapper { preset: p, device } => {
+                    assert_eq!(p.as_deref(), preset);
+                    assert_eq!(device, None);
+                }
+                _ => panic!("not the mapper: {args:?}"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chosen_keyboard_that_is_gone_is_not_promised_from_any_port() {
+        let status = |only: bool| {
+            let mut app = App::default();
+            app.set_input_source(InputSource::Evdev);
+            report_device_changes(&mut app, Vec::new(), 0, only);
+            app.get_status().unwrap().to_string()
+        };
+        assert!(status(false).contains("picked up automatically"));
+        let chosen = status(true);
+        assert!(!chosen.contains("automatically"), "{chosen}");
+        for part in ["--device", "same port", "--list-devices"] {
+            assert!(chosen.contains(part), "no '{part}' in {chosen}");
+        }
+        // Nothing of the kind while it is connected
+        let mut app = App::default();
+        report_device_changes(&mut app, Vec::new(), 1, true);
+        assert_eq!(app.get_status(), None);
+    }
+
+    #[test]
+    fn a_missing_value_is_answered_with_the_ones_there_are() {
+        for (line, known) in [
+            ("--size", "tkl, 75"),
+            ("--layout=", "abnt2"),
+            // More than --help has room for
+            ("--legends", "us:colemak"),
+            ("--legends --auto", "us:colemak"),
+            ("--preset", "--list-presets"),
+            ("--device", "--list-devices"),
+        ] {
+            let message = options(line).expect_err(line);
+            assert!(message.contains(known), "{line}: {message}");
+        }
+    }
+
+    #[test]
+    fn options_that_contradict_each_other_are_refused() {
+        // Only the first one was read, without a word
+        for line in [
+            "--device /dev/input/event3 --device /dev/input/event5",
+            "--size tkl --size=60",
+        ] {
+            let message = options(line).expect_err(line);
+            assert!(message.contains("only be given once"), "{message}");
+        }
+        assert!(options("--auto --auto --size tkl --layout iso").is_ok());
+        // The service file has no place for it
+        let message = options("--mapper-install --device=/dev/input/event5").unwrap_err();
+        assert!(message.contains("--device"), "{message}");
+        assert!(options("--mapper-install --preset asus-g14 --config a").is_ok());
+        assert!(options("--mapper --device /dev/input/event5").is_ok());
+    }
+
+    #[test]
+    fn asking_for_help_does_nothing_else() {
+        for line in ["--mapper-install --help", "--mapper -h", "--help --auto"] {
+            let args = options(line).unwrap();
+            assert!(matches!(parse_args(&args), CliMode::Help), "{line}");
+        }
+        let args = options("--mapper-uninstall --version").unwrap();
+        assert!(matches!(parse_args(&args), CliMode::Version));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chosen_keyboard_is_the_one_under_test_before_it_is_typed_on() {
+        let run = |left: usize, chosen: bool| {
+            let mut app = App::default();
+            app.set_input_source(InputSource::Evdev);
+            app.start_auto_test();
+            // The keyboard and its media keys
+            let gone = |name: &str| EvdevDeviceChange::Disconnected {
+                path: "/dev/input/event3".into(),
+                name: name.to_string(),
+                typed: false,
+            };
+            let changes = vec![gone("Keychron V3"), gone("Keychron V3")];
+            report_device_changes(&mut app, changes, left, chosen);
+            app
+        };
+        // The sweep would wait for it, and then report that no key registered
+        let app = run(0, true);
+        assert!(!app.auto_test_running());
+        assert_eq!(app.keyboard_disconnects(), 1);
+        let status = app.get_status().unwrap();
+        assert!(status.starts_with("Keyboard disconnected"), "{status}");
+        // One of its nodes, or a device that nobody chose
+        for (left, chosen, which) in [
+            (1, true, "(not the keyboard you type on)"),
+            (1, false, "(not the keyboard you type on)"),
+            // It may well have been the one to be typed on
+            (0, false, "(no keyboard left)"),
+        ] {
+            let app = run(left, chosen);
+            assert!(app.auto_test_running(), "{left} {chosen}");
+            assert_eq!(app.keyboard_disconnects(), 0);
+            let status = app.get_status().unwrap();
+            assert!(status.ends_with(which), "{status}");
+        }
     }
 }
